@@ -1,0 +1,188 @@
+namespace bloody_board_core
+
+priv fn sample_json() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let from_root: str = std.sys.Fs.read_text("samples/sample-data.json") ?? ""
+    if !from_root.is_empty() { return from_root }
+    let from_blood: str = std.sys.Fs.read_text("../samples/sample-data.json") ?? ""
+    if !from_blood.is_empty() { return from_blood }
+    let from_package: str = std.sys.Fs.read_text("../../samples/sample-data.json") ?? ""
+    if !from_package.is_empty() { return from_package }
+    std.sys.Fs.read_text("../../../samples/sample-data.json")?
+}
+
+priv const LEGACY_V1: str = "{\"format\":\"openboard\",\"version\":1,\"exported_at\":1,\"projects\":[{\"id\":\"p1\",\"name\":\"Old\",\"sort_order\":1,\"created_at\":1}],\"tasks\":[{\"id\":\"t1\",\"project_id\":\"p1\",\"title\":\"Build\",\"status\":\"doing\",\"priority\":\"high\",\"sort_order\":1,\"created_at\":1},{\"id\":\"t2\",\"project_id\":\"p1\",\"title\":\"Ship\",\"status\":\"done\",\"priority\":\"normal\",\"sort_order\":2,\"created_at\":1,\"completed_at\":7}]}"
+
+priv const EXTENSION_V7: str = "{\"format\":\"openboard\",\"version\":7,\"exported_at\":1,\"projects\":[{\"id\":\"p1\",\"name\":\"Old\",\"key\":\"OLD\",\"sort_order\":1,\"created_at\":1,\"future_record\":{\"keep\":true}}],\"tasks\":[{\"id\":\"t1\",\"project_id\":\"p1\",\"title\":\"Build\",\"status\":\"todo\",\"priority\":\"none\",\"sort_order\":1,\"created_at\":1,\"agent_claim\":\"secret\"}],\"future_extension\":{\"keep\":true},\"repository_path\":\"/private/repo\",\"cycles\":[{\"id\":\"c1\",\"future\":[1,null]}],\"attachments\":[{\"id\":\"a1\",\"task_id\":\"t1\",\"filename\":\"x.bin\",\"bytes\":[1,2],\"data\":\"payload-secret\"}]}"
+
+priv const VALID_V7: str = "{\"format\":\"openboard\",\"version\":7,\"exported_at\":1,\"projects\":[{\"id\":\"p1\",\"name\":\" One \",\"key\":\"one\",\"sort_order\":1,\"created_at\":1,\"theme_colors\":[\" #a1b2c3 \"],\"theme_intensity\":140,\"theme_grain\":-3}],\"lanes\":[{\"id\":\"backlog\",\"project_id\":\"p1\",\"name\":\"Backlog\",\"status\":\"backlog\",\"sort_order\":0},{\"id\":\"todo\",\"project_id\":\"p1\",\"name\":\"To Do\",\"status\":\"todo\",\"sort_order\":1},{\"id\":\"done\",\"project_id\":\"p1\",\"name\":\"Done\",\"status\":\"done\",\"sort_order\":2}],\"labels\":[{\"id\":\"l1\",\"project_id\":\"p1\",\"name\":\"Bug\",\"color\":\"red\",\"sort_order\":1}],\"modules\":[{\"id\":\"m1\",\"project_id\":\"p1\",\"name\":\"Launch\",\"sort_order\":1}],\"tasks\":[{\"id\":\"t1\",\"project_id\":\"p1\",\"lane_id\":\"todo\",\"number\":1,\"title\":\"  Ship  \",\"notes\":\"notes\",\"status\":\"todo\",\"priority\":\"normal\",\"due_date\":\"2024-02-29\",\"sort_order\":1,\"created_at\":1,\"completed_at\":null,\"label_ids\":[\"l1\",\"l1\"],\"kind\":\"bug\",\"cycle_id\":null,\"module_id\":\"m1\",\"archived_at\":null}],\"history\":[]}"
+
+priv const NUMBERING_V1: str = "{\"format\":\"openboard\",\"version\":1,\"exported_at\":1,\"projects\":[{\"id\":\"p1\",\"name\":\"Numbers\",\"sort_order\":1,\"created_at\":1}],\"tasks\":[{\"id\":\"t1\",\"project_id\":\"p1\",\"number\":3,\"title\":\"Three\",\"status\":\"todo\",\"priority\":\"none\",\"sort_order\":1,\"created_at\":1},{\"id\":\"t2\",\"project_id\":\"p1\",\"title\":\"Four\",\"status\":\"todo\",\"priority\":\"none\",\"sort_order\":2,\"created_at\":1},{\"id\":\"t3\",\"project_id\":\"p1\",\"title\":\"Five\",\"status\":\"done\",\"priority\":\"normal\",\"sort_order\":3,\"created_at\":1,\"completed_at\":9}]}"
+
+priv fn assert_import_rejected(text: str) {
+    match try import_openboard(text) {
+        .Err(error) => assert error.kind == .Import,
+        .Ok(_) => assert false,
+    }
+}
+
+test "the sample imports into the neutral snapshot and exports again" {
+    provide { std.sys.SystemFs } {
+        let transfer = import_openboard(sample_json()?)?
+        assert transfer.snapshot.projects.len() == 5
+        assert transfer.snapshot.tasks.len() == 56
+        assert transfer.snapshot.lanes.len() == 22
+        assert transfer.snapshot.labels.len() == 16
+        assert transfer.snapshot.modules.len() == 3
+        assert transfer.snapshot.projects[0].key == "OB"
+        assert transfer.snapshot.tasks[0].number == 1
+        let exported = export_openboard(transfer, 1795042800000)
+        let round_trip = import_openboard(exported)?
+        assert round_trip.snapshot.projects == transfer.snapshot.projects
+        assert round_trip.snapshot.lanes == transfer.snapshot.lanes
+        assert round_trip.snapshot.tasks == transfer.snapshot.tasks
+        assert round_trip.source.get("cycles")?.len() == 3
+        assert round_trip.source.get("pins")?.len() == 2
+    }
+}
+
+test "legacy documents receive lanes keys numbers themes and priority defaults" {
+    let transfer = import_openboard(LEGACY_V1)?
+    assert transfer.snapshot.projects.len() == 1
+    assert transfer.snapshot.projects[0].key == "OLD"
+    assert transfer.snapshot.projects[0].theme_mode == .Auto
+    assert transfer.snapshot.projects[0].theme_intensity == 50
+    assert transfer.snapshot.projects[0].theme_grain == 0
+    assert transfer.snapshot.lanes.len() == 4
+    assert transfer.snapshot.tasks.len() == 2
+    assert transfer.snapshot.tasks[0].number == 1
+    assert transfer.snapshot.tasks[1].number == 2
+    assert transfer.snapshot.tasks[0].priority == .High
+    assert transfer.snapshot.tasks[1].priority == .NoPriority
+    assert transfer.snapshot.tasks[0].status == .Doing
+    assert transfer.snapshot.tasks[1].status == .Done
+    assert transfer.snapshot.tasks[1].completed_at == Option.Some(7)
+    let domain_only = import_snapshot(LEGACY_V1)?
+    assert domain_only.tasks.len() == 2
+    let doing_lane_id = transfer.snapshot.tasks[0].lane_id.clone()
+    let done_lane_id = transfer.snapshot.tasks[1].lane_id.clone()
+    assert doing_lane_id != done_lane_id
+}
+
+test "snapshot export and import preserve domain records" {
+    let transfer = import_openboard(LEGACY_V1)?
+    let exported = export_snapshot(transfer.snapshot, 99)
+    let round_trip = import_openboard(exported)?
+    assert round_trip.snapshot.projects == transfer.snapshot.projects
+    assert round_trip.snapshot.lanes == transfer.snapshot.lanes
+    assert round_trip.snapshot.labels == transfer.snapshot.labels
+    assert round_trip.snapshot.modules == transfer.snapshot.modules
+    assert round_trip.snapshot.tasks == transfer.snapshot.tasks
+    assert round_trip.snapshot.sequences == transfer.snapshot.sequences
+}
+
+test "unknown extensions survive while local credentials and paths are not exported" {
+    let transfer = import_openboard(EXTENSION_V7)?
+    assert transfer.source.get("attachments")?.at(0)?.get_view("bytes") is .None
+    assert transfer.source.get("attachments")?.at(0)?.get_view("data") is .None
+    transfer.snapshot.projects[0].name = "Changed"
+    let exported = export_openboard(transfer, 2)
+    assert exported.contains("future_extension")
+    assert exported.contains("future_record")
+    assert exported.contains("cycles")
+    assert !exported.contains("agent_claim")
+    assert !exported.contains("secret")
+    assert !exported.contains("repository_path")
+    assert !exported.contains("/private/repo")
+    assert !exported.contains("payload-secret")
+    assert !exported.contains("\"bytes\"")
+    assert !exported.contains("\"data\"")
+    let round_trip = import_openboard(exported)?
+    assert round_trip.source.get("future_extension")?.get("keep")?.as_bool() == .Some(true)
+    assert round_trip.source.get("projects")?.at(0)?.get("future_record")?.get("keep")?.as_bool() == .Some(true)
+    assert round_trip.source.get("cycles")?.at(0)?.get("future")?.at(1)?.is_null()
+    assert round_trip.snapshot.projects[0].name == "Changed"
+    let clean = export_snapshot(transfer.snapshot, 3)
+    assert !clean.contains("future_extension")
+    assert !clean.contains("future_record")
+}
+
+test "known fields normalize defaults nulls labels and theme values" {
+    let transfer = import_openboard(VALID_V7)?
+    assert transfer.snapshot.projects[0].name == "One"
+    assert transfer.snapshot.projects[0].key == "ONE"
+    assert transfer.snapshot.projects[0].theme_colors[0] == "#A1B2C3"
+    assert transfer.snapshot.projects[0].theme_intensity == 100
+    assert transfer.snapshot.projects[0].theme_grain == 0
+    assert transfer.snapshot.tasks[0].title == "Ship"
+    assert transfer.snapshot.tasks[0].priority == .NoPriority
+    assert transfer.snapshot.tasks[0].label_ids.len() == 1
+    assert transfer.snapshot.tasks[0].kind == .Bug
+    assert transfer.snapshot.tasks[0].module_id == Option.Some("m1")
+    let nullable = import_openboard(VALID_V7.replace("\"due_date\":\"2024-02-29\"", "\"due_date\":null"))?
+    assert nullable.snapshot.tasks[0].due_date is .None
+    let claimed = import_openboard(VALID_V7.replace("\"version\":7", "\"version\":9").replace("\"archived_at\":null", "\"archived_at\":null,\"agent\":\" Claude-Code \",\"agent_session\":\"working\""))?
+    assert claimed.snapshot.tasks[0].agent == "claude-code"
+    assert claimed.snapshot.tasks[0].agent_session == .Idle
+    let invalid_agent = import_openboard(VALID_V7.replace("\"version\":7", "\"version\":9").replace("\"archived_at\":null", "\"archived_at\":null,\"agent\":\"bad agent\",\"agent_session\":\"working\""))?
+    assert invalid_agent.snapshot.tasks[0].agent == ""
+    assert invalid_agent.snapshot.tasks[0].agent_session == .Absent
+}
+
+test "legacy task numbers are allocated above existing numbers" {
+    let transfer = import_openboard(NUMBERING_V1)?
+    assert transfer.snapshot.tasks[0].number == 3
+    assert transfer.snapshot.tasks[1].number == 4
+    assert transfer.snapshot.tasks[2].number == 5
+    assert transfer.snapshot.sequences[0].next_number == 6
+    assert transfer.snapshot.tasks[2].completed_at == Option.Some(9)
+}
+
+test "malformed documents and invalid domain references return import errors" {
+    assert_import_rejected("not json")
+    assert_import_rejected(VALID_V7.replace("\"openboard\"", "\"somethingelse\""))
+    assert_import_rejected(VALID_V7.replace("\"version\":7", "\"version\":16"))
+    assert_import_rejected(VALID_V7.replace("\"version\":7", "\"version\":\"7\""))
+    assert_import_rejected(VALID_V7.replace("\"tasks\":[", "\"tasks_missing\":["))
+    assert_import_rejected(VALID_V7.replace("2024-02-29", "2026-02-30"))
+    assert_import_rejected(VALID_V7.replace("\"To Do\"", "\"  \""))
+    assert_import_rejected(VALID_V7.replace("\"  Ship  \"", "\"   \""))
+    assert_import_rejected(VALID_V7.replace("\"project_id\":\"p1\",\"lane_id\":\"todo\"", "\"project_id\":\"missing\",\"lane_id\":\"todo\""))
+    assert_import_rejected(VALID_V7.replace("\"module_id\":\"m1\"", "\"module_id\":\"missing\""))
+    assert_import_rejected(VALID_V7.replace("\"label_ids\":[\"l1\",\"l1\"]", "\"label_ids\":[\"missing\"]"))
+    assert_import_rejected(VALID_V7.replace("\"id\":\"todo\"", "\"id\":\"backlog\""))
+    assert_import_rejected(VALID_V7.replace("#a1b2c3", "red"))
+    assert_import_rejected(VALID_V7.replace("\"priority\":\"normal\"", "\"priority\":\"urgent-ish\""))
+    assert_import_rejected(NUMBERING_V1.replace("\"id\":\"t2\"", "\"id\":\"t1\""))
+    assert_import_rejected(NUMBERING_V1.replace("\"title\":\"Four\"", "\"number\":3,\"title\":\"Four\""))
+}
+
+test "duplicate project keys are made unique like OpenBoard imports" {
+    let document = VALID_V7.replace("}],\"lanes\":", "},{\"id\":\"p2\",\"name\":\"Two\",\"key\":\"ONE\",\"sort_order\":2,\"created_at\":2}],\"lanes\":")
+    let transfer = import_openboard(document)?
+    assert transfer.snapshot.projects.len() == 2
+    assert transfer.snapshot.projects[0].key == "ONE"
+    assert transfer.snapshot.projects[1].key == "ONE2"
+}
+
+test "current empty documents import without selecting a store" {
+    let transfer = import_openboard("{\"format\":\"openboard\",\"version\":15,\"exported_at\":1,\"projects\":[],\"tasks\":[]}")?
+    assert transfer.snapshot.projects.len() == 0
+    assert transfer.snapshot.tasks.len() == 0
+    assert transfer.snapshot.data_version == 0
+}
+
+test "invalid project keys use the OpenBoard suggestion fallback" {
+    let transfer = import_openboard(VALID_V7.replace("\"key\":\"one\"", "\"key\":\"not valid!\""))?;
+    assert transfer.snapshot.projects[0].key == "ONE";
+}
+
+test "cross-project lane references use the OpenBoard fallback" {
+    let document = VALID_V7
+        .replace("}],\"lanes\":", "},{\"id\":\"p2\",\"name\":\"Two\",\"key\":\"TWO\",\"sort_order\":2,\"created_at\":2}],\"lanes\":")
+        .replace("\"project_id\":\"p1\",\"lane_id\":\"todo\"", "\"project_id\":\"p2\",\"lane_id\":\"todo\"")
+        .replace("\"label_ids\":[\"l1\",\"l1\"]", "\"label_ids\":[]")
+        .replace("\"module_id\":\"m1\"", "\"module_id\":null")
+    let transfer = import_openboard(document)?;
+    assert transfer.snapshot.tasks[0].project_id == "p2"
+    assert transfer.snapshot.tasks[0].lane_id != "todo"
+}

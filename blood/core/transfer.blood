@@ -1,0 +1,1155 @@
+namespace bloody_board_core
+
+// OpenBoard JSON is an interchange format only. This file converts it to and from BB-4's
+// in-memory Snapshot; it does not open a store, choose a persistence format, or mutate a store.
+// Store execution remains an integration task for BB-21: it must commit a snapshot through the
+// Storage transaction boundary rather than treating this converter as a persistence adapter.
+//
+// OpenBoardTransfer keeps a sanitized source DOM alongside the neutral snapshot. Unknown object
+// members and collections for features not represented by Snapshot (cycles, pins, history, links,
+// and attachments) therefore survive an import/export round trip opaquely. They are not implemented
+// domain behavior. Sensitive local fields are removed recursively at import and before export.
+// export_openboard preserves safe unknown extensions; export_snapshot deliberately emits clean current
+// OpenBoard JSON without extensions. Opaque features are not implemented domain behavior.
+
+pub const OPENBOARD_FORMAT: str = "openboard"
+pub const OPENBOARD_VERSION: u64 = 15
+
+@derive(Eq)
+pub struct OpenBoardTransfer {
+    pub snapshot: Snapshot
+    pub source: std.json.Value
+}
+
+priv struct JsonMember {
+    priv key: str
+    priv value: std.json.Value
+}
+
+priv fn import_error(message: str) -> Error {
+    Error { kind: .Import, message: message.clone() }
+}
+
+priv fn import_unwrap<T: std.Clone>(result: Result<T, Error>) -> T fails { Error } {
+    match result {
+        .Ok(value) => value.clone(),
+        .Err(error) => fail Error {
+            kind: .Import,
+            message: error.message.clone(),
+            id: error.id.clone(),
+            field: error.field.clone(),
+        },
+    }
+}
+
+priv fn empty_array() -> std.json.Value {
+    .List { items: std.buf.new<std.json.Value>() }
+}
+
+priv fn empty_object() -> std.json.Value {
+    std.json.object().finish()
+}
+
+priv fn json_string(value: str) -> std.json.Value {
+    .Str { value: value.clone() }
+}
+
+priv fn json_bool(value: bool) -> std.json.Value {
+    .Bool { value }
+}
+
+priv fn json_i64(value: i64) -> std.json.Value {
+    std.json.Value.from_i64(value)
+}
+
+priv fn json_u64(value: u64) -> std.json.Value {
+    std.json.Value.from_u64(value)
+}
+
+priv fn json_option_string(value: Option<str>) -> std.json.Value {
+    match value {
+        .Some(text) => json_string(text),
+        .None => .Null,
+    }
+}
+
+priv fn json_option_i64(value: Option<i64>) -> std.json.Value {
+    match value {
+        .Some(number) => json_i64(number),
+        .None => .Null,
+    }
+}
+
+priv fn json_string_list(values: Vec<str>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for value in values {
+        items.push(json_string(value))
+    }
+    .List { items }
+}
+
+priv fn json_array(values: Vec<std.json.Value>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for value in values {
+        items.push(value.clone())
+    }
+    .List { items }
+}
+
+priv fn json_member(key: str, value: std.json.Value) -> JsonMember {
+    JsonMember { key: key.clone(), value: value.clone() }
+}
+
+/// Clone a field out of a DOM object while retaining the distinction between missing and null.
+priv fn json_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    value.get_view(key).cloned()
+}
+
+priv fn json_collection(value: std.json.Value, key: str, required: bool) -> std.json.Value fails { Error } {
+    match json_field(value, key) {
+        .Some(collection) => {
+            if collection.is_array() {
+                collection.clone()
+            } else {
+                fail import_error("OpenBoard field '${key}' must be an array.")
+            }
+        },
+        .None => {
+            if required {
+                fail import_error("OpenBoard field '${key}' is required.")
+            } else {
+                empty_array()
+            }
+        },
+    }
+}
+
+priv fn collection_or_empty(value: std.json.Value, key: str) -> std.json.Value {
+    json_field(value, key) ?? empty_array()
+}
+
+priv fn require_string(value: std.json.Value, context: str) -> str fails { Error } {
+    match value.as_str() {
+        .Some(text) => text,
+        .None => fail import_error("${context} must be a string."),
+    }
+}
+
+priv fn required_string(value: std.json.Value, key: str) -> str fails { Error } {
+    match json_field(value, key) {
+        .Some(field) => require_string(field, "OpenBoard field '${key}'")?,
+        .None => fail import_error("OpenBoard field '${key}' is required."),
+    }
+}
+
+priv fn optional_string(value: std.json.Value, key: str, default: str) -> str fails { Error } {
+    match json_field(value, key) {
+        .Some(field) => require_string(field, "OpenBoard field '${key}'")?,
+        .None => default.clone(),
+    }
+}
+
+priv fn nullable_string(value: std.json.Value, key: str) -> Option<str> fails { Error } {
+    match json_field(value, key) {
+        .Some(field) => {
+            if field.is_null() {
+                Option.None
+            } else {
+                Option.Some(require_string(field, "OpenBoard field '${key}'")?)
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn require_i64(value: std.json.Value, context: str) -> i64 fails { Error } {
+    match value.as_i64() {
+        .Some(number) => number,
+        .None => fail import_error("${context} must be a signed 64-bit integer."),
+    }
+}
+
+priv fn required_i64(value: std.json.Value, key: str) -> i64 fails { Error } {
+    match json_field(value, key) {
+        .Some(field) => require_i64(field, "OpenBoard field '${key}'")?,
+        .None => fail import_error("OpenBoard field '${key}' is required."),
+    }
+}
+
+priv fn optional_i64(value: std.json.Value, key: str, default: i64) -> i64 fails { Error } {
+    match json_field(value, key) {
+        .Some(field) => require_i64(field, "OpenBoard field '${key}'")?,
+        .None => default,
+    }
+}
+
+priv fn nullable_i64(value: std.json.Value, key: str) -> Option<i64> fails { Error } {
+    match json_field(value, key) {
+        .Some(field) => {
+            if field.is_null() {
+                Option.None
+            } else {
+                Option.Some(require_i64(field, "OpenBoard field '${key}'")?)
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn required_u64(value: std.json.Value, key: str) -> u64 fails { Error } {
+    match json_field(value, key) {
+        .Some(field) => match field.as_u64() {
+            .Some(number) => number,
+            .None => fail import_error("OpenBoard field '${key}' must be an unsigned 64-bit integer."),
+        },
+        .None => fail import_error("OpenBoard field '${key}' is required."),
+    }
+}
+
+priv fn optional_bool(value: std.json.Value, key: str, default: bool) -> bool fails { Error } {
+    match json_field(value, key) {
+        .Some(field) => match field.as_bool() {
+            .Some(flag) => flag,
+            .None => fail import_error("OpenBoard field '${key}' must be a boolean."),
+        },
+        .None => default,
+    }
+}
+
+priv fn string_array_field(value: std.json.Value, key: str) -> Vec<str> fails { Error } {
+    match json_field(value, key) {
+        .None => [],
+        .Some(array) => {
+            if !array.is_array() {
+                fail import_error("OpenBoard field '${key}' must be an array of strings.")
+            }
+            let out: Vec<str> = []
+            for i in 0..array.len() {
+                match array.at_view(i) {
+                    .Some(item) => out.push(require_string(item.clone(), "OpenBoard field '${key}' item")?),
+                    .None => fail import_error("OpenBoard field '${key}' item is missing."),
+                }
+            }
+            out
+        },
+    }
+}
+
+/// Domain-known objects reject ambiguous duplicate members. Unknown members elsewhere remain
+/// opaque DOM values and are preserved by the source document.
+priv fn ensure_unique_keys(value: std.json.Value, context: str) fails { Error } {
+    if !value.is_object() {
+        fail import_error("${context} must be an object.")
+    }
+    match value {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                for j in 0..keys.len() {
+                    if j > i && keys.get(i) == keys.get(j) {
+                        fail import_error("${context} contains duplicate field '${keys.get(i)}'.")
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn validate_envelope(document: std.json.Value) fails { Error } {
+    ensure_unique_keys(document, "OpenBoard document")?
+    let format = required_string(document, "format")?
+    if format != OPENBOARD_FORMAT {
+        fail import_error("Unknown OpenBoard file format '${format}'.")
+    }
+    let version = required_u64(document, "version")?
+    if version > OPENBOARD_VERSION {
+        fail import_error("This file was exported by a newer OpenBoard (format version ${version}).")
+    }
+    let _ = required_i64(document, "exported_at")?
+    let _ = json_collection(document, "projects", true)?
+    let _ = json_collection(document, "tasks", true)?
+    let _ = json_collection(document, "lanes", false)?
+    let _ = json_collection(document, "labels", false)?
+    let _ = json_collection(document, "cycles", false)?
+    let _ = json_collection(document, "modules", false)?
+    let _ = json_collection(document, "pins", false)?
+    let _ = json_collection(document, "history", false)?
+    let _ = json_collection(document, "links", false)?
+    let _ = json_collection(document, "outside_links", false)?
+    let _ = json_collection(document, "attachments", false)?
+}
+
+priv fn parse_document(text: str) -> std.json.Value fails { Error } {
+    let parsed = try std.json.Value.parse(text)
+    match parsed {
+        .Ok(document) => document,
+        .Err(error) => fail import_error("This is not an OpenBoard export file (${error.format()})."),
+    }
+}
+
+priv fn parse_status(value: std.json.Value, key: str) -> TaskStatus fails { Error } {
+    let text = required_string(value, key)?
+    match parse_task_status(text) {
+        .Some(status) => status,
+        .None => fail import_error("OpenBoard field '${key}' has an unknown task status '${text}'."),
+    }
+}
+
+priv fn parse_priority_field(value: std.json.Value) -> Priority fails { Error } {
+    let text = required_string(value, "priority")?
+    match parse_priority(text) {
+        .Some(priority) => priority,
+        .None => fail import_error("OpenBoard task has an unknown priority '${text}'."),
+    }
+}
+
+priv fn parse_kind_field(value: std.json.Value) -> TaskKind fails { Error } {
+    let text = optional_string(value, "kind", "task")?
+    match parse_task_kind(text) {
+        .Some(kind) => kind,
+        .None => fail import_error("OpenBoard task has an unknown kind '${text}'."),
+    }
+}
+
+priv fn parse_theme_field(value: std.json.Value) -> ThemeMode fails { Error } {
+    let text = optional_string(value, "theme_mode", "auto")?
+    match parse_theme_mode(text) {
+        .Some(mode) => mode,
+        .None => fail import_error("OpenBoard project has an unknown theme mode '${text}'."),
+    }
+}
+
+priv fn parse_agent_session_field(value: std.json.Value) -> AgentSession fails { Error } {
+    let text = optional_string(value, "agent_session", "")?
+    match parse_agent_session(text) {
+        .Some(session) => session,
+        .None => fail import_error("OpenBoard task has an unknown agent session '${text}'."),
+    }
+}
+
+priv fn transfer_project_key_taken(existing: Vec<Project>, key: str) -> bool {
+    for project in existing {
+        if project.key == key { return true }
+    }
+    false
+}
+
+priv fn transfer_unique_project_key(existing: Vec<Project>, base: str) -> str fails { Error } {
+    if !transfer_project_key_taken(existing, base) { return base.clone() }
+    loop (suffix: u64 = 2) {
+        let digits = transfer_decimal_u64(suffix)
+        if digits.len() >= 5 { fail import_error("No project key is available.") }
+        let keep = std.num.min(base.len(), 5 - digits.len())
+        let candidate = "${base[0..keep].clone()}${digits}"
+        if !transfer_project_key_taken(existing, candidate) { return candidate }
+        continue(suffix + 1)
+    }
+}
+
+priv fn parse_project(
+    value: std.json.Value,
+    index: u64,
+    version: u64,
+    existing: Vec<Project>,
+) -> Project fails { Error } {
+    ensure_unique_keys(value, "OpenBoard project")?
+    let id = required_string(value, "id")?
+    let name = required_string(value, "name")?
+    for project in existing {
+        if project.id == id {
+            fail import_error("Project id ${id} appears twice.")
+        }
+    }
+    let supplied_key = optional_string(value, "key", "")?
+    let requested_key = if supplied_key.trim().is_empty() {
+        suggest_project_key(name)
+    } else {
+        match try normalize_project_key(supplied_key) {
+            .Ok(key) => key,
+            .Err(_) => suggest_project_key(name),
+        }
+    }
+    let key = transfer_unique_project_key(existing, requested_key)?
+    let supplied_color = optional_string(value, "color", "")?
+    let color = if supplied_color.trim().is_empty() {
+        default_project_color(index)
+    } else {
+        supplied_color.trim().clone()
+    }
+    let supplied_icon = optional_string(value, "icon", "")?
+    let icon = if version < 8 && supplied_icon.trim().is_empty() {
+        "folder"
+    } else {
+        supplied_icon.trim().clone()
+    }
+    let project = Project {
+        id,
+        name,
+        key,
+        notes: optional_string(value, "notes", "")?,
+        archived: optional_bool(value, "archived", false)?,
+        sort_order: required_i64(value, "sort_order")?,
+        created_at: required_i64(value, "created_at")?,
+        icon,
+        color,
+        theme_colors: string_array_field(value, "theme_colors")?,
+        theme_mode: parse_theme_field(value)?,
+        theme_intensity: optional_i64(value, "theme_intensity", 50)?,
+        theme_grain: optional_i64(value, "theme_grain", 0)?,
+    }
+    import_unwrap(try normalize_project(project))?
+}
+
+priv fn parse_lane(value: std.json.Value) -> Lane fails { Error } {
+    ensure_unique_keys(value, "OpenBoard lane")?
+    let lane = Lane {
+        id: required_string(value, "id")?,
+        project_id: required_string(value, "project_id")?,
+        name: required_string(value, "name")?,
+        status: parse_status(value, "status")?,
+        sort_order: required_i64(value, "sort_order")?,
+    }
+    import_unwrap(try normalize_lane(lane))?
+}
+
+priv fn parse_label(value: std.json.Value) -> Label fails { Error } {
+    ensure_unique_keys(value, "OpenBoard label")?
+    let label = Label {
+        id: required_string(value, "id")?,
+        project_id: required_string(value, "project_id")?,
+        name: required_string(value, "name")?,
+        color: required_string(value, "color")?,
+        sort_order: required_i64(value, "sort_order")?,
+    }
+    import_unwrap(try normalize_label(label))?
+}
+
+priv fn parse_module(value: std.json.Value) -> Module fails { Error } {
+    ensure_unique_keys(value, "OpenBoard module")?
+    let module = Module {
+        id: required_string(value, "id")?,
+        project_id: required_string(value, "project_id")?,
+        name: required_string(value, "name")?,
+        description: optional_string(value, "description", "")?,
+        sort_order: required_i64(value, "sort_order")?,
+        archived: optional_bool(value, "archived", false)?,
+    }
+    import_unwrap(try normalize_module(module))?
+}
+
+priv fn normalize_imported_agent(value: str) -> str {
+    let name = std.text.ascii_lower_str(value.trim())
+    if name.is_empty() || name.len() > 32 { return "" }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '.' && c != '-' && c != '_' { return "" }
+    }
+    name.clone()
+}
+
+priv fn parse_task(value: std.json.Value, version: u64) -> Task fails { Error } {
+    ensure_unique_keys(value, "OpenBoard task")?
+    // Cycle and commit fields are opaque compatibility payloads, not cycle or Git behavior.
+    let imported_commit_id = nullable_string(value, "commit_id")?
+    let imported_commit_date = nullable_string(value, "commit_date")?
+    let commit_id: Option<str> = if version >= 10 { imported_commit_id } else { Option.None }
+    let commit_date: Option<str> = if version >= 10 { imported_commit_date } else { Option.None }
+    let imported_agent = normalize_imported_agent(optional_string(value, "agent", "")?)
+    let imported_session = parse_agent_session_field(value)?
+    let agent = if version >= 9 { imported_agent } else { "" }
+    let agent_session: AgentSession = if version >= 9 { imported_session } else { .Absent }
+    let task = Task {
+        id: required_string(value, "id")?,
+        project_id: required_string(value, "project_id")?,
+        lane_id: optional_string(value, "lane_id", "")?,
+        number: optional_i64(value, "number", 0)?,
+        title: required_string(value, "title")?,
+        notes: optional_string(value, "notes", "")?,
+        status: parse_status(value, "status")?,
+        priority: parse_priority_field(value)?,
+        due_date: nullable_string(value, "due_date")?,
+        sort_order: required_i64(value, "sort_order")?,
+        created_at: required_i64(value, "created_at")?,
+        completed_at: nullable_i64(value, "completed_at")?,
+        label_ids: string_array_field(value, "label_ids")?,
+        kind: parse_kind_field(value)?,
+        cycle_id: nullable_string(value, "cycle_id")?,
+        module_id: nullable_string(value, "module_id")?,
+        commit_id,
+        commit_date,
+        archived_at: nullable_i64(value, "archived_at")?,
+        agent,
+        agent_session,
+    }
+    task
+}
+
+priv fn transfer_find_project(projects: Vec<Project>, id: str) -> Option<Project> {
+    for project in projects {
+        if project.id == id { return Option.Some(project.clone()) }
+    }
+    Option.None
+}
+
+priv fn find_lane(lanes: Vec<Lane>, id: str) -> Option<Lane> {
+    for lane in lanes {
+        if lane.id == id { return Option.Some(lane.clone()) }
+    }
+    Option.None
+}
+
+priv fn find_module(modules: Vec<Module>, id: str) -> Option<Module> {
+    for module in modules {
+        if module.id == id { return Option.Some(module.clone()) }
+    }
+    Option.None
+}
+
+priv fn first_lane_with_status(snapshot: Snapshot, project_id: str, status: TaskStatus) -> Option<Lane> {
+    for lane in snapshot.lanes {
+        if lane.project_id == project_id && lane.status == status { return Option.Some(lane.clone()) }
+    }
+    Option.None
+}
+
+priv fn first_project_lane(snapshot: Snapshot, project_id: str) -> Option<Lane> {
+    for lane in snapshot.lanes {
+        if lane.project_id == project_id { return Option.Some(lane.clone()) }
+    }
+    Option.None
+}
+
+priv fn resolve_task_lane(snapshot: Snapshot, task: Task) -> Lane fails { Error } {
+    if !task.lane_id.trim().is_empty() {
+        match find_lane(snapshot.lanes, task.lane_id) {
+            .Some(lane) => {
+                if lane.project_id == task.project_id { return lane }
+            },
+            .None => {},
+        }
+    }
+    match first_lane_with_status(snapshot, task.project_id, task.status) {
+        .Some(lane) => lane,
+        .None => match first_project_lane(snapshot, task.project_id) {
+            .Some(lane) => lane,
+            .None => fail import_error("Task '${task.id}' has no lane in project '${task.project_id}'."),
+        },
+    }
+}
+
+priv fn transfer_decimal_u64(value: u64) -> str {
+    let out = std.text.with_capacity(8)
+    std.text.push_u64(mut out, value)
+    out
+}
+
+priv fn lane_id_taken(lanes: Vec<Lane>, id: str) -> bool {
+    for lane in lanes {
+        if lane.id == id { return true }
+    }
+    false
+}
+
+priv fn allocate_lane_id(mut snapshot: Snapshot) -> str {
+    loop {
+        let id = "lane-${transfer_decimal_u64(snapshot.next_lane_id)}"
+        snapshot.next_lane_id += 1
+        if !lane_id_taken(snapshot.lanes, id) { return id }
+    }
+}
+
+priv fn add_default_lanes(mut snapshot: Snapshot, project_id: str) fails { Error } {
+    let backlog = allocate_lane_id(mut snapshot)
+    let todo = allocate_lane_id(mut snapshot)
+    let doing = allocate_lane_id(mut snapshot)
+    let done = allocate_lane_id(mut snapshot)
+    let lanes = import_unwrap(try default_lanes(project_id, [backlog, todo, doing, done]))?
+    for lane in lanes {
+        snapshot.lanes.push(lane.clone())
+    }
+}
+
+priv fn ordered_project_lanes(lanes: Vec<Lane>) -> Vec<Lane> {
+    let backlog: Vec<Lane> = []
+    let board: Vec<Lane> = []
+    for lane in lanes {
+        if lane.status == .Backlog {
+            backlog.push(lane.clone())
+        } else {
+            board.push(lane.clone())
+        }
+    }
+    let ordered: Vec<Lane> = []
+    for lane in backlog {
+        ordered.push(lane.clone())
+    }
+    for lane in board {
+        ordered.push(lane.clone())
+    }
+    ordered
+}
+
+priv fn transfer_replace_project_lanes(mut snapshot: Snapshot, project_id: str, ordered: Vec<Lane>) {
+    let remaining: Vec<Lane> = []
+    for lane in snapshot.lanes {
+        if lane.project_id != project_id { remaining.push(lane.clone()) }
+    }
+    for lane in ordered {
+        remaining.push(lane.clone())
+    }
+    snapshot.lanes = move remaining
+}
+
+priv fn ensure_project_lanes(mut snapshot: Snapshot) fails { Error } {
+    let project_ids: Vec<str> = []
+    for project in snapshot.projects {
+        project_ids.push(project.id.clone())
+    }
+    for project_id in project_ids {
+        let count: u64 = 0
+        for lane in snapshot.lanes {
+            if lane.project_id == project_id { count += 1 }
+        }
+        if count == 0 { add_default_lanes(mut snapshot, project_id)? }
+        let project_lanes: Vec<Lane> = []
+        for lane in snapshot.lanes {
+            if lane.project_id == project_id { project_lanes.push(lane.clone()) }
+        }
+        let ordered = ordered_project_lanes(project_lanes)
+        let normalized = import_unwrap(try normalize_project_lanes(project_id, ordered))?
+        transfer_replace_project_lanes(mut snapshot, project_id, normalized)
+    }
+}
+
+priv fn check_unique_task_ids(tasks: Vec<Task>) fails { Error } {
+    for i in 0..tasks.len() {
+        for j in 0..i {
+            if tasks[i].id == tasks[j].id {
+                fail import_error("Task id ${tasks[i].id} appears twice.")
+            }
+        }
+    }
+}
+
+priv fn check_task_numbers(tasks: Vec<Task>) fails { Error } {
+    for i in 0..tasks.len() {
+        let number = tasks[i].number
+        if number > 0 {
+            let _ = import_unwrap(try validate_task_number(number))?
+            for j in 0..i {
+                if tasks[i].project_id == tasks[j].project_id && tasks[j].number == number {
+                    fail import_error("Task number ${number} appears twice in project '${tasks[i].project_id}'.")
+                }
+            }
+        }
+    }
+}
+
+priv fn rebuild_sequences(mut snapshot: Snapshot) fails { Error } {
+    snapshot.sequences = []
+    for project in snapshot.projects {
+        let next: i64 = 1
+        for task in snapshot.tasks {
+            if task.project_id == project.id && task.number >= next {
+                if task.number == std.i64.MAX {
+                    fail import_error("Task number space is exhausted for project '${project.id}'.")
+                }
+                next = task.number + 1
+            }
+        }
+        snapshot.sequences.push(TaskSequence { project_id: project.id.clone(), next_number: next })
+    }
+}
+
+priv fn take_next_number(mut snapshot: Snapshot, project_id: str) -> i64 fails { Error } {
+    for sequence in mut snapshot.sequences {
+        if sequence.project_id == project_id {
+            if sequence.next_number <= 0 || sequence.next_number == std.i64.MAX {
+                fail import_error("Task number space is exhausted for project '${project_id}'.")
+            }
+            let number = sequence.next_number
+            sequence.next_number += 1
+            return number
+        }
+    }
+    fail import_error("No task sequence exists for project '${project_id}'.")
+}
+
+priv fn allocate_legacy_numbers(mut snapshot: Snapshot) fails { Error } {
+    for i in 0..snapshot.tasks.len() {
+        if snapshot.tasks[i].number <= 0 {
+            let project_id = snapshot.tasks[i].project_id.clone()
+            let number = take_next_number(mut snapshot, project_id)?
+            snapshot.tasks[i].number = number
+        }
+    }
+}
+
+priv fn normalize_imported_tasks(mut snapshot: Snapshot) fails { Error } {
+    for i in 0..snapshot.tasks.len() {
+        let task = snapshot.tasks[i].clone()
+        let lane = match find_lane(snapshot.lanes, task.lane_id) {
+            .Some(lane) => lane,
+            .None => fail import_error("Task '${task.id}' has no resolved lane."),
+        }
+        let module: Option<Module> = match task.module_id.clone() {
+            .Some(id) => find_module(snapshot.modules, id),
+            .None => Option.None,
+        }
+        if task.module_id is .Some && module is .None {
+            fail import_error("Task '${task.id}' references a missing module.")
+        }
+        let normalized = import_unwrap(try normalize_task(task, lane, snapshot.labels, module))?
+        snapshot.tasks[i] = normalized
+    }
+}
+
+priv fn finish_import_snapshot(mut snapshot: Snapshot) -> Snapshot {
+    snapshot.next_project_id = snapshot.projects.len() + 1
+    snapshot.next_lane_id = snapshot.lanes.len() + 1
+    snapshot.next_task_id = snapshot.tasks.len() + 1
+    snapshot.next_label_id = snapshot.labels.len() + 1
+    snapshot.next_module_id = snapshot.modules.len() + 1
+    snapshot.data_version = 0
+    snapshot.clone()
+}
+
+priv fn import_snapshot_document(document: std.json.Value) -> Snapshot fails { Error } {
+    let version = required_u64(document, "version")?
+    let projects_json = json_collection(document, "projects", true)?
+    let lanes_json = json_collection(document, "lanes", false)?
+    let labels_json = json_collection(document, "labels", false)?
+    let modules_json = json_collection(document, "modules", false)?
+    let tasks_json = json_collection(document, "tasks", true)?
+    let snapshot = Snapshot.empty()
+
+    for i in 0..projects_json.len() {
+        let .Some(record) = projects_json.at_view(i) else {
+            fail import_error("OpenBoard project is missing.")
+        }
+        let project = parse_project(record.clone(), i, version, snapshot.projects)?
+        snapshot.projects.push(project)
+    }
+
+    for i in 0..lanes_json.len() {
+        let .Some(record) = lanes_json.at_view(i) else {
+            fail import_error("OpenBoard lane is missing.")
+        }
+        let lane = parse_lane(record.clone())?
+        if transfer_find_project(snapshot.projects, lane.project_id) is .None {
+            fail import_error("Lane '${lane.name}' belongs to a project that is not in the file.")
+        }
+        for existing in snapshot.lanes {
+            if existing.id == lane.id { fail import_error("Lane id ${lane.id} appears twice.") }
+        }
+        snapshot.lanes.push(lane)
+    }
+    ensure_project_lanes(mut snapshot)?
+
+    for i in 0..labels_json.len() {
+        let .Some(record) = labels_json.at_view(i) else {
+            fail import_error("OpenBoard label is missing.")
+        }
+        let label = parse_label(record.clone())?
+        if transfer_find_project(snapshot.projects, label.project_id) is .None {
+            fail import_error("Label '${label.name}' belongs to a project that is not in the file.")
+        }
+        for existing in snapshot.labels {
+            if existing.id == label.id { fail import_error("Label id ${label.id} appears twice.") }
+        }
+        snapshot.labels.push(label)
+    }
+
+    for i in 0..modules_json.len() {
+        let .Some(record) = modules_json.at_view(i) else {
+            fail import_error("OpenBoard module is missing.")
+        }
+        let module = parse_module(record.clone())?
+        if transfer_find_project(snapshot.projects, module.project_id) is .None {
+            fail import_error("Module '${module.name}' belongs to a project that is not in the file.")
+        }
+        for existing in snapshot.modules {
+            if existing.id == module.id { fail import_error("Module id ${module.id} appears twice.") }
+        }
+        snapshot.modules.push(module)
+    }
+
+    for i in 0..tasks_json.len() {
+        let .Some(record) = tasks_json.at_view(i) else {
+            fail import_error("OpenBoard task is missing.")
+        }
+        let task = parse_task(record.clone(), version)?
+        if transfer_find_project(snapshot.projects, task.project_id) is .None {
+            fail import_error("Task '${task.title}' belongs to a project that is not in the file.")
+        }
+        snapshot.tasks.push(task)
+    }
+    check_unique_task_ids(snapshot.tasks)?
+
+    // Resolve lanes before assigning legacy numbers, then derive status/completion together.
+    for i in 0..snapshot.tasks.len() {
+        let task = snapshot.tasks[i].clone()
+        let lane = resolve_task_lane(snapshot, task)?
+        let completed_at: Option<i64> = if lane.status != .Done {
+            Option.None
+        } else if task.status == .Done || task.completed_at is .Some {
+            task.completed_at
+        } else {
+            Option.Some(task.created_at)
+        }
+        // File claims are stale credentials, never live ownership in this conversion.
+        let session: AgentSession = if task.agent.is_empty() || lane.status == .Done || task.archived_at is .Some {
+            .Absent
+        } else if task.agent_session is .Working | .Blocked {
+            .Idle
+        } else {
+            task.agent_session
+        }
+        snapshot.tasks[i] = Task {
+            lane_id: lane.id.clone(),
+            status: lane.status,
+            completed_at,
+            agent_session: session,
+            ..task
+        }
+    }
+
+    check_task_numbers(snapshot.tasks)?
+    rebuild_sequences(mut snapshot)?
+    allocate_legacy_numbers(mut snapshot)?
+    normalize_imported_tasks(mut snapshot)?
+    finish_import_snapshot(mut snapshot)
+}
+
+/// Convert a parsed OpenBoard DOM value into the neutral in-memory snapshot.
+/// This domain-only view does not carry extensions; use `import_openboard` for lossless transfer.
+pub fn snapshot_from_openboard(document: std.json.Value) -> Snapshot fails { Error } {
+    validate_envelope(document)?
+    import_snapshot_document(document)?
+}
+
+/// Parse and validate an OpenBoard document without touching a store.
+pub fn import_openboard(text: str) -> OpenBoardTransfer fails { Error } {
+    let document = parse_document(text)?
+    let clean_source = sanitize_document(document)
+    let snapshot = snapshot_from_openboard(document)?
+    OpenBoardTransfer { snapshot, source: clean_source }
+}
+
+/// Domain-only convenience for callers that do not need extension passthrough. Use
+/// `import_openboard` and `export_openboard` when unknown fields must survive the round trip.
+pub fn import_snapshot(text: str) -> Snapshot fails { Error } {
+    let transfer = import_openboard(text)?
+    transfer.snapshot
+}
+
+priv fn object_members(value: std.json.Value) -> Vec<JsonMember> {
+    let members: Vec<JsonMember> = []
+    match value {
+        .Object { keys, values } => {
+            let count = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..count {
+                members.push(JsonMember {
+                    key: keys.get(i).clone(),
+                    value: values.get(i).clone(),
+                })
+            }
+        },
+        _ => {},
+    }
+    members
+}
+
+priv fn replacement_value(replacements: Vec<JsonMember>, key: str) -> Option<std.json.Value> {
+    for member in replacements {
+        if member.key == key { return Option.Some(member.value.clone()) }
+    }
+    Option.None
+}
+
+/// Replace known fields in place and append newly introduced fields. All other source members,
+/// including unknown extensions, retain their original order and values.
+priv fn replace_fields(original: std.json.Value, replacements: Vec<JsonMember>) -> std.json.Value {
+    let original_keys: Vec<str> = []
+    match original {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                original_keys.push(keys.get(i).clone())
+            }
+        },
+        _ => {},
+    }
+    let output = std.json.object()
+    match original {
+        .Object { keys, values } => {
+            let count = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..count {
+                let key = keys.get(i).clone()
+                match replacement_value(replacements, key) {
+                    .Some(value) => output.push(key, value),
+                    .None => output.push(key, values.get(i).clone()),
+                }
+            }
+        },
+        _ => {},
+    }
+    for member in replacements {
+        if !original_keys.contains(member.key) {
+            output.push(member.key, member.value)
+        }
+    }
+    output.finish()
+}
+
+priv fn merge_record(original: Option<std.json.Value>, generated: std.json.Value) -> std.json.Value {
+    match original {
+        .Some(source) => replace_fields(source, object_members(generated)),
+        .None => generated,
+    }
+}
+
+priv fn find_record(collection: std.json.Value, id: str) -> Option<std.json.Value> {
+    for i in 0..collection.len() {
+        match collection.at_view(i) {
+            .Some(record) => {
+                match record.get_view("id") {
+                    .Some(candidate) => {
+                        let matches = match candidate {
+                            .Str { value } => value == id,
+                            _ => false,
+                        }
+                        if matches { return Option.Some(record.to_owned()) }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+    Option.None
+}
+
+priv fn sensitive_key(key: str) -> bool {
+    key == "agent_claim" || key == "claim_key" || key == "repository" ||
+        key == "repository_path" || key == "repo_path" || key == "local_repository_path" ||
+        key == "attachment_bytes" || key == "attachment_data" || key == "file_bytes" ||
+        key == "file_data" || key == "content_base64"
+}
+
+/// Remove credentials and local payloads without discarding unrelated extension data.
+priv fn sanitize_json(value: std.json.Value) -> std.json.Value {
+    match value {
+        .Null => .Null,
+        .Bool { value: flag } => .Bool { value: flag },
+        .Number { value: number } => .Number { value: number.clone() },
+        .Str { value: text } => .Str { value: text.clone() },
+        .List { items } => {
+            let clean = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                clean.push(sanitize_json(items.get(i).clone()))
+            }
+            .List { items: clean }
+        },
+        .Object { keys, values } => {
+            let clean = std.json.object()
+            let count = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..count {
+                let key = keys.get(i).clone()
+                if !sensitive_key(key) {
+                    clean.push(key, sanitize_json(values.get(i).clone()))
+                }
+            }
+            clean.finish()
+        },
+    }
+}
+
+priv fn attachment_payload_key(key: str) -> bool {
+    key == "bytes" || key == "data" || key == "content" || key == "content_base64" ||
+        key == "file_bytes" || key == "file_data" || key == "attachment_bytes" ||
+        key == "attachment_data"
+}
+
+/// Attachment JSON is metadata only. Remove payload fields if a producer included them.
+priv fn sanitize_attachment_json(value: std.json.Value) -> std.json.Value {
+    match value {
+        .Null => .Null,
+        .Bool { value: flag } => .Bool { value: flag },
+        .Number { value: number } => .Number { value: number.clone() },
+        .Str { value: text } => .Str { value: text.clone() },
+        .List { items } => {
+            let clean = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                clean.push(sanitize_attachment_json(items.get(i).clone()))
+            }
+            .List { items: clean }
+        },
+        .Object { keys, values } => {
+            let clean = std.json.object()
+            let count = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..count {
+                let key = keys.get(i).clone()
+                if !attachment_payload_key(key) {
+                    clean.push(key, sanitize_attachment_json(values.get(i).clone()))
+                }
+            }
+            clean.finish()
+        },
+    }
+}
+
+priv fn sanitize_document(value: std.json.Value) -> std.json.Value {
+    let clean = sanitize_json(value)
+    if json_field(clean, "attachments") is .Some {
+        let attachments = sanitize_attachment_json(collection_or_empty(clean, "attachments"))
+        replace_fields(clean, [json_member("attachments", attachments)])
+    } else {
+        clean
+    }
+}
+
+priv fn project_json(project: Project) -> std.json.Value {
+    let out = std.json.object()
+    out.push("id", json_string(project.id))
+    out.push("name", json_string(project.name))
+    out.push("notes", json_string(project.notes))
+    out.push("archived", json_bool(project.archived))
+    out.push("sort_order", json_i64(project.sort_order))
+    out.push("created_at", json_i64(project.created_at))
+    out.push("key", json_string(project.key))
+    out.push("icon", json_string(project.icon))
+    out.push("color", json_string(project.color))
+    out.push("theme_intensity", json_i64(project.theme_intensity))
+    out.push("theme_grain", json_i64(project.theme_grain))
+    out.push("theme_colors", json_string_list(project.theme_colors))
+    out.push("theme_mode", json_string(theme_mode_text(project.theme_mode)))
+    out.finish()
+}
+
+priv fn lane_json(lane: Lane) -> std.json.Value {
+    let out = std.json.object()
+    out.push("id", json_string(lane.id))
+    out.push("project_id", json_string(lane.project_id))
+    out.push("name", json_string(lane.name))
+    out.push("status", json_string(task_status_text(lane.status)))
+    out.push("sort_order", json_i64(lane.sort_order))
+    out.finish()
+}
+
+priv fn label_json(label: Label) -> std.json.Value {
+    let out = std.json.object()
+    out.push("id", json_string(label.id))
+    out.push("project_id", json_string(label.project_id))
+    out.push("name", json_string(label.name))
+    out.push("color", json_string(label.color))
+    out.push("sort_order", json_i64(label.sort_order))
+    out.finish()
+}
+
+priv fn module_json(module: Module) -> std.json.Value {
+    let out = std.json.object()
+    out.push("id", json_string(module.id))
+    out.push("project_id", json_string(module.project_id))
+    out.push("name", json_string(module.name))
+    out.push("description", json_string(module.description))
+    out.push("sort_order", json_i64(module.sort_order))
+    out.push("archived", json_bool(module.archived))
+    out.finish()
+}
+
+priv fn task_json(task: Task) -> std.json.Value {
+    let out = std.json.object()
+    out.push("id", json_string(task.id))
+    out.push("project_id", json_string(task.project_id))
+    out.push("lane_id", json_string(task.lane_id))
+    out.push("number", json_i64(task.number))
+    out.push("title", json_string(task.title))
+    out.push("notes", json_string(task.notes))
+    out.push("status", json_string(task_status_text(task.status)))
+    out.push("priority", json_string(priority_text(task.priority)))
+    out.push("due_date", json_option_string(task.due_date))
+    out.push("sort_order", json_i64(task.sort_order))
+    out.push("created_at", json_i64(task.created_at))
+    out.push("completed_at", json_option_i64(task.completed_at))
+    out.push("label_ids", json_string_list(task.label_ids))
+    out.push("kind", json_string(task_kind_text(task.kind)))
+    out.push("cycle_id", json_option_string(task.cycle_id))
+    out.push("module_id", json_option_string(task.module_id))
+    out.push("commit_id", json_option_string(task.commit_id))
+    out.push("commit_date", json_option_string(task.commit_date))
+    out.push("archived_at", json_option_i64(task.archived_at))
+    out.push("agent", json_string(task.agent))
+    out.push("agent_session", json_string(agent_session_text(task.agent_session)))
+    out.finish()
+}
+
+priv fn export_document(snapshot: Snapshot, source: Option<std.json.Value>, exported_at: i64) -> std.json.Value {
+    let clean_source = match source {
+        .Some(value) => sanitize_document(value),
+        .None => empty_object(),
+    }
+    let source_projects = collection_or_empty(clean_source, "projects")
+    let source_lanes = collection_or_empty(clean_source, "lanes")
+    let source_labels = collection_or_empty(clean_source, "labels")
+    let source_modules = collection_or_empty(clean_source, "modules")
+    let source_tasks = collection_or_empty(clean_source, "tasks")
+
+    let projects: Vec<std.json.Value> = []
+    for project in snapshot.projects {
+        let original = find_record(source_projects, project.id)
+        projects.push(merge_record(original, project_json(project)))
+    }
+    let lanes: Vec<std.json.Value> = []
+    for lane in snapshot.lanes {
+        let original = find_record(source_lanes, lane.id)
+        lanes.push(merge_record(original, lane_json(lane)))
+    }
+    let labels: Vec<std.json.Value> = []
+    for label in snapshot.labels {
+        let original = find_record(source_labels, label.id)
+        labels.push(merge_record(original, label_json(label)))
+    }
+    let modules: Vec<std.json.Value> = []
+    for module in snapshot.modules {
+        let original = find_record(source_modules, module.id)
+        modules.push(merge_record(original, module_json(module)))
+    }
+    let tasks: Vec<std.json.Value> = []
+    for task in snapshot.tasks {
+        let original = find_record(source_tasks, task.id)
+        tasks.push(merge_record(original, task_json(task)))
+    }
+
+    let replacements: Vec<JsonMember> = [
+        json_member("format", json_string(OPENBOARD_FORMAT)),
+        json_member("version", json_u64(OPENBOARD_VERSION)),
+        json_member("exported_at", json_i64(exported_at)),
+        json_member("projects", json_array(projects)),
+        json_member("lanes", json_array(lanes)),
+        json_member("labels", json_array(labels)),
+        json_member("cycles", collection_or_empty(clean_source, "cycles")),
+        json_member("modules", json_array(modules)),
+        json_member("tasks", json_array(tasks)),
+        json_member("pins", collection_or_empty(clean_source, "pins")),
+        json_member("history", collection_or_empty(clean_source, "history")),
+        json_member("links", collection_or_empty(clean_source, "links")),
+        json_member("outside_links", collection_or_empty(clean_source, "outside_links")),
+        json_member("attachments", sanitize_attachment_json(collection_or_empty(clean_source, "attachments"))),
+    ]
+    replace_fields(clean_source, replacements)
+}
+
+/// Encode a neutral snapshot as a current OpenBoard document, with no source extensions.
+pub fn openboard_from_snapshot(snapshot: Snapshot, exported_at: i64) -> std.json.Value {
+    export_document(snapshot, Option.None, exported_at)
+}
+
+/// Encode a snapshot as OpenBoard JSON text.
+pub fn export_snapshot(snapshot: Snapshot, exported_at: i64) -> str {
+    openboard_from_snapshot(snapshot, exported_at).encode()
+}
+
+/// Encode a lossless imported transfer, preserving safe unknown extensions and opaque collections.
+pub fn export_openboard(transfer: OpenBoardTransfer, exported_at: i64) -> str {
+    export_document(transfer.snapshot, Option.Some(transfer.source.clone()), exported_at).encode()
+}
