@@ -1,0 +1,176 @@
+/// Document-level OpenBoard JSON compatibility tests.
+///
+/// These tests deliberately use std.json.Value instead of the unimplemented Blood domain model.
+/// They specify the portable JSON envelope and lossless document round trip; store/model behavior
+/// that needs a core API is listed as blocked in README.md.
+namespace bloody_board_compat
+
+priv const OPENBOARD_FORMAT: str = "openboard"
+priv const OPENBOARD_VERSION: u64 = 15
+
+@derive(Copy, Eq)
+priv enum DocumentStatus {
+    Valid,
+    InvalidJson,
+    UnknownFormat,
+    InvalidVersion,
+    FutureVersion,
+    InvalidMetadata,
+    MissingCollections,
+}
+
+priv const LEGACY_V1: str = "{\"format\":\"openboard\",\"version\":1,\"exported_at\":1,\"projects\":[],\"tasks\":[]}"
+priv const CURRENT_V15: str = "{\"format\":\"openboard\",\"version\":15,\"exported_at\":1,\"projects\":[],\"tasks\":[]}"
+priv const FUTURE_V16: str = "{\"format\":\"openboard\",\"version\":16,\"exported_at\":1,\"projects\":[],\"tasks\":[]}"
+priv const WRONG_FORMAT: str = "{\"format\":\"somethingelse\",\"version\":7,\"exported_at\":1,\"projects\":[],\"tasks\":[]}"
+priv const MISSING_VERSION: str = "{\"format\":\"openboard\",\"exported_at\":1,\"projects\":[],\"tasks\":[]}"
+priv const MISSING_EXPORTED_AT: str = "{\"format\":\"openboard\",\"version\":7,\"projects\":[],\"tasks\":[]}"
+priv const INVALID_EXPORTED_AT: str = "{\"format\":\"openboard\",\"version\":7,\"exported_at\":\"1\",\"projects\":[],\"tasks\":[]}"
+priv const MISSING_TASKS: str = "{\"format\":\"openboard\",\"version\":7,\"exported_at\":1,\"projects\":[]}"
+priv const EXTENSION_V7: str = "{\"format\":\"openboard\",\"version\":7,\"exported_at\":1,\"projects\":[],\"tasks\":[],\"future_extension\":{\"keep\":true},\"unknown\":[1,null]}"
+
+priv fn collection_len(document: std.json.Value, key: str) -> Option<u64> {
+    match document.get_view(key) {
+        .Some(value) => if value.kind() is .Array { .Some(value.len()) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn document_status(document: std.json.Value) -> DocumentStatus {
+    let format_ok: bool = match document.get_view("format") {
+        .Some(value) => value.as_str() == .Some(OPENBOARD_FORMAT),
+        .None => false,
+    }
+    if !format_ok { return .UnknownFormat }
+
+    let version: Option<u64> = match document.get_view("version") {
+        .Some(value) => value.as_u64(),
+        .None => .None,
+    }
+    let status: DocumentStatus = match version {
+        .Some(value) => if value <= OPENBOARD_VERSION { .Valid } else { .FutureVersion },
+        .None => .InvalidVersion,
+    }
+    if status != .Valid { return status }
+    let exported_at_valid: bool = match document.get_view("exported_at") {
+        .Some(value) => value.as_i64() is .Some,
+        .None => false,
+    }
+    if !exported_at_valid { return .InvalidMetadata }
+    if collection_len(document, "projects") is .None || collection_len(document, "tasks") is .None {
+        return .MissingCollections
+    }
+    .Valid
+}
+
+priv fn document_status_text(text: str) -> DocumentStatus {
+    let parsed = try std.json.Value.parse(text);
+    match parsed {
+        .Ok(document) => document_status(document),
+        .Err(_) => .InvalidJson,
+    }
+}
+
+/// Imports only the JSON document contract. This is not a domain-store import.
+priv fn import_document(text: str) -> Option<std.json.Value> {
+    let parsed = try std.json.Value.parse(text);
+    match parsed {
+        .Ok(document) => if document_status(document) == .Valid { .Some(document) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+/// Exports only a valid JSON document, preserving all values and object members.
+priv fn export_document(document: std.json.Value) -> Option<str> {
+    if document_status(document) == .Valid { .Some(document.encode()) } else { .None }
+}
+
+priv fn sample_json() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let from_root: str = std.sys.Fs.read_text("samples/sample-data.json") ?? "";
+    if !from_root.is_empty() { return from_root }
+    let from_blood: str = std.sys.Fs.read_text("../samples/sample-data.json") ?? "";
+    if !from_blood.is_empty() { return from_blood }
+    let from_package: str = std.sys.Fs.read_text("../../samples/sample-data.json") ?? "";
+    if !from_package.is_empty() { return from_package }
+    std.sys.Fs.read_text("../../../samples/sample-data.json")?
+}
+
+test "the sample fixture imports with the OpenBoard v7 envelope and expected collections" {
+    provide { std.sys.SystemFs } {
+        let text: str = sample_json()?
+        let .Some(document) = import_document(text) else { assert false; return }
+        assert document_status(document) == .Valid
+        assert document.get("format")?.as_str() == .Some("openboard")
+        assert document.get("version")?.as_u64() == .Some(7)
+        assert collection_len(document, "projects") == .Some(5)
+        assert collection_len(document, "tasks") == .Some(56)
+        assert collection_len(document, "lanes") == .Some(22)
+        assert collection_len(document, "labels") == .Some(16)
+        assert collection_len(document, "cycles") == .Some(3)
+        assert collection_len(document, "modules") == .Some(3)
+        assert collection_len(document, "pins") == .Some(2)
+
+        let first_project = document.get("projects")?.at(0)?
+        assert first_project.get("key")?.as_str() == .Some("OB")
+        assert first_project.get("archived")?.as_bool() == .Some(false)
+        let first_task = document.get("tasks")?.at(0)?
+        assert first_task.get("number")?.as_u64() == .Some(1)
+        assert first_task.get("status")?.as_str() == .Some("backlog")
+        assert first_task.get("label_ids")?.len() == 1
+    }
+}
+
+test "the sample fixture export and import round trip preserves every JSON value" {
+    provide { std.sys.SystemFs } {
+        let .Some(original) = import_document(sample_json()?) else { assert false; return }
+        let .Some(exported) = export_document(original) else { assert false; return }
+        let .Some(round_tripped) = import_document(exported) else { assert false; return }
+        assert round_tripped == original
+        assert document_status(round_tripped) == .Valid
+        assert collection_len(round_tripped, "tasks") == .Some(56)
+        assert collection_len(round_tripped, "history") == .Some(0)
+    }
+}
+
+test "format versions accept legacy and current documents and reject a newer export" {
+    assert document_status_text(LEGACY_V1) == .Valid
+    assert import_document(LEGACY_V1) is .Some
+    assert document_status_text(CURRENT_V15) == .Valid
+    assert import_document(CURRENT_V15) is .Some
+    assert document_status_text(FUTURE_V16) == .FutureVersion
+    assert import_document(FUTURE_V16) is .None
+    let future = std.json.Value.parse(FUTURE_V16)?
+    assert export_document(future) is .None
+}
+
+test "unknown formats malformed versions and missing required collections are rejected" {
+    assert document_status_text(WRONG_FORMAT) == .UnknownFormat
+    assert import_document(WRONG_FORMAT) is .None
+    assert document_status_text(MISSING_VERSION) == .InvalidVersion
+    assert import_document(MISSING_VERSION) is .None
+    assert document_status_text(MISSING_EXPORTED_AT) == .InvalidMetadata
+    assert import_document(MISSING_EXPORTED_AT) is .None
+    assert document_status_text(INVALID_EXPORTED_AT) == .InvalidMetadata
+    assert import_document(INVALID_EXPORTED_AT) is .None
+    assert document_status_text(MISSING_TASKS) == .MissingCollections
+    assert import_document(MISSING_TASKS) is .None
+    assert document_status_text("not json") == .InvalidJson
+    assert import_document("not json") is .None
+}
+
+test "unknown extension fields survive document import and export without being dropped" {
+    let .Some(original) = import_document(EXTENSION_V7) else { assert false; return }
+    let .Some(exported) = export_document(original) else { assert false; return }
+    let .Some(round_tripped) = import_document(exported) else { assert false; return }
+    assert round_tripped == original
+    assert round_tripped.get("future_extension")?.get("keep")?.as_bool() == .Some(true)
+    assert round_tripped.get("unknown")?.at(1)?.is_null()
+}
+
+test "optional OpenBoard collections may be absent from a legacy document" {
+    assert document_status_text(LEGACY_V1) == .Valid
+    let .Some(document) = import_document(LEGACY_V1) else { assert false; return }
+    assert collection_len(document, "lanes") is .None
+    assert collection_len(document, "labels") is .None
+    assert collection_len(document, "history") is .None
+}
