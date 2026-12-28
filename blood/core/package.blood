@@ -1,5 +1,5 @@
 Package {
     name: "bloody_board_core"
     src: "."
-    ffi: Ffi { symbols: ["bloody_board_core_*"] }
+    ffi: Ffi { symbols: ["bloody_board_core_*", "strdup", "free"] }
 }
