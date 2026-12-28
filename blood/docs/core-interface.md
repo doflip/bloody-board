@@ -1,0 +1,502 @@
+# Blood core interface and compatibility contract
+
+Status: reviewed contract for BB-2; supervisor corrections incorporated.
+
+## 1. Purpose and scope
+
+This document defines the boundary between the Blood core in `blood/core` and the Linux
+frontend in `blood/linux`. It is an interface contract, not an implementation of the core,
+a storage engine, or a Linux UI.
+
+The port target is OpenBoard's core and Linux frontend. Rattleboard is a semantic reference
+for names, lanes, history, and agent ownership only. It is not the production target, and its
+CLI, MCP server, proof system, and JSONL data store are not part of this contract.
+
+The storage format is deliberately undecided. JSON is used below for bridge messages and
+OpenBoard interchange only; it is not a decision to persist Blood data as JSON. Likewise, the
+contract does not choose SQLite, JSONL, or any other physical representation.
+
+## 2. References and guiding rules
+
+The implementation should use these references, in addition to the fork's `AGENTS.md` and
+`CONTRIBUTING.md`:
+
+- OpenBoard domain and rules: `core/src/model.rs`, `core/src/store.rs`, and `core/src/error.rs`.
+- OpenBoard bridge and interchange: `core/src/ffi.rs` and `core/src/transfer.rs`.
+- OpenBoard Linux integration: `linux/src/main.rs` and the existing Linux crate.
+- OpenBoard fixtures: `samples/sample-data.json` and the import/export tests in
+  `core/src/transfer.rs`.
+- Blood language, ownership, effects, and FFI rules: the Blood checkout's
+  `skills/blood/SKILL.md`, `docs/guide/language.md`, `docs/guide/ownership.md`,
+  `docs/guide/effects.md`, and `docs/guide/ffi.md`, together with `docs/style.md` and
+  `docs/invariants.md`.
+- Rattleboard's documented command/MCP semantics, especially stable task ids, lane status,
+  priorities and types, history, archive/restore, and claim ownership.
+
+The core owns domain validation, invariants, and application operations. It does not own GTK
+widgets, rendering, packaging, or a physical database schema. The Linux frontend owns GTK state
+and calls the core through the bridge. Existing SQLite, Git, GTK, and packaging tools remain in
+place; this contract does not replace or wrap them in a competing implementation.
+
+Compatibility here means an external application/data/bridge contract. It is not a request to
+preserve Blood's pre-1.0 compiler or internal APIs through deprecated compatibility layers. Any
+temporary cutover adapter must have an explicit owner and removal criterion.
+
+## 3. Core data types
+
+The names below are logical Blood types and JSON field names. Codec derives and concrete Blood
+declarations are implementation work; the semantics are normative.
+
+### 3.1 Identity, scalar values, and errors
+
+| Logical type | Blood representation | Contract |
+| --- | --- | --- |
+| `ProjectId`, `LaneId`, `TaskId`, `LabelId`, `ModuleId`, `ChangeId` | opaque `str` | Stable persistent identity. Callers must not parse or rewrite these values. |
+| `ProjectKey` | validated `str` | 1–5 ASCII letters/digits, starts with a letter, normalized to uppercase. |
+| `TaskNumber` | positive `i64` | Per-project sequence number; never reused during ordinary create/delete operations. Replace-import rebuilds project rows and counters like OpenBoard; merge imports preserve existing counters and allocate above existing numbers. |
+| `DisplayTaskId` | `str` | `ProjectKey-TaskNumber`, such as `BB-2`; a display/lookup form, not a replacement for opaque `TaskId`. |
+| `Timestamp` | `i64` | Milliseconds since the Unix epoch, matching OpenBoard's timestamps. |
+| `CalendarDate` | validated `str` | `YYYY-MM-DD`, with no time zone. |
+| `Markdown` | `str` | Opaque notes text in the core; rendering belongs to the frontend. |
+| `JsonValue` | Blood JSON value | Only for versioned raw history/extension data and bridge messages, not a storage format. |
+
+A missing entity is `.None` (`Option<T>`), not an empty record or a sentinel id. Fallible core
+operations declare `fails { Error }`. `Error` has a stable `kind` and a human-readable `message`;
+optional `id`/`field` context may be included. Errors must not contain claim keys or other
+secrets.
+
+The bridge error kinds are:
+
+| Kind | Meaning |
+| --- | --- |
+| `invalid_input` | Validation failure, illegal state, malformed domain input, or a refused claim. |
+| `not_found` | A requested entity or change does not exist. |
+| `storage` | An adapter read, write, lock, encoding, or recovery failure. |
+| `import` | OpenBoard JSON validation, unsupported version, or import failure. |
+| `bad_call` | Unknown bridge method, malformed arguments, invalid handle, or ABI misuse. |
+| `conflict` | An optimistic version/transaction conflict; claim refusal remains `invalid_input` for OpenBoard compatibility. |
+| `unsupported` | A valid operation is not provided by the selected core/adapter. |
+| `panic` | An internal failure contained at the FFI boundary; it must never escape as undefined behavior. |
+
+### 3.2 Closed enumerations
+
+Wire values are lowercase strings. Frontend display labels are presentation concerns.
+
+| Type | Variants and wire values | Important rule |
+| --- | --- | --- |
+| `TaskStatus` | `Backlog`/`backlog`, `Todo`/`todo`, `Doing`/`doing`, `Done`/`done` | A task's status is derived from its lane. |
+| `Priority` | `NoPriority`/`none`, `Low`/`low`, `Medium`/`medium`, `High`/`high`, `Urgent`/`urgent` | Old OpenBoard input may use `normal` as an alias for `none`; new output uses `none`. |
+| `TaskKind` | `Task`/`task`, `Bug`/`bug`, `Feature`/`feature`, `Improvement`/`improvement` | Stable task type. |
+| `ThemeMode` | `Auto`/`auto`, `Light`/`light`, `Dark`/`dark` | Data only; the core does not choose GTK appearance. |
+| `AgentSession` | empty/`""`, `Working`/`working`, `Blocked`/`blocked`, `Idle`/`idle` | Only working and blocked hold a task. |
+
+### 3.3 Records
+
+#### Project
+
+| Field | Type | Contract |
+| --- | --- | --- |
+| `id` | `ProjectId` | Stable opaque identity. |
+| `name` | `str` | Required, trimmed, non-empty. |
+| `key` | `ProjectKey` | Unique among projects; suggested from the name when omitted. |
+| `notes` | `Markdown` | Defaults to empty. |
+| `archived` | `bool` | Archived projects are omitted from ordinary lists unless requested. |
+| `sort_order` | `i64` | Active-project sidebar order; archived projects retain their place after active projects. |
+| `created_at` | `Timestamp` | Creation time. |
+| `icon`, `color` | `str` | Presentation metadata; empty icon means no icon. |
+| `theme_colors` | `Vec<str>` | At most three normalized `#RRGGBB` values. |
+| `theme_mode` | `ThemeMode` | Defaults to `auto`. |
+| `theme_intensity`, `theme_grain` | `i64` | Clamped to 0–100; defaults are 50 and 0 respectively. |
+
+`NewProject` contains the editable creation fields (`name`, optional `key`, `icon`, `color`, and
+theme fields). Creating a project also creates the default Backlog, To Do, In Progress, and Done
+lanes atomically.
+
+#### Lane
+
+| Field | Type | Contract |
+| --- | --- | --- |
+| `id` | `LaneId` | Stable opaque identity. |
+| `project_id` | `ProjectId` | Owning project. |
+| `name` | `str` | Required, trimmed, non-empty; names need not be unique across statuses. |
+| `status` | `TaskStatus` | Backlog is singular and immutable; other lanes may share To Do, In Progress, or Done. |
+| `sort_order` | `i64` | Backlog first, then board order. |
+
+A project has exactly one Backlog lane. It cannot be created, deleted, or retyped. Board lanes
+are ordered independently of the backlog.
+
+#### Label
+
+| Field | Type | Contract |
+| --- | --- | --- |
+| `id` | `LabelId` | Stable opaque identity. |
+| `project_id` | `ProjectId` | Owning project. |
+| `name` | `str` | Required, trimmed, non-empty. |
+| `color` | `str` | A palette token; the core validates the token, while GTK chooses its rendering. |
+| `sort_order` | `i64` | Project label order. |
+
+A task's `label_ids` is a set-like list: duplicates are removed, and every label must belong to
+the task's project. Changing a label's name does not change task identity.
+
+#### Module
+
+| Field | Type | Contract |
+| --- | --- | --- |
+| `id` | `ModuleId` | Stable opaque identity. |
+| `project_id` | `ProjectId` | Owning project. |
+| `name` | `str` | Required, trimmed, non-empty. |
+| `description` | `Markdown` | Defaults to empty and is trimmed at the boundary. |
+| `sort_order` | `i64` | Project module order. |
+| `archived` | `bool` | Archiving preserves task assignments and history. |
+
+A task may have at most one `module_id`, and that module must belong to the same project.
+Deleting a module leaves its tasks unassigned; archiving does not.
+
+#### Task (work item)
+
+| Field | Type | Contract |
+| --- | --- | --- |
+| `id` | `TaskId` | Stable opaque identity. |
+| `project_id` | `ProjectId` | Owning project. |
+| `lane_id` | `LaneId` | Current lane in the same project. |
+| `number` | `TaskNumber` | Per-project, never reused; supplies the display id with the project key. |
+| `title` | `str` | Required, trimmed, non-empty. |
+| `notes` | `Markdown` | Defaults to empty. |
+| `status` | `TaskStatus` | Always the current lane's status. |
+| `priority` | `Priority` | Defaults to `none`. |
+| `due_date` | `Option<CalendarDate>` | `None` when absent; no time zone. |
+| `sort_order` | `i64` | Order within the lane. |
+| `created_at` | `Timestamp` | Creation time. |
+| `completed_at` | `Option<Timestamp>` | Set on entry to Done, cleared on exit; not tied to Git commit metadata. |
+| `label_ids` | `Vec<LabelId>` | Same-project labels, without duplicates. |
+| `kind` | `TaskKind` | Defaults to `task`. |
+| `module_id` | `Option<ModuleId>` | Optional same-project module. |
+| `archived_at` | `Option<Timestamp>` | Hidden from ordinary board/list/search results while set; history remains. |
+| `agent` | `str` | Last/normalized agent name; empty when never claimed. |
+| `agent_session` | `AgentSession` | Ownership state, managed only by claim operations. |
+
+`cycle_id`, `commit_id`, and `commit_date` are reserved compatibility fields for later OpenBoard
+features. They do not acquire behavior in the MVP. `commit_id`, when implemented, is a full
+resolved Git object id and `commit_date` is Git's ISO-8601 committer timestamp with timezone;
+neither is a task-completion timestamp.
+
+The claim key is internal ownership state, not a public `Task` field. It must never appear in
+ordinary task JSON, OpenBoard exports, logs, or GTK state. A claim credential is returned only by
+the authorized agent-facing claim operation described in section 4.4.
+
+#### History and change records
+
+History is append-only. A task change contains:
+
+| Field | Type | Contract |
+| --- | --- | --- |
+| `task_id` | `TaskId` | Task affected by the change. |
+| `at` | `Timestamp` | Change time. |
+| `field` | `str` | Stable field/event name, such as `created`, `title`, `status`, `labels`, `module`, `archived`, or `restored`. |
+| `old_value`, `new_value` | `str` | Human-readable before/after values, retained even if a named entity is later renamed. |
+| `actor` | `str` | Actor identity; empty for a local UI edit when appropriate. |
+| `outcome` | `str` | Optional `applied`, `older`, `refused`, or `renumbered` for imported/remote changes. |
+| `seq` | `i64` | Store-local sequence used to form `t<seq>`; omitted from portable exports. |
+
+Raw before/after values may be retained internally for reliable restoration after renames, but
+they are not a substitute for the display values and are not required in OpenBoard JSON. Project
+and other entity history uses the same principles with an entity kind/id and `e<seq>` change ids.
+History queries return newest first for a UI; export order is chronological where the reference
+requires it.
+
+Restoration is a new change, never a rewrite of history. It must be possible to restore a deleted
+or replaced value when the referenced entity still exists, and to recover a deleted entity where
+the compatibility contract requires it. History and undo behavior is implemented and tested in
+BB-9, not by this document.
+
+## 4. Core operations
+
+All operations use the neutral domain records above. Unless stated otherwise, a successful
+mutation returns the saved record (or the updated collection) and a failed mutation writes
+nothing. Core functions may declare `needs { Storage }`; the application or test root supplies
+the adapter with `provide`. No operation takes a GTK object or opens a database itself.
+
+### 4.1 Store and projects
+
+| Operation | Required behavior |
+| --- | --- |
+| `data_version() -> u64` | Monotonic local version for refresh/polling; it is not a persistent format version. |
+| `projects(include_archived: bool) -> Vec<Project>` | Active projects in sidebar order; include archived only on request. |
+| `project(id: ProjectId) -> Option<Project>` | Find active or archived project by opaque id. |
+| `suggest_project_key(name: str) -> ProjectKey` | Preview a unique key without creating a project. |
+| `create_project(draft: NewProject) -> Project` | Validate, allocate identity/key/order, and create default lanes atomically. |
+| `update_project(project: Project) -> Project` | Save editable project fields; preserve identity and creation metadata. |
+| `rename_project(id: ProjectId, name: str) -> Project` | Convenience for the name-only edit. |
+| `move_project(id: ProjectId, index: u32) -> Vec<Project>` | Reorder active projects; index is counted after removing the project and is clamped to the end. |
+| `set_project_archived(id: ProjectId, archived: bool) -> Project` | Hide/show without deleting data. |
+| `delete_project(id: ProjectId)` | Explicit hard delete only; not an agent default and not part of the initial GTK surface. Dependent cleanup is atomic at the adapter boundary. |
+
+### 4.2 Lanes
+
+| Operation | Required behavior |
+| --- | --- |
+| `lanes(project_id: ProjectId) -> Vec<Lane>` | Backlog first, then board order. |
+| `create_lane(project_id: ProjectId, name: str, status: TaskStatus) -> Lane` | Reject Backlog; place non-Done lanes before the first Done lane and Done lanes at the end. |
+| `rename_lane(id: LaneId, name: str) -> Lane` | Rename without changing task status or identity. |
+| `set_lane_status(id: LaneId, status: TaskStatus) -> Lane` | Retype a non-Backlog lane and update every contained task and completion/claim state atomically. |
+| `move_lane(id: LaneId, index: u32) -> Vec<Lane>` | Reorder board lanes; the backlog is not counted. |
+| `delete_lane(id: LaneId, move_tasks_to: LaneId)` | Move all tasks to another lane in the same project, then delete; Backlog and self-target are invalid. |
+
+### 4.3 Tasks, labels, and modules
+
+| Area | Operations and semantics |
+| --- | --- |
+| Query | `tasks(project_id) -> Vec<Task>` in lane order; `task(id) -> Option<Task>` including archived; `archived_tasks(project_id) -> Vec<Task>` newest archived first. |
+| Create | `create_task(lane_id, title, at_top: bool) -> Task`: allocate the next project number, inherit the lane status, and insert at the requested end of the lane. |
+| Edit | `update_task(task) -> Task` for full editable-record saves; `update_task_from(base, edited) -> Task` applies only fields changed from `base` to the current stored task, preserving unrelated concurrent edits. |
+| Move | `move_task(id, lane_id, index) -> Task`: atomically change lane/order and derive status; `set_task_status(id, status)` moves to the first lane with that status or fails if none exists. |
+| Labels | `labels(project_id)`, `create_label`, `update_label`, `delete_label`, and `set_task_labels(task_id, label_ids)`. Deleting a label removes its assignments but retains history. |
+| Modules | `modules(project_id)`, `create_module`, `update_module`, `set_module_archived`, and `delete_module`. Deleting a module leaves tasks unassigned. |
+| Archive | `archive_task(id)` hides rather than deletes, ends any live claim, removes sidebar pins when pins are implemented, and retains history; `restore_task(id)` returns it to its previous lane. |
+| Hard delete | `delete_task(id)` is reserved for explicit OpenBoard parity and is not exposed to agents or the initial Linux UI. Archive is the normal operation. |
+
+A move into Done stamps `completed_at`; a move out of Done clears it. A task cannot be moved
+between projects. All label/module/lane references are checked in the same transaction as the
+mutation. Agent/name-based convenience lookup is a separate adapter concern; the GTK bridge uses
+opaque ids.
+
+### 4.4 History, restoration, and claims
+
+| Operation | Contract |
+| --- | --- |
+| `task_history(task_id) -> Vec<Change>` | Task history, newest first; archived tasks retain it. |
+| `project_history(project_id) -> Vec<Change>` | Project/lane/label/module history when those entity changes are implemented. |
+| `restore_change(change: ChangeId)` | Restore the prior value or entity as a new edit; invalid/missing changes fail without writing. |
+| `claim_task(id, agent, claim?, force?) -> ClaimResult` | Atomically check ownership, move to the first In Progress lane when needed, and return a session-specific claim credential. |
+| `release_task(id, agent?, claim?) -> Task` | Release only the matching session when credentials are supplied; leave the task in its lane and make it idle. |
+| `set_agent_session(id, session, agent?, claim?) -> Task` | Change a held task between working and blocked only for the matching owner. |
+
+Claims are part of the eventual core contract (BB-10), but are not GTK operations. A claim is
+refused for archived or Done tasks and while another agent session holds the task, unless an
+explicit force operation is intentionally provided. Two sessions with the same agent name have
+different credentials. Done/archive/lane-retyping ends a live claim. Release leaves the last
+agent name for display but clears the credential. Claims in imported files never become live
+credentials; exported files contain no claim keys.
+
+`ClaimResult` contains the saved public task and a one-time `claim` value at the agent boundary.
+The credential is not included in subsequent task reads or exports. No Rattleboard CLI/MCP
+protocol is implied by these core operations.
+
+## 5. Storage-adapter boundary
+
+### 5.1 Neutral contract
+
+Persistence is a Blood service/layer, not a core dependency on a file format. The adapter must
+provide the following logical operations (the exact Blood service declarations are follow-up
+implementation work):
+
+| Adapter operation | Required semantics |
+| --- | --- |
+| `open(location)` | Open an adapter-specific location and return an opaque handle. Core does not interpret the location. |
+| `read(handle)` | Return one consistent, format-neutral snapshot of the domain records, history, and local metadata. |
+| `begin(handle)` | Start a transaction in which a core mutation can read and write neutral records. |
+| `commit(move transaction)` | Atomically commit all changes and return the new local `data_version`; failure rolls back the whole mutation. |
+| `rollback(move transaction)` | Discard an uncommitted transaction without changing the visible snapshot. |
+| `data_version(handle)` | Return the current local version for change detection. |
+| `close(move handle)` | Release the handle exactly once; pending work is finished or rolled back according to adapter rules. |
+
+An adapter may implement these operations with records, snapshots, SQL, files, or another
+mechanism internally. It must not expose SQL statements, SQLite connections, JSONL rows, or
+GTK types to core domain code. Core may use Blood JSON for transport/interchange, but must not
+make a JSON file its implicit persistent store.
+
+Every adapter must provide:
+
+1. Atomic multi-record mutations and rollback on validation or I/O failure.
+2. A lock or optimistic-version check preventing two writers from losing each other's changes.
+3. A consistent snapshot and monotonic local version for Linux refresh.
+4. Stable ids, ordering, history, and claim state across reopen when persistence is enabled.
+5. Adapter-owned crash recovery and migration behavior. These are BB-8 work, not a format
+   decision made here.
+
+The MVP in-memory adapter (BB-4) implements the same contract without disk I/O. A later
+persistent adapter (BB-8) must pass the same domain and compatibility tests. Selecting the
+persistent format, its location/configuration, migration policy, and crash-safety mechanism
+remains an open decision.
+
+## 6. Linux bridge contract
+
+### 6.1 Existing skeleton and C surface
+
+The existing `blood/core/core.blood` exports `bloody_board_core_abi_version()` with ABI value 1,
+and `blood/linux/src/main.rs` links `libbloody_board_core`. That symbol and its meaning remain
+unchanged by this document. The Linux GTK application remains the frontend; the bridge replaces
+only the standalone stub when BB-6 connects it to the real core.
+
+The initial logical C surface is:
+
+```c
+/* BloodStore is opaque to callers. */
+uint32_t bloody_board_core_abi_version(void);
+BloodStore *bloody_board_core_open(const char *location, char **error);
+void bloody_board_core_close(BloodStore *store);
+char *bloody_board_core_call(const BloodStore *store,
+                             const char *method,
+                             const char *arguments_json);
+void bloody_board_core_string_free(char *text);
+```
+
+The Blood declarations must use the documented `@export`, `@repr(C)`, pointer, and Ffi manifest
+rules. In particular:
+
+- No Blood slice return is allowed. Strings/buffers crossing the boundary have explicit ownership
+  and a matching free operation; returned strings are freed once with
+  `bloody_board_core_string_free`.
+- `location` is opaque adapter configuration, not a promised SQLite path or JSONL filename. The
+  core does not choose a default location.
+- `open` returns null on failure and, when `error` is non-null, supplies an owned error string.
+  `call` always returns an owned JSON string, including for errors. Null close is a no-op; a live
+  handle must be closed once.
+- Null pointers, invalid UTF-8, malformed JSON, unknown methods, and invalid handles produce
+  errors, never undefined behavior. Blood traps are contained and checked on the same thread
+  using the runtime trap facilities described by the Blood FFI guide. No panic crosses the C
+  boundary.
+- Every new C symbol must be covered by the package's Ffi symbol declaration. The existing
+  `bloody_board_core_*` prefix does not implicitly authorize unrelated runtime symbols.
+- Blood source remains free of `unsafe` blocks. The Rust Linux side may declare and call the C
+  symbols as it already does; it remains responsible for GTK and C memory safety.
+
+### 6.2 JSON call protocol
+
+`method` is a UTF-8 core operation name. `arguments_json` is null or a JSON object whose fields
+use the snake_case names in the records and operation tables. A successful call returns:
+
+```json
+{"ok": <JSON value>}
+```
+
+A failed call returns:
+
+```json
+{"error": {"kind": "invalid_input", "message": "..."}}
+```
+
+The kind is one of the stable values in section 3.1. Unknown methods and malformed bridge calls
+are `bad_call`; they must not silently fall back to another implementation. Domain records use
+the field names and lowercase enum values above. Optional arguments may be omitted or null where
+the operation documentation permits it.
+
+The initial GTK method set covers projects, lanes, tasks, labels, modules, history/restoration,
+and `data_version`. Hard deletes, claims, search, links/evidence, cycles/pins/attachments,
+connectors, Git resolution, and import/export execution are not initial GTK methods. They remain
+separate follow-up interfaces. In particular, the GTK app does not claim tasks.
+
+### 6.3 Lifecycle, threading, and versioning
+
+- The Linux side checks `bloody_board_core_abi_version()` before making other calls. An
+  unsupported version is reported rather than guessed at.
+- Calls are synchronous on the GTK main thread in the initial bridge. No GTK object crosses the
+  FFI boundary. A later asynchronous API requires an explicit thread-safety and cancellation
+  contract.
+- After a successful mutation, Linux refreshes from core data. `data_version` may be polled to
+  detect changes from another core user; the core does not push widget updates.
+- ABI 1 permits only additive, documented methods without changing existing signatures or
+  meanings. A breaking signature or semantic change requires a new ABI version and a coordinated
+  Linux update. Capability absence is reported as `unsupported`, never as a false success.
+
+## 7. Compatibility requirements
+
+### 7.1 OpenBoard behavior
+
+For the operations implemented by a phase, Blood must match OpenBoard's observable domain
+behavior, including:
+
+- stable opaque ids, project keys, per-project task numbers, display ids, and ordering;
+- the lane/status invariants, default lanes, completion timestamps, archive/restore behavior,
+  label/module ownership checks, and validation/defaults;
+- editable-field patch behavior so an editor does not overwrite unrelated concurrent changes;
+- append-only history, actor/outcome metadata, and restoration as a new edit;
+- claim ownership/session rules when claims are implemented, without changing surrounding agent
+  tools.
+
+Compatibility is tested at the domain/API level, not by requiring Blood's physical storage to
+match OpenBoard's SQLite schema.
+
+### 7.2 OpenBoard JSON interchange
+
+BB-5 defines the concrete compatibility tests. The contract requires:
+
+- Recognize `format: "openboard"` and a numeric `version`; use the reference source's supported
+  version range at implementation time. The checked-in sample is version 7, while the reference
+  source currently has a later `VERSION`; the sample is a legacy-input fixture, not a statement
+  that version 7 is newest.
+- Accept older supported files with the reference defaulting rules: missing lanes are placed by
+  status, missing keys/numbers/themes/history metadata receive defaults, and legacy priority
+  `normal` maps to `none`. Reject an unsupported newer version with `import` rather than
+  misreading it.
+- Preserve known field names, lowercase enum values, optional/null distinctions, ids, numbers,
+  ordering, and history where the corresponding feature is implemented. Follow OpenBoard's
+  merge/replace atomicity and validation behavior for `import_json` when that operation is
+  implemented.
+- Do not silently drop fields for unsupported features. BB-5 must specify whether each extension
+  is preserved opaquely, rejected, or explicitly omitted, and must not claim full parity while
+  losing data. Any Blood-specific extension is versioned and excluded from OpenBoard-compatible
+  output unless explicitly requested.
+- Never export claim keys, machine-local repository paths, attachment bytes, or other local
+  secrets. Imported stale claims become idle; a live claim in the destination is not overwritten
+  by a file.
+- Round-trip `samples/sample-data.json` and legacy/edge-case fixtures through the domain model.
+  Compare imported/exported domain snapshots and behavior, not physical storage bytes.
+
+JSON compatibility is independent of the selected storage adapter. The same compatibility suite
+must run against the in-memory adapter and, later, the persistent adapter.
+
+### 7.3 Rattleboard reference only
+
+Rattleboard's documentation informs the vocabulary and rules for task ids, lane status, priority,
+type, labels/modules, history, archive/restore, and claims. Its JSONL store, command-line flags,
+MCP tools, and proof system are not compatibility targets. Rattleboard's documented ability to
+export OpenBoard-shaped files may be used as an additional fixture reference, but it does not
+select Blood's storage format or require a Rattleboard dependency.
+
+### 7.4 Surrounding tools
+
+SQLite, Git, GTK, and packaging remain the surrounding tools. Any later integration must use the
+existing tools through explicit adapter/service boundaries; this contract does not authorize
+replacing them, changing their behavior, or adding a competing packaging system.
+
+## 8. Explicit non-goals
+
+For this document and the initial MVP, the following are non-goals:
+
+- Choosing or implementing a persistent storage format, SQLite schema, JSONL layout, migration,
+  locking, or crash-recovery implementation (BB-8).
+- Implementing the domain model, in-memory store, JSON compatibility suite, or Linux connection
+  in this document (BB-3, BB-4, BB-5, and BB-6 respectively).
+- Porting Rattleboard's CLI, MCP server, proof system, or JSONL storage, or making Rattleboard a
+  runtime dependency.
+- Replacing the original OpenBoard core or Linux frontend before the controlled cutover, or
+  retiring the reference implementation (BB-17 through BB-19).
+- Implementing GTK widgets, board/task views, themes, rendering, native UI engine selection, or
+  full Linux frontend parity (BB-7, BB-14, and BB-15).
+- Implementing search, links/evidence, cycles, pins, attachments, connectors/sync, or Git
+  repository/commit behavior (BB-11 through BB-13 and related later work).
+- Implementing history/undo or claims in this change (BB-9 and BB-10); their interface is recorded
+  here so later work does not invent incompatible semantics.
+- Changing packaging, installation, release, account/cloud, analytics, or sync infrastructure.
+
+These are scope boundaries, not permission to lose data or break an operation that a later phase
+has promised to support.
+
+## 9. Verification and follow-up
+
+Subsequent implementation must add tests for:
+
+1. Domain invariants and defaults in Blood, with OpenBoard behavior as the oracle.
+2. Equivalent behavior through the in-memory and persistent adapters.
+3. OpenBoard JSON fixtures, including the version-7 sample, legacy defaults, invalid references,
+   future versions, merge/replace atomicity, and unsupported-extension handling.
+4. C ABI version checks, JSON success/error envelopes, malformed input, null/invalid handles,
+   string/handle ownership, and contained traps.
+5. Atomic ordering/status changes, history restoration, archive/restore, and claim ownership when
+   those features are implemented.
+
+Open decisions for the supervisor and follow-up tasks are the persistent adapter and its
+configuration (BB-8), the exact supported OpenBoard export version/extension policy (BB-5), and
+whether a separate agent/CLI bridge is needed for claims and other non-GTK operations. They do not
+block this interface document.
