@@ -23,7 +23,9 @@ blood --db /tmp/opencode/blood-compat-db --read-only-store test compat_tests.blo
 The tests cover fixture import, fixture export, lossless JSON round trips, collection contents,
 legacy/current/future format versions, unknown formats, malformed input, missing required
 metadata/collections, and unknown extension fields. Unknown fields are preserved by the document
-round trip; the domain-level extension policy is still blocked and must not silently drop data.
+round trip; see `../docs/openboard-json-policy.md` for the normative version, extension,
+opaque-collection, and scoped sanitization policy (remaining converter deltas are tracked under
+BB-45/BB-21).
 `import_document` and `export_document` are test-only JSON document adapters; they are not a Blood
 store implementation.
 
@@ -42,5 +44,6 @@ faked by this suite:
 - Core-specific error types/messages for future versions and invalid documents, plus history,
   links, outside links, attachments, and bundle file handling.
 
-The JSON envelope policy is tested here; the actual core API and domain behavior for those cases are
-still to be defined by BB-2 and implemented by BB-3/BB-4.
+The JSON envelope policy is tested here and specified in `../docs/openboard-json-policy.md`; the
+actual core API and domain behavior for those cases remain to be wired through the core/store
+integration.

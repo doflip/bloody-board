@@ -419,7 +419,9 @@ match OpenBoard's SQLite schema.
 
 ### 7.2 OpenBoard JSON interchange
 
-BB-5 defines the concrete compatibility tests. The contract requires:
+BB-5 defines the concrete compatibility tests; the normative version, opaque-collection,
+extension, and scoped sanitization policy lives in
+[`openboard-json-policy.md`](openboard-json-policy.md). The contract requires:
 
 - Recognize `format: "openboard"` and a numeric `version`; use the reference source's supported
   version range at implementation time. The checked-in sample is version 7, while the reference
@@ -433,10 +435,10 @@ BB-5 defines the concrete compatibility tests. The contract requires:
   ordering, and history where the corresponding feature is implemented. Follow OpenBoard's
   merge/replace atomicity and validation behavior for `import_json` when that operation is
   implemented.
-- Do not silently drop fields for unsupported features. BB-5 must specify whether each extension
-  is preserved opaquely, rejected, or explicitly omitted, and must not claim full parity while
-  losing data. Any Blood-specific extension is versioned and excluded from OpenBoard-compatible
-  output unless explicitly requested.
+- Do not silently drop fields for unsupported features. See
+  [`openboard-json-policy.md`](openboard-json-policy.md) for the opaque-collection, unknown
+  extension, and scoped secret-stripping rules. Any Blood-specific extension is versioned and
+  excluded from OpenBoard-compatible output unless explicitly requested.
 - Never export claim keys, machine-local repository paths, attachment bytes, or other local
   secrets. Imported stale claims become idle; a live claim in the destination is not overwritten
   by a file.
@@ -497,6 +499,7 @@ Subsequent implementation must add tests for:
    those features are implemented.
 
 Open decisions for the supervisor and follow-up tasks are the persistent adapter and its
-configuration (BB-8), the exact supported OpenBoard export version/extension policy (BB-5), and
-whether a separate agent/CLI bridge is needed for claims and other non-GTK operations. They do not
-block this interface document.
+configuration (BB-8) and whether a separate agent/CLI bridge is needed for claims and other
+non-GTK operations. The OpenBoard JSON version and extension policy is defined in
+[`openboard-json-policy.md`](openboard-json-policy.md), with remaining implementation deltas
+tracked for BB-45 and BB-21. They do not block this interface document.
