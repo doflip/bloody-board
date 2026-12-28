@@ -6,8 +6,8 @@ use gtk4 as gtk;
 
 use crate::bridge::{Bridge, BridgeError, Priority, TaskKind, TaskStatus};
 use crate::state::{
-    BoardState, apply_task_edits, display_task_id, format_bridge_error, format_core_status,
-    format_project_header, save_task_changes, task_badges,
+    BoardState, apply_task_edits, display_task_id, format_bridge_error, format_project_header,
+    format_version_stamp, save_task_changes, task_badges,
 };
 
 const APP_CSS: &str = r#"
@@ -24,6 +24,11 @@ const APP_CSS: &str = r#"
 }
 .bb-small {
     font-size: 0.88em;
+}
+.bb-version {
+    font-size: 0.78em;
+    font-family: monospace;
+    opacity: 0.62;
 }
 .bb-error-banner {
     padding: 8px 14px;
@@ -138,9 +143,14 @@ pub fn build_window(
     header.append(&project_header_label);
 
     let abi_version = Bridge::abi_version();
-    let status_label = gtk::Label::new(Some(&format_core_status(abi_version, 0)));
-    status_label.add_css_class("bb-dim");
-    status_label.add_css_class("bb-small");
+    let status_label = gtk::Label::new(Some(&format_version_stamp(
+        env!("BLOODY_BOARD_VERSION"),
+        abi_version,
+        env!("BLOOD_BUILD"),
+    )));
+    status_label.add_css_class("bb-version");
+    status_label.set_selectable(false);
+    status_label.set_tooltip_text(Some(&format!("Core ABI {abi_version} · data v0")));
     header.append(&status_label);
     root.append(&header);
 
@@ -428,8 +438,10 @@ impl App {
         let state = self.state.borrow();
         self.project_header_label
             .set_text(&format_project_header(state.active_project()));
-        self.status_label
-            .set_text(&format_core_status(self.abi_version, state.data_version));
+        self.status_label.set_tooltip_text(Some(&format!(
+            "Core ABI {} · data v{}",
+            self.abi_version, state.data_version
+        )));
     }
 
     fn render_sidebar_projects(self: &Rc<Self>) {

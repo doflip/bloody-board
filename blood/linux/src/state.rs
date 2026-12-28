@@ -70,8 +70,12 @@ pub fn display_task_id(project_key: &str, number: i64) -> String {
     format!("{project_key}-{number}")
 }
 
-pub fn format_core_status(abi_version: u32, data_version: u64) -> String {
-    format!("ABI {abi_version} · v{data_version}")
+pub fn format_version_stamp(
+    app_version: &str,
+    abi_version: u32,
+    blood_build: &str,
+) -> String {
+    format!("bloody-board:{app_version} (abi {abi_version}) · blood:{blood_build}")
 }
 
 pub fn format_project_header(project: Option<&Project>) -> String {
@@ -187,7 +191,10 @@ mod tests {
     #[test]
     fn formatting_helpers_match_expected_labels() {
         assert_eq!(display_task_id("BB", 7), "BB-7");
-        assert_eq!(format_core_status(1, 14), "ABI 1 · v14");
+        assert_eq!(
+            format_version_stamp("0.1.0+abc1234", 1, "0.0.25 (store vintage #83d23375)"),
+            "bloody-board:0.1.0+abc1234 (abi 1) · blood:0.0.25 (store vintage #83d23375)"
+        );
         assert_eq!(format_project_header(None), "No project selected");
 
         let invalid = BridgeError::local("invalid_input", "Task title cannot be empty.");
