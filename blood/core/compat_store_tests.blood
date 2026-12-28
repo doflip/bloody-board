@@ -1,0 +1,784 @@
+namespace bloody_board_core
+
+// BB-21 domain-store OpenBoard JSON compatibility tests.
+//
+// Each test runs against an isolated in-memory Storage.Memory layer and verifies real store
+// import/export semantics (Replace, Merge, export_json_at, export_project_json_at, rollback
+// atomicity, legacy normalization, claim/commit/sequence preservation, ID collision safety,
+// and core ErrorKind contracts). These tests do NOT select a production storage format.
+
+priv const COMPAT_COMMIT_HASH_A: str = "0123456789abcdef0123456789abcdef01234567"
+priv const COMPAT_COMMIT_DATE_A: str = "2026-01-02T03:04:05+01:00"
+priv const COMPAT_COMMIT_HASH_B: str = "fedcba9876543210fedcba9876543210fedcba98"
+priv const COMPAT_COMMIT_DATE_B: str = "2026-02-03T04:05:06-05:00"
+
+priv fn compat_read_snapshot() -> Snapshot needs { Storage } fails { Error } {
+    storage_snapshot()?
+}
+
+priv fn compat_lane(project_id: str, status: TaskStatus) -> Lane needs { Storage } fails { Error } {
+    for lane in lanes(project_id)? {
+        if lane.status == status { return lane.clone() }
+    }
+    fail store_not_found("Lane", project_id)
+}
+
+priv fn compat_assert_import_err(result: Result<ImportSummary, Error>) {
+    match result {
+        .Err(error) => assert error.kind == .Import,
+        .Ok(_) => assert false,
+    }
+}
+
+priv fn compat_assert_not_found(result: Result<str, Error>) {
+    match result {
+        .Err(error) => assert error.kind == .NotFound,
+        .Ok(_) => assert false,
+    }
+}
+
+/// Canonical domain-only snapshot (excluding internal next_*_id and data_version metadata)
+/// for comparing two independent stores after export -> Replace import.
+@derive(Eq, Show)
+priv struct DomainView {
+    priv projects: Vec<Project>
+    priv lanes: Vec<Lane>
+    priv labels: Vec<Label>
+    priv modules: Vec<Module>
+    priv tasks: Vec<Task>
+    priv archived_tasks: Vec<Task>
+    priv sequences: Vec<TaskSequence>
+}
+
+priv fn compat_domain_view() -> DomainView needs { Storage } fails { Error } {
+    let raw = compat_read_snapshot()?
+    let all_projects = projects(true)?
+    let all_lanes: Vec<Lane> = []
+    let all_labels: Vec<Label> = []
+    let all_modules: Vec<Module> = []
+    let all_tasks: Vec<Task> = []
+    let all_archived: Vec<Task> = []
+    let all_sequences: Vec<TaskSequence> = []
+    for project in all_projects {
+        for item in lanes(project.id)? { all_lanes.push(item.clone()) }
+        for item in labels(project.id)? { all_labels.push(item.clone()) }
+        for item in modules(project.id)? { all_modules.push(item.clone()) }
+        for item in tasks(project.id)? { all_tasks.push(item.clone()) }
+        for item in archived_tasks(project.id)? { all_archived.push(item.clone()) }
+        for seq in raw.sequences {
+            if seq.project_id == project.id { all_sequences.push(seq.clone()) }
+        }
+    }
+    DomainView {
+        projects: all_projects,
+        lanes: all_lanes,
+        labels: all_labels,
+        modules: all_modules,
+        tasks: all_tasks,
+        archived_tasks: all_archived,
+        sequences: all_sequences,
+    }
+}
+
+/// Seed a rich multi-project store exercising active/archived projects, custom lanes, labels,
+/// active/archived modules, active/done/archived tasks, priorities, kinds, notes, due dates.
+priv fn seed_rich_store() -> Vec<Project> needs { Storage, std.sys.Clock } fails { Error } {
+    let website = create_project(NewProject {
+        name: "Website",
+        key: "WEB",
+        icon: "globe",
+        color: "teal",
+        theme_colors: ["#3d8bf2", "#5fd3c6"],
+        theme_mode: .Dark,
+        theme_intensity: 70,
+        theme_grain: 15,
+    })?
+    let book = create_project(NewProject { name: "Book", key: "BOOK" })?
+    let review = create_lane(website.id, "Review", .Doing)?
+    let web_todo = compat_lane(website.id, .Todo)?
+    let book_done = compat_lane(book.id, .Done)?
+
+    let design = create_label(website.id, "Design", "pink")?
+    let urgent = create_label(website.id, "Urgent", "red")?
+    let launch = create_module(website.id, "Launch", "First release")?
+    let archived_mod = create_module(website.id, "Old Milestone", "Retired")?
+    let _ = set_module_archived(archived_mod.id, true)?
+
+    let hero = create_task(review.id, "Draft homepage", true)?
+    let hero = set_task_labels(hero.id, [design.id.clone(), urgent.id.clone()])?
+    let _ = update_task(Task {
+        notes: "Hero and pricing",
+        priority: .High,
+        due_date: Option.Some("2026-11-20"),
+        kind: .Feature,
+        module_id: Option.Some(launch.id.clone()),
+        ..hero.clone()
+    })?
+
+    let archived_item = create_task(web_todo.id, "Old banner", false)?
+    let _ = update_task(Task {
+        priority: .Low,
+        kind: .Bug,
+        module_id: Option.Some(archived_mod.id.clone()),
+        ..archived_item.clone()
+    })?
+    let _ = archive_task(archived_item.id)?
+
+    let _ = create_task(book_done.id, "Outline", true)?
+    let _ = set_project_archived(book.id, true)?
+    projects(true)?
+}
+
+/// Seed a live claim (Working or Blocked) directly through the neutral Storage transaction API,
+/// since task-claim mutations are a later-phase store capability.
+priv fn seed_task_claim(task_id: str, agent: str, session: AgentSession) needs { Storage } fails { Error } {
+    storage_mutate { mut snapshot =>
+        let result: Result<(), Error> = match task_index(snapshot, task_id) {
+            .Some(at) => {
+                snapshot.tasks[at].agent = agent.clone()
+                snapshot.tasks[at].agent_session = session
+                .Ok(())
+            },
+            .None => .Err(store_not_found("Task", task_id)),
+        }
+        result
+    }?
+}
+
+test "sample-data imports into real store with reference counts ordering and post-import CRUD" {
+    provide { Storage.Memory, std.sys.Clock.Test, std.sys.SystemFs } {
+        let json = sample_json()?
+        let summary = import_json_at(json, .Replace, 1795042800000)?
+        assert summary == ImportSummary { projects: 5, tasks: 56 }
+        assert data_version()? == 1
+
+        let active = projects(false)?
+        assert active.len() == 4
+        assert active[0].key == "OB"
+        assert active[1].key == "WEB"
+        assert active[2].key == "HOME"
+        assert active[3].key == "JP"
+
+        let all = projects(true)?
+        assert all.len() == 5
+        assert all[4].key == "BLOG"
+        assert all[4].archived
+
+        let raw = compat_read_snapshot()?
+        assert raw.lanes.len() == 22
+        assert raw.labels.len() == 16
+        assert raw.modules.len() == 3
+
+        let app = active[0].clone()
+        let app_lanes = lanes(app.id)?
+        assert app_lanes.len() == 5
+        assert app_lanes[0].name == "Backlog"
+        assert app_lanes[1].name == "To Do"
+        assert app_lanes[2].name == "In Progress"
+        assert app_lanes[3].name == "Review"
+        assert app_lanes[4].name == "Done"
+
+        assert labels(app.id)?.len() == 5
+        let app_modules = modules(app.id)?
+        assert app_modules.len() == 3
+        for m in app_modules { assert !m.archived }
+
+        let app_tasks = tasks(app.id)?
+        let has_bug = false
+        let has_cycle = false
+        for item in app_tasks {
+            assert item.number > 0
+            if item.kind == .Bug { has_bug = true }
+            if item.cycle_id is .Some { has_cycle = true }
+        }
+        assert has_bug
+        assert has_cycle
+
+        // Post-import CRUD allocates non-colliding IDs and next project task number (23 for OB).
+        let created_task = create_task(app_lanes[1].id, "New task after import", true)?
+        assert created_task.number == 23
+        assert created_task.project_id == app.id
+        assert created_task.lane_id == app_lanes[1].id
+        assert tasks(app.id)?.len() == app_tasks.len() + 1
+
+        let created_project = create_project(NewProject { name: "Fresh Board" })?
+        assert created_project.id != app.id
+        assert created_project.key == "FB"
+        assert projects(true)?.len() == 6
+    }
+}
+
+test "export and single-project export round trip into isolated stores with exact equality" {
+    let exported_all = ""
+    let exported_web = ""
+    let exported_book = ""
+    let web_id = ""
+    let book_id = ""
+    let source_all = DomainView {
+        projects: [], lanes: [], labels: [], modules: [], tasks: [], archived_tasks: [], sequences: [],
+    }
+    let source_web_lanes: Vec<Lane> = []
+    let source_web_labels: Vec<Label> = []
+    let source_web_modules: Vec<Module> = []
+    let source_web_tasks: Vec<Task> = []
+    let source_web_archived: Vec<Task> = []
+    let source_book_tasks: Vec<Task> = []
+
+    provide { Storage.Memory, std.sys.Clock.Fixed } {
+        let all = seed_rich_store()?
+        web_id = all[0].id.clone()
+        book_id = all[1].id.clone()
+        source_all = compat_domain_view()?
+        source_web_lanes = lanes(web_id)?
+        source_web_labels = labels(web_id)?
+        source_web_modules = modules(web_id)?
+        source_web_tasks = tasks(web_id)?
+        source_web_archived = archived_tasks(web_id)?
+        source_book_tasks = tasks(book_id)?
+
+        exported_all = export_json_at(1795042800000)?
+        exported_web = export_project_json_at(web_id, 1795042800000)?
+        exported_book = export_project_json(book_id)?
+        let _ = export_json()?
+
+        // Missing project export returns ErrorKind::NotFound.
+        compat_assert_not_found(try export_project_json_at("missing-project", 1795042800000))
+        compat_assert_not_found(try export_project_json("missing-project"))
+
+        // Emitted envelope is clean OpenBoard v15 JSON.
+        let parsed = std.json.Value.parse(exported_all)?
+        assert parsed.get("format")?.as_str() == .Some("openboard")
+        assert parsed.get("version")?.as_u64() == .Some(15)
+        assert parsed.get("exported_at")?.as_i64() == .Some(1795042800000)
+        assert parsed.get("history")?.len() == 0
+        assert parsed.get("links")?.len() == 0
+        assert parsed.get("outside_links")?.len() == 0
+        assert parsed.get("attachments")?.len() == 0
+    }
+
+    // Re-import full export (Replace) into a second isolated store.
+    provide { Storage.Memory, std.sys.Clock.Test } {
+        let _ = create_project(NewProject { name: "Will be replaced" })?
+        let summary = import_json_at(exported_all, .Replace, 1795042800000)?
+        assert summary == ImportSummary { projects: 2, tasks: 3 }
+        let target_all = compat_domain_view()?
+        assert target_all == source_all
+        // Re-exporting produces byte-identical canonical JSON.
+        assert export_json_at(1795042800000)? == exported_all
+    }
+
+    // Re-import single-project export (active project with archived task & module) into isolated store.
+    provide { Storage.Memory, std.sys.Clock.Test } {
+        let summary = import_json_at(exported_web, .Replace, 1795042800000)?
+        assert summary == ImportSummary { projects: 1, tasks: 2 }
+        assert projects(true)?.len() == 1
+        assert projects(true)?[0].id == web_id
+        assert lanes(web_id)? == source_web_lanes
+        assert labels(web_id)? == source_web_labels
+        assert modules(web_id)? == source_web_modules
+        assert tasks(web_id)? == source_web_tasks
+        assert archived_tasks(web_id)? == source_web_archived
+        assert project(book_id)? is .None
+    }
+
+    // Re-import single-project export of an archived project using Clock-backed import_json.
+    provide { Storage.Memory, std.sys.Clock.Test } {
+        let summary = import_json(exported_book, .Replace)?
+        assert summary == ImportSummary { projects: 1, tasks: 1 }
+        assert projects(false)?.len() == 0
+        assert projects(true)?.len() == 1
+        assert projects(true)?[0].id == book_id
+        assert projects(true)?[0].archived
+        assert tasks(book_id)? == source_book_tasks
+    }
+}
+
+test "sample-data export and replace re-import preserves all modeled domain fields and sequences" {
+    let exported_a = ""
+    let exported_b = ""
+    let source_view = DomainView {
+        projects: [], lanes: [], labels: [], modules: [], tasks: [], archived_tasks: [], sequences: [],
+    }
+    let store_b_view = DomainView {
+        projects: [], lanes: [], labels: [], modules: [], tasks: [], archived_tasks: [], sequences: [],
+    }
+    provide { Storage.Memory, std.sys.SystemFs } {
+        let _ = import_json_at(sample_json()?, .Replace, 1795042800000)?
+        source_view = compat_domain_view()?
+        exported_a = export_json_at(1795042800000)?
+    }
+    provide { Storage.Memory } {
+        let summary = import_json_at(exported_a, .Replace, 1795042800000)?
+        assert summary == ImportSummary { projects: 5, tasks: 56 }
+        store_b_view = compat_domain_view()?
+        assert store_b_view.projects == source_view.projects
+        assert store_b_view.lanes == source_view.lanes
+        assert store_b_view.labels == source_view.labels
+        assert store_b_view.modules == source_view.modules
+        assert store_b_view.sequences == source_view.sequences
+        assert store_b_view.tasks.len() == source_view.tasks.len()
+        assert store_b_view.archived_tasks.len() == source_view.archived_tasks.len()
+        // Cycles are not yet stored in Snapshot, so store export emits cycles: [] and re-import
+        // clears task.cycle_id; every modeled domain task field matches identically.
+        for i in 0..source_view.tasks.len() {
+            let expected = Task { cycle_id: Option.None, ..source_view.tasks[i].clone() }
+            assert store_b_view.tasks[i] == expected
+        }
+        exported_b = export_json_at(1795042800000)?
+    }
+    provide { Storage.Memory } {
+        let _ = import_json_at(exported_b, .Replace, 1795042800000)?
+        assert compat_domain_view()? == store_b_view
+    }
+}
+
+test "legacy v1 and v0 normalization through real store import enables valid subsequent operations" {
+    provide { Storage.Memory, std.sys.Clock.Test } {
+        let summary = import_json_at(LEGACY_V1, .Replace, 500)?
+        assert summary == ImportSummary { projects: 1, tasks: 2 }
+
+        let all = projects(true)?
+        assert all.len() == 1
+        let proj = all[0].clone()
+        assert proj.id == "p1"
+        assert proj.key == "OLD"
+        assert proj.icon == "folder"
+        assert proj.theme_mode == .Auto
+        assert proj.theme_intensity == 50
+        assert proj.theme_grain == 0
+        assert proj.theme_colors.len() == 0
+
+        let proj_lanes = lanes("p1")?
+        assert proj_lanes.len() == 4
+        assert proj_lanes[0].status == .Backlog
+        assert proj_lanes[1].status == .Todo
+        assert proj_lanes[2].status == .Doing
+        assert proj_lanes[3].status == .Done
+
+        let .Some(t1) = task("t1")? else { assert false; return }
+        let .Some(t2) = task("t2")? else { assert false; return }
+        assert t1.lane_id == proj_lanes[2].id
+        assert t1.status == .Doing
+        assert t1.priority == .High
+        assert t1.number == 1
+        assert t1.completed_at is .None
+
+        assert t2.lane_id == proj_lanes[3].id
+        assert t2.status == .Done
+        assert t2.priority == .NoPriority
+        assert t2.number == 2
+        assert t2.completed_at == Option.Some(7)
+
+        // Export normalizes legacy "normal" priority to "none".
+        let re_exported = export_json_at(600)?
+        assert !re_exported.contains("\"priority\":\"normal\"")
+        assert re_exported.contains("\"priority\":\"none\"")
+
+        // Subsequent store operations work cleanly on normalized legacy state.
+        let t3 = create_task(proj_lanes[1].id, "Follow-up", false)?
+        assert t3.number == 3
+        let moved = move_task(t1.id, proj_lanes[3].id, 0)?
+        assert moved.status == .Done
+        assert moved.completed_at is .Some
+        let review = create_lane("p1", "Review", .Doing)?
+        assert review.project_id == "p1"
+
+        // Version 0 imports as pre-v8 legacy (empty icon -> "folder"); v8+ preserves empty icon.
+        let v0 = LEGACY_V1.replace("\"version\":1", "\"version\":0")
+        let _ = import_json_at(v0, .Replace, 500)?
+        assert projects(true)?[0].icon == "folder"
+
+        let v8 = LEGACY_V1.replace("\"version\":1", "\"version\":8")
+        let _ = import_json_at(v8, .Replace, 500)?
+        assert projects(true)?[0].icon == ""
+    }
+}
+
+test "replace mode advances prefixed id counters strictly above imported ids" {
+    provide { Storage.Memory, std.sys.Clock.Test } {
+        let doc = q("{'format':'openboard','version':15,'exported_at':1,'projects':[{'id':'project-10','name':'Alpha','key':'ALP','sort_order':0,'created_at':1}],'lanes':[{'id':'lane-20','project_id':'project-10','name':'Backlog','status':'backlog','sort_order':0},{'id':'lane-21','project_id':'project-10','name':'To Do','status':'todo','sort_order':1}],'labels':[{'id':'label-30','project_id':'project-10','name':'Bug','color':'red','sort_order':0}],'modules':[{'id':'module-40','project_id':'project-10','name':'Core','sort_order':0}],'tasks':[{'id':'task-50','project_id':'project-10','lane_id':'lane-21','number':7,'title':'Existing','status':'todo','priority':'none','sort_order':0,'created_at':1}]}")
+        let summary = import_json_at(doc, .Replace, 10)?
+        assert summary == ImportSummary { projects: 1, tasks: 1 }
+
+        let p = create_project(NewProject { name: "Beta" })?
+        assert p.id == "project-11"
+        let l = create_lane("project-10", "Doing", .Doing)?
+        assert l.id == "lane-26"
+        let lbl = create_label("project-10", "Feat", "blue")?
+        assert lbl.id == "label-31"
+        let m = create_module("project-10", "UI", "")?
+        assert m.id == "module-41"
+        let t = create_task("lane-21", "Next", false)?
+        assert t.id == "task-51"
+        assert t.number == 8
+    }
+}
+
+test "replace mode atomicity rolls back every error class leaving prior state and data_version untouched" {
+    provide { Storage.Memory, std.sys.Clock.Fixed } {
+        let _ = seed_rich_store()?
+        let before = compat_read_snapshot()?
+        let before_version = data_version()?
+        let good_export = export_json_at(100)?
+
+        // Malformed JSON
+        compat_assert_import_err(try import_json_at("not json", .Replace, 100))
+        // Unknown format
+        compat_assert_import_err(try import_json_at(good_export.replace("\"openboard\"", "\"other\""), .Replace, 100))
+        // Future version 16
+        compat_assert_import_err(try import_json_at(good_export.replace("\"version\":15", "\"version\":16"), .Replace, 100))
+        // Invalid due date
+        compat_assert_import_err(try import_json_at(good_export.replace("2026-11-20", "2026-02-30"), .Replace, 100))
+        // Missing project reference on task
+        compat_assert_import_err(try import_json_at(
+            q("{'format':'openboard','version':15,'exported_at':1,'projects':[],'tasks':[{'id':'t1','project_id':'missing','title':'Orphan','status':'todo','priority':'none','sort_order':0,'created_at':1}]}"),
+            .Replace,
+            100,
+        ))
+        // Invalid cycle (end before start)
+        compat_assert_import_err(try import_json_at(
+            q("{'format':'openboard','version':15,'exported_at':1,'projects':[{'id':'p1','name':'P','key':'P','sort_order':0,'created_at':1}],'cycles':[{'id':'c1','project_id':'p1','name':'Bad','start_date':'2026-05-10','end_date':'2026-05-01','sort_order':0}],'tasks':[]}"),
+            .Replace,
+            100,
+        ))
+        // Invalid attachment (traversal storage_key)
+        compat_assert_import_err(try import_json_at(
+            q("{'format':'openboard','version':15,'exported_at':1,'projects':[{'id':'p1','name':'P','key':'P','sort_order':0,'created_at':1}],'tasks':[],'attachments':[{'id':'a1','task_id':'t1','filename':'x.pdf','storage_key':'../escape.pdf','mime_type':'application/pdf','size_bytes':1,'created_at':1}]}"),
+            .Replace,
+            100,
+        ))
+        // Invalid commit metadata (hash without commit_date)
+        compat_assert_import_err(try import_json_at(
+            q("{'format':'openboard','version':15,'exported_at':1,'projects':[{'id':'p1','name':'P','key':'P','sort_order':0,'created_at':1}],'tasks':[{'id':'t1','project_id':'p1','title':'Bad commit','status':'todo','priority':'none','sort_order':0,'created_at':1,'commit_id':'${COMPAT_COMMIT_HASH_A}','commit_date':null}]}"),
+            .Replace,
+            100,
+        ))
+
+        assert compat_read_snapshot()? == before
+        assert data_version()? == before_version
+
+        // Successful Replace with empty v15 file clears prior state and bumps data_version.
+        let empty_summary = import_json_at(
+            q("{'format':'openboard','version':15,'exported_at':1,'projects':[],'tasks':[]}"),
+            .Replace,
+            100,
+        )?
+        assert empty_summary == ImportSummary { projects: 0, tasks: 0 }
+        assert projects(true)?.len() == 0
+        assert data_version()? == before_version + 1
+    }
+}
+
+test "merge upserts matching ids retains unmentioned records deduplicates keys and resolves store-only projects" {
+    provide { Storage.Memory, std.sys.Clock.Test } {
+        let local = create_project(NewProject { name: "Local Only", key: "LOC" })?
+        let shared = create_project(NewProject { name: "Shared", key: "SHR" })?
+        let shared_todo = compat_lane(shared.id, .Todo)?
+        let shared_label = create_label(shared.id, "ExistingLabel", "blue")?
+        let shared_mod = create_module(shared.id, "ExistingMod", "Keep me")?
+        let local_task = create_task(compat_lane(local.id, .Todo)?.id, "Stay put", false)?
+        let shared_task = create_task(shared_todo.id, "Original title", false)?
+
+        // Merge updates `shared` (keeping its own key SHR), adds `imported` (colliding key LOC -> LOC2),
+        // updates `shared_task` referencing store-only lane/label/module, and adds a new task to `local`
+        // without listing `local` in `file.projects`.
+        let merge_doc = q("{'format':'openboard','version':15,'exported_at':20,'projects':[{'id':'${shared.id}','name':'Shared v2','key':'SHR','sort_order':1,'created_at':0},{'id':'project-99','name':'Imported','key':'LOC','sort_order':2,'created_at':20}],'lanes':[{'id':'lane-99','project_id':'${local.id}','name':'QA','status':'doing','sort_order':5}],'labels':[{'id':'label-99','project_id':'${local.id}','name':'Added','color':'green','sort_order':1}],'modules':[{'id':'module-99','project_id':'${local.id}','name':'Extra','sort_order':1}],'cycles':[{'id':'cycle-99','project_id':'${local.id}','name':'Sprint','start_date':'2026-01-01','end_date':'2026-01-14','sort_order':1}],'tasks':[{'id':'${shared_task.id}','project_id':'${shared.id}','lane_id':'${shared_todo.id}','number':1,'title':'Updated title','status':'todo','priority':'high','sort_order':0,'created_at':0,'label_ids':['${shared_label.id}','label-99','missing'],'module_id':'${shared_mod.id}'},{'id':'task-99','project_id':'${local.id}','lane_id':'lane-99','number':5,'title':'On store-only project','status':'doing','priority':'medium','sort_order':0,'created_at':20,'label_ids':['label-99','${shared_label.id}'],'module_id':'module-99','cycle_id':'cycle-99'}]}")
+        let summary = import_json_at(merge_doc, .Merge, 20)?
+        assert summary == ImportSummary { projects: 2, tasks: 2 }
+
+        assert projects(true)?.len() == 3
+        let p_local = project(local.id)?
+        assert p_local is .Some
+        if p_local is .Some(p) { assert p.key == "LOC" }
+        let p_shared = project(shared.id)?
+        if p_shared is .Some(p) {
+            assert p.name == "Shared v2"
+            assert p.key == "SHR"
+        } else { assert false }
+        let p_imported = project("project-99")?
+        if p_imported is .Some(p) {
+            assert p.key == "LOC2"
+            assert lanes("project-99")?.len() == 4
+        } else { assert false }
+
+        // Unmentioned local task survives untouched.
+        let kept_local = task(local_task.id)?
+        if kept_local is .Some(t) { assert t.title == "Stay put" } else { assert false }
+
+        // Upserted shared task keeps same-project store label/module and filters cross-project/missing labels.
+        let updated_shared = task(shared_task.id)?
+        if updated_shared is .Some(t) {
+            assert t.title == "Updated title"
+            assert t.priority == .High
+            assert t.label_ids == [shared_label.id.clone()]
+            assert t.module_id == Option.Some(shared_mod.id.clone())
+        } else { assert false }
+
+        // Task added to store-only project resolves merged lane/label/module/cycle and filters cross-project label.
+        let added_on_local = task("task-99")?
+        if added_on_local is .Some(t) {
+            assert t.project_id == local.id
+            assert t.lane_id == "lane-99"
+            assert t.status == .Doing
+            assert t.label_ids == ["label-99"]
+            assert t.module_id == Option.Some("module-99")
+            assert t.cycle_id == Option.Some("cycle-99")
+        } else { assert false }
+
+        // Subsequent create_* calls do not collide with merged prefixed IDs.
+        let next_proj = create_project(NewProject { name: "After Merge" })?
+        assert next_proj.id == "project-100"
+        let next_task = create_task(shared_todo.id, "After Merge Task", false)?
+        assert next_task.id == "task-100"
+    }
+}
+
+test "merge preserves live claims downgrades stale claims preserves v8 agents and clears sessions on done-retyped lane" {
+    provide { Storage.Memory, std.sys.Clock.Test } {
+        let p = create_project(NewProject { name: "Claims" })?
+        let todo = compat_lane(p.id, .Todo)?
+        let doing = compat_lane(p.id, .Doing)?
+
+        let t_working = create_task(doing.id, "Working live", false)?
+        let t_blocked = create_task(doing.id, "Blocked live", false)?
+        let t_idle = create_task(todo.id, "Idle existing", false)?
+        let t_v8_keep = create_task(todo.id, "V8 keep agent", false)?
+        let t_store_only = create_task(doing.id, "Store only in retyped lane", false)?
+
+        seed_task_claim(t_working.id, "claude", .Working)?
+        seed_task_claim(t_blocked.id, "codex", .Blocked)?
+        seed_task_claim(t_idle.id, "old-bot", .Idle)?
+        seed_task_claim(t_v8_keep.id, "v8-bot", .Idle)?
+        seed_task_claim(t_store_only.id, "lane-bot", .Working)?
+
+        // 1. Merge v15 file:
+        //    - t_working & t_blocked have live Working/Blocked claims -> preserved even though file carries another agent.
+        //    - t_idle is NOT holding -> overwritten by file's agent, with stale Working downgraded to Idle.
+        //    - t_new_stale is brand new with Working -> downgraded to Idle.
+        let v15_merge = q("{'format':'openboard','version':15,'exported_at':50,'projects':[],'tasks':[{'id':'${t_working.id}','project_id':'${p.id}','lane_id':'${doing.id}','number':1,'title':'Working updated','status':'doing','priority':'none','sort_order':0,'created_at':0,'agent':'other','agent_session':'idle'},{'id':'${t_blocked.id}','project_id':'${p.id}','lane_id':'${doing.id}','number':2,'title':'Blocked updated','status':'doing','priority':'none','sort_order':1,'created_at':0,'agent':'','agent_session':''},{'id':'${t_idle.id}','project_id':'${p.id}','lane_id':'${todo.id}','number':3,'title':'Idle updated','status':'todo','priority':'none','sort_order':0,'created_at':0,'agent':'New-Bot','agent_session':'working'},{'id':'t-new-stale','project_id':'${p.id}','lane_id':'${todo.id}','number':10,'title':'Brand new stale','status':'todo','priority':'none','sort_order':1,'created_at':50,'agent':'Fresh','agent_session':'blocked'}]}")
+        let _ = import_json_at(v15_merge, .Merge, 50)?
+
+        if task(t_working.id)? is .Some(t) {
+            assert t.title == "Working updated"
+            assert t.agent == "claude"
+            assert t.agent_session == .Working
+        } else { assert false }
+        if task(t_blocked.id)? is .Some(t) {
+            assert t.title == "Blocked updated"
+            assert t.agent == "codex"
+            assert t.agent_session == .Blocked
+        } else { assert false }
+        if task(t_idle.id)? is .Some(t) {
+            assert t.agent == "new-bot"
+            assert t.agent_session == .Idle
+        } else { assert false }
+        if task("t-new-stale")? is .Some(t) {
+            assert t.agent == "fresh"
+            assert t.agent_session == .Idle
+        } else { assert false }
+
+        // 2. Merge v8 file:
+        //    - existing t_v8_keep preserves stored agent & agent_session.
+        //    - brand-new task in v8 gets empty agent & Absent even if file carries rogue fields.
+        let v8_merge = q("{'format':'openboard','version':8,'exported_at':60,'projects':[],'tasks':[{'id':'${t_v8_keep.id}','project_id':'${p.id}','lane_id':'${todo.id}','number':4,'title':'V8 updated','status':'todo','priority':'none','sort_order':2,'created_at':0},{'id':'t-v8-new','project_id':'${p.id}','lane_id':'${todo.id}','number':11,'title':'V8 brand new','status':'todo','priority':'none','sort_order':3,'created_at':60,'agent':'rogue','agent_session':'working'}]}")
+        let _ = import_json_at(v8_merge, .Merge, 60)?
+
+        if task(t_v8_keep.id)? is .Some(t) {
+            assert t.title == "V8 updated"
+            assert t.agent == "v8-bot"
+            assert t.agent_session == .Idle
+        } else { assert false }
+        if task("t-v8-new")? is .Some(t) {
+            assert t.agent == ""
+            assert t.agent_session == .Absent
+        } else { assert false }
+
+        // 3. Merge retypes `doing` lane to Done: store-only task `t_store_only` (and live tasks in
+        //    `doing`) have their agent_session cleared to Absent while keeping their agent name.
+        let retype_merge = q("{'format':'openboard','version':15,'exported_at':70,'projects':[],'lanes':[{'id':'${doing.id}','project_id':'${p.id}','name':'Done Now','status':'done','sort_order':2}],'tasks':[]}")
+        let _ = import_json_at(retype_merge, .Merge, 70)?
+
+        if task(t_store_only.id)? is .Some(t) {
+            assert t.agent == "lane-bot"
+            assert t.agent_session == .Absent
+        } else { assert false }
+        if task(t_working.id)? is .Some(t) {
+            assert t.agent == "claude"
+            assert t.agent_session == .Absent
+        } else { assert false }
+    }
+}
+
+test "merge preserves commit metadata on v9 updates keeps validated v9 new commits and updates on v10+" {
+    provide { Storage.Memory, std.sys.Clock.Test } {
+        let p = create_project(NewProject { name: "Git" })?
+        let todo = compat_lane(p.id, .Todo)?
+
+        // Seed task t1 with commit A via v10 merge.
+        let seed_v10 = q("{'format':'openboard','version':10,'exported_at':10,'projects':[],'tasks':[{'id':'t1','project_id':'${p.id}','lane_id':'${todo.id}','number':1,'title':'With commit','status':'todo','priority':'none','sort_order':0,'created_at':10,'commit_id':'${COMPAT_COMMIT_HASH_A}','commit_date':'${COMPAT_COMMIT_DATE_A}'}]}")
+        let _ = import_json_at(seed_v10, .Merge, 10)?
+        if task("t1")? is .Some(t) {
+            assert t.commit_id == Option.Some(COMPAT_COMMIT_HASH_A.clone())
+            assert t.commit_date == Option.Some(COMPAT_COMMIT_DATE_A.clone())
+        } else { assert false }
+
+        // Merge v9 file:
+        // - existing t1 omits commit fields -> preserves existing commit A.
+        // - brand-new t2 carries validated commit B -> kept (matching oracle).
+        let merge_v9 = q("{'format':'openboard','version':9,'exported_at':20,'projects':[],'tasks':[{'id':'t1','project_id':'${p.id}','lane_id':'${todo.id}','number':1,'title':'V9 edit','status':'todo','priority':'none','sort_order':0,'created_at':10},{'id':'t2','project_id':'${p.id}','lane_id':'${todo.id}','number':2,'title':'V9 new with commit','status':'todo','priority':'none','sort_order':1,'created_at':20,'commit_id':'${COMPAT_COMMIT_HASH_B}','commit_date':'${COMPAT_COMMIT_DATE_B}'}]}")
+        let _ = import_json_at(merge_v9, .Merge, 20)?
+        if task("t1")? is .Some(t) {
+            assert t.title == "V9 edit"
+            assert t.commit_id == Option.Some(COMPAT_COMMIT_HASH_A.clone())
+            assert t.commit_date == Option.Some(COMPAT_COMMIT_DATE_A.clone())
+        } else { assert false }
+        if task("t2")? is .Some(t) {
+            assert t.commit_id == Option.Some(COMPAT_COMMIT_HASH_B.clone())
+            assert t.commit_date == Option.Some(COMPAT_COMMIT_DATE_B.clone())
+        } else { assert false }
+
+        // Merge v10+ file updates t1 to commit B and intentionally unlinks t2 to null.
+        let merge_v10 = q("{'format':'openboard','version':10,'exported_at':30,'projects':[],'tasks':[{'id':'t1','project_id':'${p.id}','lane_id':'${todo.id}','number':1,'title':'V10 updated','status':'todo','priority':'none','sort_order':0,'created_at':10,'commit_id':'${COMPAT_COMMIT_HASH_B}','commit_date':'${COMPAT_COMMIT_DATE_B}'},{'id':'t2','project_id':'${p.id}','lane_id':'${todo.id}','number':2,'title':'V10 unlinked','status':'todo','priority':'none','sort_order':1,'created_at':20,'commit_id':null,'commit_date':null}]}")
+        let _ = import_json_at(merge_v10, .Merge, 30)?
+        if task("t1")? is .Some(t) {
+            assert t.commit_id == Option.Some(COMPAT_COMMIT_HASH_B.clone())
+            assert t.commit_date == Option.Some(COMPAT_COMMIT_DATE_B.clone())
+        } else { assert false }
+        if task("t2")? is .Some(t) {
+            assert t.commit_id is .None
+            assert t.commit_date is .None
+        } else { assert false }
+    }
+}
+
+test "merge preserves task-number high-water marks across merges" {
+    provide { Storage.Memory, std.sys.Clock.Test } {
+        let p = create_project(NewProject { name: "Numbers" })?
+        let todo = compat_lane(p.id, .Todo)?
+        let _ = create_task(todo.id, "One", false)?
+        let _ = create_task(todo.id, "Two", false)?
+        let _ = create_task(todo.id, "Three", false)?
+        // Store high-water mark is now 4.
+
+        // Merge a lower-numbered task (number 2): next_number must NOT go backward.
+        let low_merge = q("{'format':'openboard','version':15,'exported_at':10,'projects':[],'tasks':[{'id':'t-low','project_id':'${p.id}','lane_id':'${todo.id}','number':2,'title':'Low','status':'todo','priority':'none','sort_order':0,'created_at':10}]}")
+        let _ = import_json_at(low_merge, .Merge, 10)?
+        let after_low = create_task(todo.id, "Four", false)?
+        assert after_low.number == 4
+        // Store high-water mark is now 5.
+
+        // Merge a file with numbered task 12 AND unnumbered tasks -> unnumbered allocate at 13, 14.
+        let high_merge = q("{'format':'openboard','version':15,'exported_at':20,'projects':[],'tasks':[{'id':'t-un1','project_id':'${p.id}','lane_id':'${todo.id}','title':'Unnumbered A','status':'todo','priority':'none','sort_order':0,'created_at':20},{'id':'t-twelve','project_id':'${p.id}','lane_id':'${todo.id}','number':12,'title':'Twelve','status':'todo','priority':'none','sort_order':1,'created_at':20},{'id':'t-un2','project_id':'${p.id}','lane_id':'${todo.id}','title':'Unnumbered B','status':'todo','priority':'none','sort_order':2,'created_at':20}]}")
+        let _ = import_json_at(high_merge, .Merge, 20)?
+        if task("t-twelve")? is .Some(t) { assert t.number == 12 } else { assert false }
+        if task("t-un1")? is .Some(t) { assert t.number == 13 } else { assert false }
+        if task("t-un2")? is .Some(t) { assert t.number == 14 } else { assert false }
+
+        let next = create_task(todo.id, "Fifteen", false)?
+        assert next.number == 15
+    }
+}
+
+test "failed merge rolls back completely with zero partial writes and unchanged data_version" {
+    provide { Storage.Memory, std.sys.Clock.Fixed } {
+        let p = create_project(NewProject { name: "Existing", key: "EX" })?
+        let todo = compat_lane(p.id, .Todo)?
+        let _ = create_task(todo.id, "Original", false)?
+        let before = compat_read_snapshot()?
+        let before_version = data_version()?
+
+        // Valid project rename + valid new project + valid first task, then invalid second task (bad due_date).
+        let partial_bad_task = q("{'format':'openboard','version':15,'exported_at':10,'projects':[{'id':'${p.id}','name':'Renamed','key':'EX','sort_order':0,'created_at':0},{'id':'p-new','name':'New','key':'NEW','sort_order':1,'created_at':10}],'tasks':[{'id':'t-ok','project_id':'${p.id}','lane_id':'${todo.id}','number':2,'title':'OK','status':'todo','priority':'none','sort_order':0,'created_at':10},{'id':'t-bad','project_id':'${p.id}','lane_id':'${todo.id}','number':3,'title':'Bad date','status':'todo','priority':'none','due_date':'2026-02-30','sort_order':1,'created_at':10}]}")
+        compat_assert_import_err(try import_json_at(partial_bad_task, .Merge, 10))
+        assert compat_read_snapshot()? == before
+        assert data_version()? == before_version
+
+        // Valid project update + cycle referencing nonexistent project.
+        let partial_bad_cycle = q("{'format':'openboard','version':15,'exported_at':10,'projects':[{'id':'${p.id}','name':'Renamed','key':'EX','sort_order':0,'created_at':0}],'cycles':[{'id':'c1','project_id':'nope','name':'Orphan','start_date':'2026-01-01','end_date':'2026-01-02','sort_order':0}],'tasks':[]}")
+        compat_assert_import_err(try import_json_at(partial_bad_cycle, .Merge, 10))
+        assert compat_read_snapshot()? == before
+        assert data_version()? == before_version
+
+        // Duplicate project id inside merge file.
+        let dup_proj = q("{'format':'openboard','version':15,'exported_at':10,'projects':[{'id':'${p.id}','name':'First','key':'EX','sort_order':0,'created_at':0},{'id':'${p.id}','name':'Second','key':'EX','sort_order':1,'created_at':0}],'tasks':[]}")
+        compat_assert_import_err(try import_json_at(dup_proj, .Merge, 10))
+        assert compat_read_snapshot()? == before
+        assert data_version()? == before_version
+    }
+}
+
+test "opaque collections are validated on store import and preserved losslessly by transfer converter" {
+    provide { Storage.Memory } {
+        let key = "0123456789abcdef0123456789abcdef"
+        let doc = q("{'format':'openboard','version':15,'exported_at':10,'projects':[{'id':'p1','name':'Alpha','key':'ALP','sort_order':0,'created_at':10}],'lanes':[{'id':'l1','project_id':'p1','name':'To Do','status':'todo','sort_order':0}],'cycles':[{'id':'cy1','project_id':'p1','name':'Sprint 1','start_date':'2026-01-01','end_date':'2026-01-14','sort_order':0}],'tasks':[{'id':'t1','project_id':'p1','lane_id':'l1','number':1,'title':'Ship','status':'todo','priority':'none','sort_order':0,'created_at':10,'cycle_id':'cy1'}],'pins':[{'id':'pin1','project_id':'p1','kind':'task','item_id':'t1','sort_order':0}],'history':[{'id':'h1','task_id':'t1','at':10,'field':'created','old_value':'','new_value':'To Do','seq':4,'device':'dev-local'}],'links':[{'id':'lnk1','source_item':'t1','kind':'evidence','target_ref':'https://example.com'}],'outside_links':[{'id':'out1','task_id':'t1','connector':'github','outside_id':'42'}],'attachments':[{'id':'att1','task_id':'t1','filename':'spec.pdf','storage_key':'${key}.pdf','mime_type':'application/pdf','size_bytes':12,'created_at':10,'data':'strip-me'}]}")
+
+        // Store import validates opaque collections (cycles, attachments, unique object keys) and loads domain state.
+        let summary = import_json_at(doc, .Replace, 10)?
+        assert summary == ImportSummary { projects: 1, tasks: 1 }
+        if task("t1")? is .Some(t) {
+            assert t.cycle_id == Option.Some("cy1")
+        } else { assert false }
+
+        // Domain-only store export emits clean v15 empty arrays for unmodeled collections.
+        let store_exported = export_json_at(20)?
+        let store_dom = std.json.Value.parse(store_exported)?
+        assert store_dom.get("cycles")?.len() == 0
+        assert store_dom.get("pins")?.len() == 0
+        assert store_dom.get("history")?.len() == 0
+        assert store_dom.get("links")?.len() == 0
+        assert store_dom.get("outside_links")?.len() == 0
+        assert store_dom.get("attachments")?.len() == 0
+
+        // Lossless transfer converter preserves all six opaque collections while stripping forbidden local fields.
+        let transfer = import_openboard_at(doc, 10)?
+        let lossless = export_openboard(transfer, 20)
+        let dom = std.json.Value.parse(lossless)?
+        assert dom.get("cycles")?.len() == 1
+        assert dom.get("pins")?.len() == 1
+        assert dom.get("history")?.len() == 1
+        assert dom.get("history")?.at(0)?.get_view("seq") is .None
+        assert dom.get("history")?.at(0)?.get_view("device") is .None
+        assert dom.get("links")?.len() == 1
+        assert dom.get("outside_links")?.len() == 1
+        assert dom.get("attachments")?.len() == 1
+        assert dom.get("attachments")?.at(0)?.get_view("data") is .None
+    }
+}
+
+test "merge resolves cross-project or missing lane fallback on store-only projects and deduplicates colliding key updates" {
+    provide { Storage.Memory, std.sys.Clock.Test } {
+        let p1 = create_project(NewProject { name: "Alpha", key: "ALP" })?
+        let p2 = create_project(NewProject { name: "Beta", key: "BET" })?
+        let p1_todo = compat_lane(p1.id, .Todo)?
+        let p2_done = compat_lane(p2.id, .Done)?
+
+        // Merge:
+        // - updates p1 requesting key "BET" (taken by p2) -> deduplicates to "BET2".
+        // - adds task t-cross on store-only project p2 with p1's lane_id and status "done" ->
+        //   falls back to p2's Done lane and keeps completed_at null on Done -> Done.
+        // - adds task t-promote on p2 with p2_done lane_id and status "todo" ->
+        //   stamps completed_at with now_ms (999).
+        let doc = q("{'format':'openboard','version':15,'exported_at':100,'projects':[{'id':'${p1.id}','name':'Alpha','key':'BET','sort_order':0,'created_at':0}],'tasks':[{'id':'t-cross','project_id':'${p2.id}','lane_id':'${p1_todo.id}','number':1,'title':'Cross lane','status':'done','priority':'none','sort_order':0,'created_at':100,'completed_at':null},{'id':'t-promote','project_id':'${p2.id}','lane_id':'${p2_done.id}','number':2,'title':'Promoted to done','status':'todo','priority':'none','sort_order':1,'created_at':100,'completed_at':null}]}")
+        let summary = import_json_at(doc, .Merge, 999)?
+        assert summary == ImportSummary { projects: 1, tasks: 2 }
+
+        if project(p1.id)? is .Some(updated) {
+            assert updated.key == "BET2"
+        } else { assert false }
+        if project(p2.id)? is .Some(kept) {
+            assert kept.key == "BET"
+        } else { assert false }
+
+        if task("t-cross")? is .Some(t) {
+            assert t.lane_id == p2_done.id
+            assert t.status == .Done
+            assert t.completed_at is .None
+        } else { assert false }
+        if task("t-promote")? is .Some(t) {
+            assert t.lane_id == p2_done.id
+            assert t.status == .Done
+            assert t.completed_at == Option.Some(999)
+        } else { assert false }
+    }
+}
+

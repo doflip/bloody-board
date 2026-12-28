@@ -1,9 +1,8 @@
 namespace bloody_board_core
 
 // OpenBoard JSON is an interchange format only. This file converts it to and from BB-4's
-// in-memory Snapshot; it does not open a store, choose a persistence format, or mutate a store.
-// Store execution remains an integration task for BB-21: it must commit a snapshot through the
-// Storage transaction boundary rather than treating this converter as a persistence adapter.
+// in-memory Snapshot and executes transactional Replace/Merge imports and exports through the
+// neutral Storage service boundary; it does not choose a production persistence format.
 //
 // OpenBoardTransfer keeps a sanitized source DOM alongside the neutral snapshot. Unknown object
 // members and collections for features not represented by Snapshot (cycles, pins, history, links,
@@ -15,6 +14,18 @@ namespace bloody_board_core
 
 pub const OPENBOARD_FORMAT: str = "openboard"
 pub const OPENBOARD_VERSION: u64 = 15
+
+@derive(Copy, Eq, Show)
+pub enum ImportMode {
+    Replace
+    Merge
+}
+
+@derive(Copy, Eq, Show)
+pub struct ImportSummary {
+    pub projects: u32
+    pub tasks: u32
+}
 
 @derive(Eq)
 pub struct OpenBoardTransfer {
@@ -328,21 +339,21 @@ priv fn parse_agent_session_field(value: std.json.Value) -> AgentSession fails {
     }
 }
 
-priv fn transfer_project_key_taken(existing: Vec<Project>, key: str) -> bool {
+priv fn transfer_project_key_taken(existing: Vec<Project>, key: str, except_id: str) -> bool {
     for project in existing {
-        if project.key == key { return true }
+        if project.key == key && project.id != except_id { return true }
     }
     false
 }
 
-priv fn transfer_unique_project_key(existing: Vec<Project>, base: str) -> str fails { Error } {
-    if !transfer_project_key_taken(existing, base) { return base.clone() }
+priv fn transfer_unique_project_key(existing: Vec<Project>, base: str, except_id: str) -> str fails { Error } {
+    if !transfer_project_key_taken(existing, base, except_id) { return base.clone() }
     loop (suffix: u64 = 2) {
         let digits = transfer_decimal_u64(suffix)
         if digits.len() >= 5 { fail import_error("No project key is available.") }
         let keep = std.num.min(base.len(), 5 - digits.len())
         let candidate = "${base[0..keep].clone()}${digits}"
-        if !transfer_project_key_taken(existing, candidate) { return candidate }
+        if !transfer_project_key_taken(existing, candidate, except_id) { return candidate }
         continue(suffix + 1)
     }
 }
@@ -352,14 +363,13 @@ priv fn parse_project(
     index: u64,
     version: u64,
     existing: Vec<Project>,
+    seen_ids: Vec<str>,
 ) -> Project fails { Error } {
     ensure_unique_keys(value, "OpenBoard project")?
     let id = required_string(value, "id")?
     let name = required_string(value, "name")?
-    for project in existing {
-        if project.id == id {
-            fail import_error("Project id ${id} appears twice.")
-        }
+    if seen_ids.contains(id) {
+        fail import_error("Project id ${id} appears twice.")
     }
     let supplied_key = optional_string(value, "key", "")?
     let requested_key = if supplied_key.trim().is_empty() {
@@ -370,7 +380,7 @@ priv fn parse_project(
             .Err(_) => suggest_project_key(name),
         }
     }
-    let key = transfer_unique_project_key(existing, requested_key)?
+    let key = transfer_unique_project_key(existing, requested_key, id)?
     let supplied_color = optional_string(value, "color", "")?
     let color = if supplied_color.trim().is_empty() {
         default_project_color(index)
@@ -608,8 +618,6 @@ priv fn parse_task(value: std.json.Value, version: u64) -> Task fails { Error } 
     let imported_commit_date = nullable_string(value, "commit_date")?
     // Commit metadata is validated on every version when present, as OpenBoard's validate does.
     validate_commit_metadata(imported_commit_id, imported_commit_date)?
-    let commit_id: Option<str> = if version >= 10 { imported_commit_id } else { Option.None }
-    let commit_date: Option<str> = if version >= 10 { imported_commit_date } else { Option.None }
     let imported_agent = normalize_imported_agent(optional_string(value, "agent", "")?)
     let imported_session = parse_agent_session_field(value)?
     let agent = if version >= 9 { imported_agent } else { "" }
@@ -631,8 +639,8 @@ priv fn parse_task(value: std.json.Value, version: u64) -> Task fails { Error } 
         kind: parse_kind_field(value)?,
         cycle_id: nullable_string(value, "cycle_id")?,
         module_id: nullable_string(value, "module_id")?,
-        commit_id,
-        commit_date,
+        commit_id: imported_commit_id,
+        commit_date: imported_commit_date,
         archived_at: nullable_i64(value, "archived_at")?,
         agent,
         agent_session,
@@ -661,20 +669,6 @@ priv fn find_module(modules: Vec<Module>, id: str) -> Option<Module> {
     Option.None
 }
 
-priv fn first_lane_with_status(snapshot: Snapshot, project_id: str, status: TaskStatus) -> Option<Lane> {
-    for lane in snapshot.lanes {
-        if lane.project_id == project_id && lane.status == status { return Option.Some(lane.clone()) }
-    }
-    Option.None
-}
-
-priv fn first_project_lane(snapshot: Snapshot, project_id: str) -> Option<Lane> {
-    for lane in snapshot.lanes {
-        if lane.project_id == project_id { return Option.Some(lane.clone()) }
-    }
-    Option.None
-}
-
 priv fn resolve_task_lane(snapshot: Snapshot, task: Task) -> Lane fails { Error } {
     if !task.lane_id.trim().is_empty() {
         match find_lane(snapshot.lanes, task.lane_id) {
@@ -684,13 +678,14 @@ priv fn resolve_task_lane(snapshot: Snapshot, task: Task) -> Lane fails { Error 
             .None => {},
         }
     }
-    match first_lane_with_status(snapshot, task.project_id, task.status) {
-        .Some(lane) => lane,
-        .None => match first_project_lane(snapshot, task.project_id) {
-            .Some(lane) => lane,
-            .None => fail import_error("Task '${task.id}' has no lane in project '${task.project_id}'."),
-        },
+    let project_lanes = lanes_from_snapshot(snapshot, task.project_id)
+    for lane in project_lanes {
+        if lane.status == task.status { return lane.clone() }
     }
+    if project_lanes.len() > 0 {
+        return project_lanes[0].clone()
+    }
+    fail import_error("Task '${task.id}' has no lane in project '${task.project_id}'.")
 }
 
 priv fn transfer_decimal_u64(value: u64) -> str {
@@ -798,10 +793,14 @@ priv fn check_task_numbers(tasks: Vec<Task>) fails { Error } {
     }
 }
 
-priv fn rebuild_sequences(mut snapshot: Snapshot) fails { Error } {
-    snapshot.sequences = []
+priv fn sync_sequences(mut snapshot: Snapshot, file_tasks: Vec<Task>) fails { Error } {
     for project in snapshot.projects {
         let next: i64 = 1
+        for sequence in snapshot.sequences {
+            if sequence.project_id == project.id && sequence.next_number > next {
+                next = sequence.next_number
+            }
+        }
         for task in snapshot.tasks {
             if task.project_id == project.id && task.number >= next {
                 if task.number == std.i64.MAX {
@@ -810,7 +809,24 @@ priv fn rebuild_sequences(mut snapshot: Snapshot) fails { Error } {
                 next = task.number + 1
             }
         }
-        snapshot.sequences.push(TaskSequence { project_id: project.id.clone(), next_number: next })
+        for task in file_tasks {
+            if task.project_id == project.id && task.number >= next {
+                if task.number == std.i64.MAX {
+                    fail import_error("Task number space is exhausted for project '${project.id}'.")
+                }
+                next = task.number + 1
+            }
+        }
+        let found = false
+        for sequence in mut snapshot.sequences {
+            if sequence.project_id == project.id {
+                sequence.next_number = next
+                found = true
+            }
+        }
+        if !found {
+            snapshot.sequences.push(TaskSequence { project_id: project.id.clone(), next_number: next })
+        }
     }
 }
 
@@ -826,16 +842,6 @@ priv fn take_next_number(mut snapshot: Snapshot, project_id: str) -> i64 fails {
         }
     }
     fail import_error("No task sequence exists for project '${project_id}'.")
-}
-
-priv fn allocate_legacy_numbers(mut snapshot: Snapshot) fails { Error } {
-    for i in 0..snapshot.tasks.len() {
-        if snapshot.tasks[i].number <= 0 {
-            let project_id = snapshot.tasks[i].project_id.clone()
-            let number = take_next_number(mut snapshot, project_id)?
-            snapshot.tasks[i].number = number
-        }
-    }
 }
 
 /// Keep only labels of the task's own project, deduplicated in first-seen order.
@@ -861,12 +867,261 @@ priv fn filter_task_cycle(project_id: str, cycle_id: Option<str>, cycles: Vec<Cy
     result
 }
 
-priv fn normalize_imported_tasks(mut snapshot: Snapshot) fails { Error } {
-    for i in 0..snapshot.tasks.len() {
-        let task = snapshot.tasks[i].clone()
-        let lane = match find_lane(snapshot.lanes, task.lane_id) {
-            .Some(lane) => lane,
-            .None => fail import_error("Task '${task.id}' has no resolved lane."),
+priv fn parse_prefixed_id_number(id: str, prefix: str) -> Option<u64> {
+    let head = "${prefix}-"
+    if !id.starts_with(head) { return Option.None }
+    let rest = id[head.len()..id.len()].clone()
+    if rest.is_empty() { return Option.None }
+    for i in 0..rest.len() {
+        if !std.text.is_ascii_digit(rest.byte(i)) { return Option.None }
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(rest)
+    parsed
+}
+
+priv fn advance_counter(current: u64, count: u64, ids: Vec<str>, prefix: str) -> u64 {
+    let next = std.num.max(current, count + 1)
+    for id in ids {
+        if parse_prefixed_id_number(id, prefix) is .Some(n) {
+            if n < std.u64.MAX && n + 1 > next {
+                next = n + 1
+            }
+        }
+    }
+    next
+}
+
+priv fn advance_id_counters(mut snapshot: Snapshot) {
+    let project_ids: Vec<str> = []
+    for item in snapshot.projects { project_ids.push(item.id.clone()) }
+    let lane_ids: Vec<str> = []
+    for item in snapshot.lanes { lane_ids.push(item.id.clone()) }
+    let task_ids: Vec<str> = []
+    for item in snapshot.tasks { task_ids.push(item.id.clone()) }
+    let label_ids: Vec<str> = []
+    for item in snapshot.labels { label_ids.push(item.id.clone()) }
+    let module_ids: Vec<str> = []
+    for item in snapshot.modules { module_ids.push(item.id.clone()) }
+
+    snapshot.next_project_id = advance_counter(snapshot.next_project_id, snapshot.projects.len(), project_ids, "project")
+    snapshot.next_lane_id = advance_counter(snapshot.next_lane_id, snapshot.lanes.len(), lane_ids, "lane")
+    snapshot.next_task_id = advance_counter(snapshot.next_task_id, snapshot.tasks.len(), task_ids, "task")
+    snapshot.next_label_id = advance_counter(snapshot.next_label_id, snapshot.labels.len(), label_ids, "label")
+    snapshot.next_module_id = advance_counter(snapshot.next_module_id, snapshot.modules.len(), module_ids, "module")
+}
+
+priv fn lane_is_done(lanes: Vec<Lane>, lane_id: str) -> bool {
+    match find_lane(lanes, lane_id) {
+        .Some(lane) => lane.status == .Done,
+        .None => false,
+    }
+}
+
+/// Clear active sessions on any store task that ends up archived, Done, or in a Done lane
+/// (including store-only tasks whose lane was retyped to Done by a merge).
+priv fn clear_finished_task_claims(mut snapshot: Snapshot) {
+    let lanes = snapshot.lanes.clone()
+    for task in mut snapshot.tasks {
+        if task.agent_session != .Absent {
+            if task.archived_at is .Some || task.status == .Done || lane_is_done(lanes, task.lane_id) {
+                task.agent_session = .Absent
+            }
+        }
+    }
+}
+
+priv fn apply_openboard_document(
+    mut snapshot: Snapshot,
+    document: std.json.Value,
+    mode: ImportMode,
+    now_ms: i64,
+) -> ImportSummary fails { Error } {
+    let version = required_u64(document, "version")?
+    let cycles_json = json_collection(document, "cycles", false)?
+    let projects_json = json_collection(document, "projects", true)?
+    let lanes_json = json_collection(document, "lanes", false)?
+    let labels_json = json_collection(document, "labels", false)?
+    let modules_json = json_collection(document, "modules", false)?
+    let tasks_json = json_collection(document, "tasks", true)?
+    let attachments_json = json_collection(document, "attachments", false)?
+
+    if projects_json.len() > std.u32.MAX.to_u64() || tasks_json.len() > std.u32.MAX.to_u64() {
+        fail import_error("OpenBoard document exceeds supported collection size.")
+    }
+
+    let attachment_ids: Vec<str> = []
+    let storage_keys: Vec<str> = []
+    for i in 0..attachments_json.len() {
+        let .Some(record) = attachments_json.at_view(i) else {
+            fail import_error("OpenBoard attachment is missing.")
+        }
+        validate_attachment(record.clone(), mut attachment_ids, mut storage_keys)?
+    }
+    ensure_opaque_records(document)?
+
+    if mode == .Replace {
+        snapshot.projects = []
+        snapshot.lanes = []
+        snapshot.tasks = []
+        snapshot.labels = []
+        snapshot.modules = []
+        snapshot.sequences = []
+        snapshot.next_project_id = 1
+        snapshot.next_lane_id = 1
+        snapshot.next_task_id = 1
+        snapshot.next_label_id = 1
+        snapshot.next_module_id = 1
+    }
+
+    let seen_project_ids: Vec<str> = []
+    for i in 0..projects_json.len() {
+        let .Some(record) = projects_json.at_view(i) else {
+            fail import_error("OpenBoard project is missing.")
+        }
+        let project = parse_project(record.clone(), i, version, snapshot.projects, seen_project_ids)?
+        seen_project_ids.push(project.id.clone())
+        match project_index(snapshot, project.id) {
+            .Some(at) => snapshot.projects[at] = project,
+            .None => snapshot.projects.push(project),
+        }
+    }
+
+    let seen_lane_ids: Vec<str> = []
+    for i in 0..lanes_json.len() {
+        let .Some(record) = lanes_json.at_view(i) else {
+            fail import_error("OpenBoard lane is missing.")
+        }
+        let lane = parse_lane(record.clone())?
+        if seen_lane_ids.contains(lane.id) {
+            fail import_error("Lane id ${lane.id} appears twice.")
+        }
+        if transfer_find_project(snapshot.projects, lane.project_id) is .None {
+            fail import_error("Lane '${lane.name}' belongs to a project that is not in the file or the store.")
+        }
+        seen_lane_ids.push(lane.id.clone())
+        match lane_index(snapshot, lane.id) {
+            .Some(at) => snapshot.lanes[at] = lane,
+            .None => snapshot.lanes.push(lane),
+        }
+    }
+    ensure_project_lanes(mut snapshot)?
+
+    let seen_label_ids: Vec<str> = []
+    for i in 0..labels_json.len() {
+        let .Some(record) = labels_json.at_view(i) else {
+            fail import_error("OpenBoard label is missing.")
+        }
+        let label = parse_label(record.clone())?
+        if seen_label_ids.contains(label.id) {
+            fail import_error("Label id ${label.id} appears twice.")
+        }
+        if transfer_find_project(snapshot.projects, label.project_id) is .None {
+            fail import_error("Label '${label.name}' belongs to a project that is not in the file or the store.")
+        }
+        seen_label_ids.push(label.id.clone())
+        match label_index(snapshot, label.id) {
+            .Some(at) => snapshot.labels[at] = label,
+            .None => snapshot.labels.push(label),
+        }
+    }
+
+    for i in 0..modules_json.len() {
+        let .Some(record) = modules_json.at_view(i) else {
+            fail import_error("OpenBoard module is missing.")
+        }
+        let module = parse_module(record.clone())?
+        if transfer_find_project(snapshot.projects, module.project_id) is .None {
+            fail import_error("Module '${module.name}' belongs to a project that is not in the file or the store.")
+        }
+        // A repeated module id is an upsert in OpenBoard: the last record wins, in the first slot.
+        match module_index(snapshot, module.id) {
+            .Some(at) => snapshot.modules[at] = module,
+            .None => snapshot.modules.push(module),
+        }
+    }
+
+    let cycles: Vec<CycleRef> = []
+    for i in 0..cycles_json.len() {
+        let .Some(record) = cycles_json.at_view(i) else {
+            fail import_error("OpenBoard cycle is missing.")
+        }
+        let cycle = parse_cycle(record.clone())?
+        if transfer_find_project(snapshot.projects, cycle.project_id) is .None {
+            fail import_error("A cycle belongs to a project that is not in the file or the store.")
+        }
+        cycles.push(cycle)
+    }
+
+    let file_tasks: Vec<Task> = []
+    for i in 0..tasks_json.len() {
+        let .Some(record) = tasks_json.at_view(i) else {
+            fail import_error("OpenBoard task is missing.")
+        }
+        let task = parse_task(record.clone(), version)?
+        if transfer_find_project(snapshot.projects, task.project_id) is .None {
+            fail import_error("Task '${task.title}' belongs to a project that is not in the file or the store.")
+        }
+        file_tasks.push(task)
+    }
+    check_unique_task_ids(file_tasks)?
+    check_task_numbers(file_tasks)?
+    sync_sequences(mut snapshot, file_tasks)?
+
+    for task in file_tasks {
+        let number = if task.number > 0 {
+            task.number
+        } else {
+            take_next_number(mut snapshot, task.project_id)?
+        }
+        let lane = resolve_task_lane(snapshot, task)?
+        // OpenBoard with_status: clear outside Done, keep (even None) on Done -> Done, stamp now_ms otherwise.
+        let completed_at: Option<i64> = if lane.status != .Done {
+            Option.None
+        } else if task.status == .Done {
+            task.completed_at
+        } else {
+            Option.Some(now_ms)
+        }
+        let existing = find_task(snapshot, task.id)
+        let live_claim = match existing.clone() {
+            .Some(saved) => agent_session_holds(saved.agent_session),
+            .None => false,
+        }
+        let commit_id: Option<str> = if version < 10 {
+            match existing.clone() {
+                .Some(saved) => saved.commit_id.clone(),
+                .None => task.commit_id.clone(),
+            }
+        } else {
+            task.commit_id.clone()
+        }
+        let commit_date: Option<str> = if version < 10 {
+            match existing.clone() {
+                .Some(saved) => saved.commit_date.clone(),
+                .None => task.commit_date.clone(),
+            }
+        } else {
+            task.commit_date.clone()
+        }
+        let agent = if live_claim || (version < 9 && existing is .Some) {
+            match existing.clone() {
+                .Some(saved) => saved.agent.clone(),
+                .None => "",
+            }
+        } else {
+            task.agent.clone()
+        }
+        let agent_session: AgentSession = if live_claim || (version < 9 && existing is .Some) {
+            match existing.clone() {
+                .Some(saved) => saved.agent_session,
+                .None => .Absent,
+            }
+        } else if agent.is_empty() || lane.status == .Done || task.archived_at is .Some {
+            .Absent
+        } else if task.agent_session is .Working | .Blocked {
+            .Idle
+        } else {
+            task.agent_session
         }
         // Missing or cross-project module and label references are filtered, never rejected.
         let module: Option<Module> = match task.module_id.clone() {
@@ -881,157 +1136,42 @@ priv fn normalize_imported_tasks(mut snapshot: Snapshot) fails { Error } {
             .None => Option.None,
         }
         let label_ids = filter_task_labels(task.project_id, task.label_ids, snapshot.labels)
-        let filtered = Task { module_id, label_ids, ..task.clone() }
-        let normalized = import_unwrap(try normalize_task(filtered, lane, snapshot.labels, module))?
-        snapshot.tasks[i] = normalized
+        let cycle_id = filter_task_cycle(task.project_id, task.cycle_id, cycles)
+        let candidate = Task {
+            lane_id: lane.id.clone(),
+            number,
+            status: lane.status,
+            completed_at,
+            label_ids,
+            cycle_id,
+            module_id,
+            commit_id,
+            commit_date,
+            agent,
+            agent_session,
+            ..task.clone()
+        }
+        let normalized = import_unwrap(try normalize_task(candidate, lane, snapshot.labels, module))?
+        match task_index(snapshot, normalized.id) {
+            .Some(at) => snapshot.tasks[at] = normalized,
+            .None => snapshot.tasks.push(normalized),
+        }
     }
-}
 
-priv fn finish_import_snapshot(mut snapshot: Snapshot) -> Snapshot {
-    snapshot.next_project_id = snapshot.projects.len() + 1
-    snapshot.next_lane_id = snapshot.lanes.len() + 1
-    snapshot.next_task_id = snapshot.tasks.len() + 1
-    snapshot.next_label_id = snapshot.labels.len() + 1
-    snapshot.next_module_id = snapshot.modules.len() + 1
-    snapshot.data_version = 0
-    snapshot.clone()
+    clear_finished_task_claims(mut snapshot)
+    advance_id_counters(mut snapshot)
+
+    ImportSummary {
+        projects: projects_json.len().to_u32(),
+        tasks: tasks_json.len().to_u32(),
+    }
 }
 
 priv fn import_snapshot_document(document: std.json.Value, now_ms: i64) -> Snapshot fails { Error } {
-    let version = required_u64(document, "version")?
-    let cycles_json = json_collection(document, "cycles", false)?
-    let projects_json = json_collection(document, "projects", true)?
-    let lanes_json = json_collection(document, "lanes", false)?
-    let labels_json = json_collection(document, "labels", false)?
-    let modules_json = json_collection(document, "modules", false)?
-    let tasks_json = json_collection(document, "tasks", true)?
     let snapshot = Snapshot.empty()
-
-    for i in 0..projects_json.len() {
-        let .Some(record) = projects_json.at_view(i) else {
-            fail import_error("OpenBoard project is missing.")
-        }
-        let project = parse_project(record.clone(), i, version, snapshot.projects)?
-        snapshot.projects.push(project)
-    }
-
-    for i in 0..lanes_json.len() {
-        let .Some(record) = lanes_json.at_view(i) else {
-            fail import_error("OpenBoard lane is missing.")
-        }
-        let lane = parse_lane(record.clone())?
-        if transfer_find_project(snapshot.projects, lane.project_id) is .None {
-            fail import_error("Lane '${lane.name}' belongs to a project that is not in the file.")
-        }
-        for existing in snapshot.lanes {
-            if existing.id == lane.id { fail import_error("Lane id ${lane.id} appears twice.") }
-        }
-        snapshot.lanes.push(lane)
-    }
-    ensure_project_lanes(mut snapshot)?
-
-    for i in 0..labels_json.len() {
-        let .Some(record) = labels_json.at_view(i) else {
-            fail import_error("OpenBoard label is missing.")
-        }
-        let label = parse_label(record.clone())?
-        if transfer_find_project(snapshot.projects, label.project_id) is .None {
-            fail import_error("Label '${label.name}' belongs to a project that is not in the file.")
-        }
-        for existing in snapshot.labels {
-            if existing.id == label.id { fail import_error("Label id ${label.id} appears twice.") }
-        }
-        snapshot.labels.push(label)
-    }
-
-    for i in 0..modules_json.len() {
-        let .Some(record) = modules_json.at_view(i) else {
-            fail import_error("OpenBoard module is missing.")
-        }
-        let module = parse_module(record.clone())?
-        if transfer_find_project(snapshot.projects, module.project_id) is .None {
-            fail import_error("Module '${module.name}' belongs to a project that is not in the file.")
-        }
-        // A repeated module id is an upsert in OpenBoard: the last record wins, in the first slot.
-        let existing_at: Option<u64> = Option.None
-        for k in 0..snapshot.modules.len() {
-            if snapshot.modules[k].id == module.id && existing_at is .None { existing_at = Option.Some(k) }
-        }
-        match existing_at {
-            .Some(k) => snapshot.modules[k] = module,
-            .None => snapshot.modules.push(module),
-        }
-    }
-
-    let cycles: Vec<CycleRef> = []
-    for i in 0..cycles_json.len() {
-        let .Some(record) = cycles_json.at_view(i) else {
-            fail import_error("OpenBoard cycle is missing.")
-        }
-        let cycle = parse_cycle(record.clone())?
-        if transfer_find_project(snapshot.projects, cycle.project_id) is .None {
-            fail import_error("A cycle belongs to a project that is not in the file.")
-        }
-        cycles.push(cycle)
-    }
-    let attachments_json = json_collection(document, "attachments", false)?
-    let attachment_ids: Vec<str> = []
-    let storage_keys: Vec<str> = []
-    for i in 0..attachments_json.len() {
-        let .Some(record) = attachments_json.at_view(i) else {
-            fail import_error("OpenBoard attachment is missing.")
-        }
-        validate_attachment(record.clone(), mut attachment_ids, mut storage_keys)?
-    }
-    ensure_opaque_records(document)?
-
-    for i in 0..tasks_json.len() {
-        let .Some(record) = tasks_json.at_view(i) else {
-            fail import_error("OpenBoard task is missing.")
-        }
-        let task = parse_task(record.clone(), version)?
-        if transfer_find_project(snapshot.projects, task.project_id) is .None {
-            fail import_error("Task '${task.title}' belongs to a project that is not in the file.")
-        }
-        snapshot.tasks.push(task)
-    }
-    check_unique_task_ids(snapshot.tasks)?
-
-    // Resolve lanes before assigning legacy numbers, then derive status/completion together.
-    for i in 0..snapshot.tasks.len() {
-        let task = snapshot.tasks[i].clone()
-        let lane = resolve_task_lane(snapshot, task)?
-        // OpenBoard with_status: clear outside Done, keep (even None) on Done -> Done, stamp now_ms otherwise.
-        let completed_at: Option<i64> = if lane.status != .Done {
-            Option.None
-        } else if task.status == .Done {
-            task.completed_at
-        } else {
-            Option.Some(now_ms)
-        }
-        // File claims are stale credentials, never live ownership in this conversion.
-        let session: AgentSession = if task.agent.is_empty() || lane.status == .Done || task.archived_at is .Some {
-            .Absent
-        } else if task.agent_session is .Working | .Blocked {
-            .Idle
-        } else {
-            task.agent_session
-        }
-        snapshot.tasks[i] = Task {
-            lane_id: lane.id.clone(),
-            status: lane.status,
-            completed_at,
-            agent_session: session,
-            cycle_id: filter_task_cycle(task.project_id, task.cycle_id, cycles),
-            ..task
-        }
-    }
-
-    check_task_numbers(snapshot.tasks)?
-    rebuild_sequences(mut snapshot)?
-    allocate_legacy_numbers(mut snapshot)?
-    normalize_imported_tasks(mut snapshot)?
-    finish_import_snapshot(mut snapshot)
+    let _ = apply_openboard_document(mut snapshot, document, .Replace, now_ms)?
+    snapshot.data_version = 0
+    snapshot
 }
 
 /// Convert a parsed OpenBoard DOM value into the neutral in-memory snapshot, stamping tasks that
@@ -1385,4 +1525,78 @@ pub fn export_snapshot(snapshot: Snapshot, exported_at: i64) -> str {
 /// Encode a lossless imported transfer, preserving safe unknown extensions and opaque collections.
 pub fn export_openboard(transfer: OpenBoardTransfer, exported_at: i64) -> str {
     export_document(transfer.snapshot, Option.Some(transfer.source.clone()), exported_at).encode()
+}
+
+priv fn ordered_export_snapshot(snapshot: Snapshot, only_project: Option<str>) -> Snapshot fails { Error } {
+    let selected_projects: Vec<Project> = match only_project {
+        .Some(project_id) => [require_project(snapshot, project_id)?],
+        .None => projects_from_snapshot(snapshot, true),
+    }
+    let lanes: Vec<Lane> = []
+    let labels: Vec<Label> = []
+    let modules: Vec<Module> = []
+    let tasks: Vec<Task> = []
+    let sequences: Vec<TaskSequence> = []
+    for project in selected_projects {
+        for item in lanes_from_snapshot(snapshot, project.id) { lanes.push(item.clone()) }
+        for item in labels_from_snapshot(snapshot, project.id) { labels.push(item.clone()) }
+        for item in modules_from_snapshot(snapshot, project.id) { modules.push(item.clone()) }
+        for item in tasks_from_snapshot(snapshot, project.id) { tasks.push(item.clone()) }
+        for item in archived_tasks_from_snapshot(snapshot, project.id) { tasks.push(item.clone()) }
+        for item in snapshot.sequences {
+            if item.project_id == project.id { sequences.push(item.clone()) }
+        }
+    }
+    Snapshot {
+        projects: selected_projects,
+        lanes,
+        labels,
+        modules,
+        tasks,
+        sequences,
+        ..Snapshot.empty()
+    }
+}
+
+/// Import an OpenBoard JSON document into the neutral Storage service inside one atomic
+/// transaction, using `now_ms` as the completion clock for tasks entering a Done lane.
+pub fn import_json_at(text: str, mode: ImportMode, now_ms: i64) -> ImportSummary needs { Storage } fails { Error } {
+    let document = parse_document(text)?
+    validate_envelope(document)?
+    storage_mutate { mut snapshot =>
+        try apply_openboard_document(mut snapshot, document, mode, now_ms)
+    }?
+}
+
+/// Import an OpenBoard JSON document into the neutral Storage service using the wall clock.
+pub fn import_json(text: str, mode: ImportMode) -> ImportSummary needs { Storage, std.sys.Clock } fails { Error } {
+    let now_ms = std.time.wall_ns() / 1000000
+    import_json_at(text, mode, now_ms)?
+}
+
+/// Export the current store snapshot as OpenBoard v15 JSON with the supplied timestamp.
+pub fn export_json_at(exported_at: i64) -> str needs { Storage } fails { Error } {
+    let snapshot = storage_snapshot()?
+    let ordered = ordered_export_snapshot(snapshot, Option.None)?
+    export_snapshot(ordered, exported_at)
+}
+
+/// Export the current store snapshot as OpenBoard v15 JSON using the wall clock.
+pub fn export_json() -> str needs { Storage, std.sys.Clock } fails { Error } {
+    let exported_at = std.time.wall_ns() / 1000000
+    export_json_at(exported_at)?
+}
+
+/// Export a single project's records as OpenBoard v15 JSON with the supplied timestamp.
+/// Fails with ErrorKind::NotFound if `project_id` does not exist in the store.
+pub fn export_project_json_at(project_id: str, exported_at: i64) -> str needs { Storage } fails { Error } {
+    let snapshot = storage_snapshot()?
+    let filtered = ordered_export_snapshot(snapshot, Option.Some(project_id.clone()))?
+    export_snapshot(filtered, exported_at)
+}
+
+/// Export a single project's records as OpenBoard v15 JSON using the wall clock.
+pub fn export_project_json(project_id: str) -> str needs { Storage, std.sys.Clock } fails { Error } {
+    let exported_at = std.time.wall_ns() / 1000000
+    export_project_json_at(project_id, exported_at)?
 }
