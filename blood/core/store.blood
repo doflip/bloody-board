@@ -1,0 +1,1196 @@
+namespace bloody_board_core
+
+// BB-4's adapter is deliberately memory-only. The location passed to open is ignored: no file,
+// database, JSONL, or other persistent representation is opened or selected here.
+//
+// Later-phase capabilities (persistence, history/restoration, claims, search, links/evidence,
+// cycles/pins/attachments, Git, and import/export) are not implemented by this file. The
+// unsupported operation below gives the bridge an explicit error instead of a false success.
+
+@derive(Eq, Show)
+pub struct TaskSequence {
+    pub project_id: str
+    pub next_number: i64 = 1
+}
+
+/// A format-neutral snapshot consumed by the core and returned by Storage.read.
+/// Counters are local metadata, not a persistent format version.
+@derive(Eq, Show)
+pub struct Snapshot {
+    pub projects: Vec<Project> = []
+    pub lanes: Vec<Lane> = []
+    pub tasks: Vec<Task> = []
+    pub labels: Vec<Label> = []
+    pub modules: Vec<Module> = []
+    pub sequences: Vec<TaskSequence> = []
+    pub next_project_id: u64 = 1
+    pub next_lane_id: u64 = 1
+    pub next_task_id: u64 = 1
+    pub next_label_id: u64 = 1
+    pub next_module_id: u64 = 1
+    pub data_version: u64 = 0
+}
+
+pub fn Snapshot.empty() -> Snapshot {
+    Snapshot {
+        projects: [],
+        lanes: [],
+        tasks: [],
+        labels: [],
+        modules: [],
+        sequences: [],
+        next_project_id: 1,
+        next_lane_id: 1,
+        next_task_id: 1,
+        next_label_id: 1,
+        next_module_id: 1,
+        data_version: 0,
+    }
+}
+
+/// Opaque adapter handle. Its representation is private to the store implementation.
+@derive(Copy, Eq, Show)
+pub struct StorageHandle {
+    priv raw: u64
+}
+
+/// A mutable neutral snapshot and the version on which it was based.
+/// Commit consumes the transaction; rollback consumes and discards it.
+@derive(Eq, Show)
+pub struct StorageTransaction {
+    pub snapshot: Snapshot
+    priv handle: StorageHandle
+    priv base_version: u64
+}
+
+/// The neutral adapter boundary from core-interface.md section 5.1.
+pub service Storage {
+    fn open(location: str) -> StorageHandle fails { Error }
+    fn read(handle: StorageHandle) -> Snapshot fails { Error }
+    fn begin(handle: StorageHandle) -> StorageTransaction fails { Error }
+    fn commit(move transaction: StorageTransaction) -> u64 fails { Error }
+    fn rollback(move transaction: StorageTransaction)
+    fn data_version(handle: StorageHandle) -> u64 fails { Error }
+    fn close(move handle: StorageHandle)
+}
+
+priv struct MemoryState {
+    snapshot: Snapshot
+    handles: Vec<u64> = []
+    next_handle: u64 = 1
+}
+
+priv fn store_error(kind: ErrorKind, message: str) -> Error {
+    Error { kind, message: message.clone() }
+}
+
+priv fn store_invalid(message: str) -> Error {
+    store_error(.InvalidInput, message)
+}
+
+priv fn store_not_found(entity: str, id: str) -> Error {
+    Error {
+        kind: .NotFound,
+        message: "${entity} ${id} was not found.",
+        id: Option.Some(id.clone()),
+    }
+}
+
+priv fn store_unsupported(operation: str) -> Error {
+    store_error(.Unsupported, "${operation} is not supported by the in-memory MVP store.")
+}
+
+/// Reports a later-phase capability without pretending that it succeeded.
+pub fn unsupported(operation: str) -> () fails { Error } {
+    fail store_unsupported(operation)
+}
+
+priv fn project_index(snapshot: Snapshot, id: str) -> Option<u64> {
+    for i in 0..snapshot.projects.len() {
+        if snapshot.projects[i].id == id { return Option.Some(i) }
+    }
+    Option.None
+}
+
+priv fn lane_index(snapshot: Snapshot, id: str) -> Option<u64> {
+    for i in 0..snapshot.lanes.len() {
+        if snapshot.lanes[i].id == id { return Option.Some(i) }
+    }
+    Option.None
+}
+
+priv fn task_index(snapshot: Snapshot, id: str) -> Option<u64> {
+    for i in 0..snapshot.tasks.len() {
+        if snapshot.tasks[i].id == id { return Option.Some(i) }
+    }
+    Option.None
+}
+
+priv fn label_index(snapshot: Snapshot, id: str) -> Option<u64> {
+    for i in 0..snapshot.labels.len() {
+        if snapshot.labels[i].id == id { return Option.Some(i) }
+    }
+    Option.None
+}
+
+priv fn module_index(snapshot: Snapshot, id: str) -> Option<u64> {
+    for i in 0..snapshot.modules.len() {
+        if snapshot.modules[i].id == id { return Option.Some(i) }
+    }
+    Option.None
+}
+
+priv fn require_project(snapshot: Snapshot, id: str) -> Project fails { Error } {
+    match project_index(snapshot, id) {
+        .Some(index) => snapshot.projects[index].clone(),
+        .None => fail store_not_found("Project", id),
+    }
+}
+
+priv fn require_lane(snapshot: Snapshot, id: str) -> Lane fails { Error } {
+    match lane_index(snapshot, id) {
+        .Some(index) => snapshot.lanes[index].clone(),
+        .None => fail store_not_found("Lane", id),
+    }
+}
+
+priv fn require_task(snapshot: Snapshot, id: str) -> Task fails { Error } {
+    match task_index(snapshot, id) {
+        .Some(index) => snapshot.tasks[index].clone(),
+        .None => fail store_not_found("Task", id),
+    }
+}
+
+priv fn require_label(snapshot: Snapshot, id: str) -> Label fails { Error } {
+    match label_index(snapshot, id) {
+        .Some(index) => snapshot.labels[index].clone(),
+        .None => fail store_not_found("Label", id),
+    }
+}
+
+priv fn require_module(snapshot: Snapshot, id: str) -> Module fails { Error } {
+    match module_index(snapshot, id) {
+        .Some(index) => snapshot.modules[index].clone(),
+        .None => fail store_not_found("Module", id),
+    }
+}
+
+priv fn remove_at<T: ?Discard>(mut values: Vec<T>, index: u64) -> T fails { Error } {
+    if index >= values.len() { fail store_error(.Storage, "Invalid in-memory collection index.") }
+    try {
+        values.remove(index)?
+    } catch {
+        std.NotFound {} => fail store_error(.Storage, "Invalid in-memory collection index."),
+    }
+}
+
+priv fn insert_at<T>(mut values: Vec<T>, index: u64, move value: T) fails { Error } {
+    if index > values.len() { fail store_error(.Storage, "Invalid in-memory collection index.") }
+    try {
+        values.insert(index, move value)?
+    } catch {
+        std.NotFound {} => fail store_error(.Storage, "Invalid in-memory collection index."),
+    }
+}
+
+priv fn allocate_id(mut counter: u64, prefix: str) -> str {
+    let id = "${prefix}-${counter}"
+    counter += 1
+    id
+}
+
+priv fn decimal_u64(value: u64) -> str {
+    let out = std.text.with_capacity(8)
+    std.text.push_u64(mut out, value)
+    out
+}
+
+priv fn compare_projects(a: Project, b: Project) -> std.Ordering {
+    if a.archived != b.archived {
+        if a.archived { std.Ordering.Greater } else { std.Ordering.Less }
+    } else if a.sort_order != b.sort_order {
+        a.sort_order.cmp(b.sort_order)
+    } else {
+        a.id.cmp(b.id)
+    }
+}
+
+priv fn compare_lanes(a: Lane, b: Lane) -> std.Ordering {
+    if a.status == .Backlog && b.status != .Backlog { return std.Ordering.Less }
+    if b.status == .Backlog && a.status != .Backlog { return std.Ordering.Greater }
+    if a.sort_order != b.sort_order { return a.sort_order.cmp(b.sort_order) }
+    a.id.cmp(b.id)
+}
+
+priv fn compare_labels(a: Label, b: Label) -> std.Ordering {
+    if a.sort_order != b.sort_order { return a.sort_order.cmp(b.sort_order) }
+    if a.name != b.name { return a.name.cmp(b.name) }
+    a.id.cmp(b.id)
+}
+
+priv fn compare_modules(a: Module, b: Module) -> std.Ordering {
+    if a.sort_order != b.sort_order { return a.sort_order.cmp(b.sort_order) }
+    if a.name != b.name { return a.name.cmp(b.name) }
+    a.id.cmp(b.id)
+}
+
+priv fn projects_from_snapshot(snapshot: Snapshot, include_archived: bool) -> Vec<Project> {
+    let out: Vec<Project> = []
+    for item in snapshot.projects {
+        if include_archived || !item.archived { out.push(item.clone()) }
+    }
+    out.sort_by { a, b => compare_projects(a, b) }
+    out
+}
+
+priv fn lanes_from_snapshot(snapshot: Snapshot, project_id: str) -> Vec<Lane> {
+    let out: Vec<Lane> = []
+    for item in snapshot.lanes {
+        if item.project_id == project_id { out.push(item.clone()) }
+    }
+    out.sort_by { a, b => compare_lanes(a, b) }
+    out
+}
+
+priv fn labels_from_snapshot(snapshot: Snapshot, project_id: str) -> Vec<Label> {
+    let out: Vec<Label> = []
+    for item in snapshot.labels {
+        if item.project_id == project_id { out.push(item.clone()) }
+    }
+    out.sort_by { a, b => compare_labels(a, b) }
+    out
+}
+
+priv fn modules_from_snapshot(snapshot: Snapshot, project_id: str) -> Vec<Module> {
+    let out: Vec<Module> = []
+    for item in snapshot.modules {
+        if item.project_id == project_id { out.push(item.clone()) }
+    }
+    out.sort_by { a, b => compare_modules(a, b) }
+    out
+}
+
+priv fn task_lane_rank(lanes: Vec<Lane>, lane_id: str) -> i64 {
+    for lane in lanes {
+        if lane.id == lane_id { return lane.sort_order }
+    }
+    std.i64.MAX
+}
+
+priv fn compare_tasks(a: Task, b: Task, lanes: Vec<Lane>) -> std.Ordering {
+    let a_rank = task_lane_rank(lanes, a.lane_id)
+    let b_rank = task_lane_rank(lanes, b.lane_id)
+    if a_rank != b_rank { return a_rank.cmp(b_rank) }
+    if a.sort_order != b.sort_order { return a.sort_order.cmp(b.sort_order) }
+    a.id.cmp(b.id)
+}
+
+priv fn tasks_from_snapshot(snapshot: Snapshot, project_id: str) -> Vec<Task> {
+    let lanes = lanes_from_snapshot(snapshot, project_id)
+    let out: Vec<Task> = []
+    for item in snapshot.tasks {
+        if item.project_id == project_id && item.archived_at is .None { out.push(item.clone()) }
+    }
+    out.sort_by { a, b => compare_tasks(a, b, lanes.clone()) }
+    out
+}
+
+priv fn archived_tasks_from_snapshot(snapshot: Snapshot, project_id: str) -> Vec<Task> {
+    let out: Vec<Task> = []
+    for item in snapshot.tasks {
+        if item.project_id == project_id && item.archived_at is .Some { out.push(item.clone()) }
+    }
+    out.sort_by { a, b =>
+        let a_at = if a.archived_at is .Some(at) { at } else { 0 }
+        let b_at = if b.archived_at is .Some(at) { at } else { 0 }
+        if a_at != b_at { b_at.cmp(a_at) } else { a.id.cmp(b.id) }
+    }
+    out
+}
+
+priv fn assign_project_order(mut snapshot: Snapshot) {
+    for i in 0..snapshot.projects.len() {
+        snapshot.projects[i].sort_order = i.to_i64()
+    }
+}
+
+priv fn order_projects_snapshot(mut snapshot: Snapshot) {
+    let active: Vec<Project> = []
+    let archived: Vec<Project> = []
+    for item in snapshot.projects {
+        if item.archived { archived.push(item.clone()) } else { active.push(item.clone()) }
+    }
+    for item in archived { active.push(item.clone()) }
+    snapshot.projects = move active
+    assign_project_order(mut snapshot)
+}
+
+priv fn project_key_taken(snapshot: Snapshot, key: str, except_id: str) -> bool {
+    for item in snapshot.projects {
+        if item.key == key && item.id != except_id { return true }
+    }
+    false
+}
+
+priv fn key_candidate(base: str, suffix: u64) -> str {
+    let digits = decimal_u64(suffix)
+    if digits.len() >= 5 { return "" }
+    let keep = std.num.min(base.len(), 5 - digits.len())
+    let prefix = base[0..keep].clone()
+    "${prefix}${digits}"
+}
+
+priv fn unique_project_key(snapshot: Snapshot, name: str, explicit_key: str) -> str fails { Error } {
+    let trimmed_name = required_text(name, "Project name")?
+    if !explicit_key.trim().is_empty() {
+        let key = normalize_project_key(explicit_key)?
+        if project_key_taken(snapshot, key, "") {
+            fail store_invalid("Another project already uses the key ${key}.")
+        }
+        return key
+    }
+    let base = normalize_project_key(suggest_project_key(trimmed_name)) ?? "PRJ"
+    if !project_key_taken(snapshot, base, "") { return base }
+    loop (suffix: u64 = 2) {
+        let candidate = key_candidate(base, suffix)
+        if candidate.is_empty() { fail store_invalid("No project key is available.") }
+        if !project_key_taken(snapshot, candidate, "") { return candidate }
+        continue(suffix + 1)
+    }
+}
+
+priv fn next_label_order(snapshot: Snapshot, project_id: str) -> i64 {
+    let next: i64 = 0
+    for item in snapshot.labels {
+        if item.project_id == project_id && item.sort_order >= next { next = item.sort_order + 1 }
+    }
+    next
+}
+
+priv fn next_module_order(snapshot: Snapshot, project_id: str) -> i64 {
+    let next: i64 = 0
+    for item in snapshot.modules {
+        if item.project_id == project_id && item.sort_order >= next { next = item.sort_order + 1 }
+    }
+    next
+}
+
+priv fn create_project_snapshot(mut snapshot: Snapshot, draft: NewProject, at: i64) -> Project fails { Error } {
+    let name = required_text(draft.name, "Project name")?
+    let key = unique_project_key(snapshot, name, draft.key)?
+    let id = allocate_id(mut snapshot.next_project_id, "project")
+    let color = project_color_for_draft(draft.color, snapshot.projects.len())
+    let project = normalize_project(Project {
+        id: id.clone(),
+        name,
+        key,
+        icon: draft.icon.trim(),
+        color,
+        sort_order: snapshot.projects.len().to_i64(),
+        created_at: at,
+        theme_colors: draft.theme_colors.clone(),
+        theme_mode: draft.theme_mode,
+        theme_intensity: draft.theme_intensity,
+        theme_grain: draft.theme_grain,
+    })?
+    let backlog_id = allocate_id(mut snapshot.next_lane_id, "lane")
+    let todo_id = allocate_id(mut snapshot.next_lane_id, "lane")
+    let doing_id = allocate_id(mut snapshot.next_lane_id, "lane")
+    let done_id = allocate_id(mut snapshot.next_lane_id, "lane")
+    let lanes = default_lanes(id, [backlog_id, todo_id, doing_id, done_id])?
+    snapshot.projects.push(project.clone())
+    for lane in lanes { snapshot.lanes.push(lane.clone()) }
+    snapshot.sequences.push(TaskSequence { project_id: id.clone(), next_number: 1 })
+    order_projects_snapshot(mut snapshot)
+    require_project(snapshot, id)?
+}
+
+priv fn update_project_snapshot(mut snapshot: Snapshot, edited: Project) -> Project fails { Error } {
+    let current = require_project(snapshot, edited.id)?
+    if edited.created_at != current.created_at || edited.archived != current.archived ||
+        edited.sort_order != current.sort_order {
+        fail store_invalid("Project identity, creation metadata, archive, and order require dedicated operations.")
+    }
+    let normalized = normalize_project(edited)?
+    if project_key_taken(snapshot, normalized.key, current.id) {
+        fail store_invalid("Another project already uses the key ${normalized.key}.")
+    }
+    let updated = Project {
+        name: normalized.name,
+        key: normalized.key,
+        notes: edited.notes.clone(),
+        icon: normalized.icon,
+        color: normalized.color,
+        theme_colors: normalized.theme_colors,
+        theme_mode: normalized.theme_mode,
+        theme_intensity: normalized.theme_intensity,
+        theme_grain: normalized.theme_grain,
+        ..current.clone()
+    }
+    let index = project_index(snapshot, current.id)
+    if index is .None { fail store_not_found("Project", current.id) }
+    let at = index.unwrap_or(0)
+    snapshot.projects[at] = updated.clone()
+    updated
+}
+
+priv fn rename_project_snapshot(mut snapshot: Snapshot, id: str, name: str) -> Project fails { Error } {
+    let current = require_project(snapshot, id)?
+    let edited = Project { name: required_text(name, "Project name")?, ..current.clone() }
+    update_project_snapshot(mut snapshot, edited)?
+}
+
+priv fn set_project_archived_snapshot(mut snapshot: Snapshot, id: str, archived: bool) -> Project fails { Error } {
+    let current = require_project(snapshot, id)?
+    let updated = Project { archived, ..current.clone() }
+    let index = project_index(snapshot, id)
+    if index is .None { fail store_not_found("Project", id) }
+    let at = index.unwrap_or(0)
+    snapshot.projects[at] = updated
+    order_projects_snapshot(mut snapshot)
+    require_project(snapshot, id)?
+}
+
+priv fn move_project_snapshot(mut snapshot: Snapshot, id: str, index: u32) -> Vec<Project> fails { Error } {
+    let current = require_project(snapshot, id)?
+    if current.archived { fail store_invalid("Archived projects are not in the sidebar.") }
+    let active: Vec<Project> = []
+    let archived: Vec<Project> = []
+    for item in snapshot.projects {
+        if item.id == id { continue }
+        if item.archived { archived.push(item.clone()) } else { active.push(item.clone()) }
+    }
+    let target = std.num.min(index.to_u64(), active.len())
+    insert_at(mut active, target, current)?
+    for item in archived { active.push(item.clone()) }
+    snapshot.projects = move active
+    assign_project_order(mut snapshot)
+    projects_from_snapshot(snapshot, false)
+}
+
+priv fn create_lane_snapshot(mut snapshot: Snapshot, project_id: str, name: str, status: TaskStatus) -> Lane fails { Error } {
+    let _ = require_project(snapshot, project_id)?
+    if status == .Backlog { fail store_invalid("A project has a single backlog.") }
+    let id = allocate_id(mut snapshot.next_lane_id, "lane")
+    let lane = normalize_lane(Lane {
+        id: id.clone(),
+        project_id: project_id.clone(),
+        name: required_text(name, "Lane name")?,
+        status,
+        sort_order: snapshot.lanes.len().to_i64(),
+    })?
+    snapshot.lanes.push(lane.clone())
+    let all = lanes_from_snapshot(snapshot, project_id)
+    let board: Vec<Lane> = []
+    let backlog: Vec<Lane> = []
+    for item in all {
+        if item.id == id { continue }
+        if item.status == .Backlog { backlog.push(item.clone()) } else { board.push(item.clone()) }
+    }
+    let target: u64 = if status == .Done { board.len() } else {
+        let first_done = board.len()
+        for i in 0..board.len() {
+            if board[i].status == .Done { return place_new_lane(mut snapshot, backlog, mut board, lane, i)? }
+        }
+        first_done
+    }
+    place_new_lane(mut snapshot, backlog, mut board, lane, target)?
+}
+
+priv fn replace_project_lanes(mut snapshot: Snapshot, project_id: str, ordered: Vec<Lane>) {
+    let remaining: Vec<Lane> = []
+    for item in snapshot.lanes {
+        if item.project_id != project_id { remaining.push(item.clone()) }
+    }
+    for item in ordered { remaining.push(item.clone()) }
+    snapshot.lanes = move remaining
+}
+
+priv fn assign_lane_order(mut snapshot: Snapshot, ordered: Vec<Lane>) {
+    for i in 0..ordered.len() {
+        let id = ordered[i].id.clone()
+        for item in mut snapshot.lanes {
+            if item.id == id { item.sort_order = i.to_i64() }
+        }
+    }
+}
+
+priv fn place_new_lane(mut snapshot: Snapshot, backlog: Vec<Lane>, mut board: Vec<Lane>, lane: Lane, index: u64) -> Lane fails { Error } {
+    let target = std.num.min(index, board.len())
+    insert_at(mut board, target, lane.clone())?
+    for item in backlog { insert_at(mut board, 0, item.clone())? }
+    replace_project_lanes(mut snapshot, lane.project_id, board)
+    assign_lane_order(mut snapshot, board)
+    require_lane(snapshot, lane.id)?
+}
+
+priv fn rename_lane_snapshot(mut snapshot: Snapshot, id: str, name: str) -> Lane fails { Error } {
+    let current = require_lane(snapshot, id)?
+    let updated = normalize_lane(Lane { name: required_text(name, "Lane name")?, ..current.clone() })?
+    let index = lane_index(snapshot, id)
+    if index is .None { fail store_not_found("Lane", id) }
+    let at = index.unwrap_or(0)
+    snapshot.lanes[at] = updated.clone()
+    updated
+}
+
+priv fn set_lane_status_snapshot(mut snapshot: Snapshot, id: str, status: TaskStatus, at: i64) -> Lane fails { Error } {
+    let current = require_lane(snapshot, id)?
+    let next_status = validate_lane_status_transition(current.status, status)?
+    let updated_lane = Lane { status: next_status, ..current.clone() }
+    for item in mut snapshot.tasks {
+        if item.lane_id == id {
+            if agent_session_holds(item.agent_session) { fail store_unsupported("Task claims") }
+            item = move_to_lane(item.clone(), updated_lane, at)?
+        }
+    }
+    let index = lane_index(snapshot, id)
+    if index is .None { fail store_not_found("Lane", id) }
+    let at_index = index.unwrap_or(0)
+    snapshot.lanes[at_index] = updated_lane.clone()
+    updated_lane
+}
+
+priv fn move_lane_snapshot(mut snapshot: Snapshot, id: str, index: u32) -> Vec<Lane> fails { Error } {
+    let current = require_lane(snapshot, id)?
+    if current.status == .Backlog { fail store_invalid("The backlog cannot be moved.") }
+    let backlog: Vec<Lane> = []
+    let board: Vec<Lane> = []
+    for item in snapshot.lanes {
+        if item.project_id != current.project_id || item.id == id { continue }
+        if item.status == .Backlog { backlog.push(item.clone()) } else { board.push(item.clone()) }
+    }
+    let target = std.num.min(index.to_u64(), board.len())
+    insert_at(mut board, target, current.clone())?
+    for item in backlog { insert_at(mut board, 0, item.clone())? }
+    replace_project_lanes(mut snapshot, current.project_id, board)
+    assign_lane_order(mut snapshot, board)
+    lanes_from_snapshot(snapshot, current.project_id)
+}
+
+priv fn delete_lane_snapshot(mut snapshot: Snapshot, id: str, move_tasks_to: str, at: i64) -> () fails { Error } {
+    let current = require_lane(snapshot, id)?
+    let target = require_lane(snapshot, move_tasks_to)?
+    if current.status == .Backlog { fail store_invalid("The backlog cannot be deleted.") }
+    if current.id == target.id { fail store_invalid("A lane cannot be moved to itself.") }
+    if current.project_id != target.project_id {
+        fail store_invalid("Tasks can only move to a lane in the same project.")
+    }
+    let moving = lane_tasks(snapshot, id)
+    for item in moving {
+        if agent_session_holds(item.agent_session) { fail store_unsupported("Task claims") }
+        let moved = move_to_lane(item, target, at)?
+        let task_at = task_index(snapshot, item.id)
+        if task_at is .None { fail store_not_found("Task", item.id) }
+        let task_index_at = task_at.unwrap_or(0)
+        snapshot.tasks[task_index_at] = moved.clone()
+        let count = lane_tasks(snapshot, target.id).len()
+        let _ = place_task_snapshot(mut snapshot, item.id, target.id, count - 1)?
+    }
+    let lane_at = lane_index(snapshot, id)
+    if lane_at is .None { fail store_not_found("Lane", id) }
+    let index = lane_at.unwrap_or(0)
+    let _ = remove_at(mut snapshot.lanes, index)?
+    let remaining = lanes_from_snapshot(snapshot, current.project_id)
+    assign_lane_order(mut snapshot, remaining)
+}
+
+priv fn require_handle(state: MemoryState, handle: StorageHandle) fails { Error } {
+    if !state.handles.contains(handle.raw) {
+        fail store_not_found("Storage handle", "${handle.raw}")
+    }
+}
+
+/// An in-memory Storage layer. Each provided layer owns one snapshot; handles and transactions
+/// share it through a mutex. Optimistic base versions prevent two writers from losing changes.
+pub layer Storage.Memory: Storage {
+    let state: std.sync.Shared<std.sync.Mutex<MemoryState>> =
+        std.sync.Shared.new_mutex(MemoryState { snapshot: Snapshot.empty() })
+
+    fn open(_location: str) -> StorageHandle fails { Error } {
+        state.with_mutex { mut current =>
+            let raw = current.next_handle
+            current.next_handle += 1
+            current.handles.push(raw)
+            StorageHandle { raw }
+        }
+    }
+
+    fn read(handle: StorageHandle) -> Snapshot fails { Error } {
+        state.with_mutex { mut current =>
+            require_handle(current, handle)?
+            current.snapshot.clone()
+        }
+    }
+
+    fn begin(handle: StorageHandle) -> StorageTransaction fails { Error } {
+        state.with_mutex { mut current =>
+            require_handle(current, handle)?
+            let snapshot = current.snapshot.clone()
+            StorageTransaction {
+                snapshot: snapshot.clone(),
+                handle,
+                base_version: snapshot.data_version,
+            }
+        }
+    }
+
+    fn commit(move transaction: StorageTransaction) -> u64 fails { Error } {
+        let StorageTransaction { snapshot, handle, base_version } = move transaction
+        state.with_mutex { mut current =>
+            require_handle(current, handle)?
+            if base_version != current.snapshot.data_version {
+                fail store_error(.Conflict, "The in-memory snapshot changed before commit.")
+            }
+            let next = snapshot
+            if next != current.snapshot {
+                next.data_version = current.snapshot.data_version + 1
+                current.snapshot = move next
+            }
+            current.snapshot.data_version
+        }
+    }
+
+    fn rollback(move _transaction: StorageTransaction) {
+        ()
+    }
+
+    fn data_version(handle: StorageHandle) -> u64 fails { Error } {
+        state.with_mutex { mut current =>
+            require_handle(current, handle)?
+            current.snapshot.data_version
+        }
+    }
+
+    fn close(move handle: StorageHandle) {
+        state.with_mutex { mut current =>
+            let remaining: Vec<u64> = []
+            for id in current.handles {
+                if id != handle.raw { remaining.push(id) }
+            }
+            current.handles = move remaining
+        }
+    }
+}
+
+priv fn storage_snapshot() -> Snapshot needs { Storage } fails { Error } {
+    let handle = Storage.open("")?
+    let snapshot = try {
+        Storage.read(handle)?
+    } catch {
+        e => {
+            Storage.close(move handle)
+            fail e
+        }
+    }
+    Storage.close(move handle)
+    snapshot
+}
+
+/// Runs one core mutation through the neutral begin/commit/rollback boundary. A callback failure
+/// rolls back its private snapshot; a commit conflict leaves the winning snapshot untouched.
+priv fn storage_mutate<R>(
+    f: (mut Snapshot) -> Result<R, Error> from { f },
+) -> R needs { Storage } fails { Error } {
+    let handle = Storage.open("")?
+    let transaction = try {
+        Storage.begin(handle)?
+    } catch {
+        e => {
+            Storage.close(move handle)
+            fail e
+        }
+    }
+    match f(mut transaction.snapshot) {
+        .Err(e) => {
+            Storage.rollback(move transaction)
+            Storage.close(move handle)
+            fail e
+        },
+        .Ok(value) => {
+            let _version = try {
+                Storage.commit(move transaction)?
+            } catch {
+                e => {
+                    Storage.close(move handle)
+                    fail e
+                }
+            }
+            Storage.close(move handle)
+            value
+        },
+    }
+}
+
+priv fn find_project(snapshot: Snapshot, id: str) -> Option<Project> {
+    match project_index(snapshot, id) {
+        .Some(index) => Option.Some(snapshot.projects[index].clone()),
+        .None => Option.None,
+    }
+}
+
+priv fn find_task(snapshot: Snapshot, id: str) -> Option<Task> {
+    match task_index(snapshot, id) {
+        .Some(index) => Option.Some(snapshot.tasks[index].clone()),
+        .None => Option.None,
+    }
+}
+
+pub fn data_version() -> u64 needs { Storage } fails { Error } {
+    let snapshot = storage_snapshot()?
+    snapshot.data_version
+}
+
+pub fn projects(include_archived: bool) -> Vec<Project> needs { Storage } fails { Error } {
+    let snapshot = storage_snapshot()?
+    projects_from_snapshot(snapshot, include_archived)
+}
+
+pub fn project(id: str) -> Option<Project> needs { Storage } fails { Error } {
+    let snapshot = storage_snapshot()?
+    find_project(snapshot, id)
+}
+
+// model.blood already owns suggest_project_key; this preview additionally checks uniqueness.
+pub fn suggest_unique_project_key(name: str) -> str needs { Storage } fails { Error } {
+    let snapshot = storage_snapshot()?
+    unique_project_key(snapshot, name, "")?
+}
+
+pub fn create_project(draft: NewProject) -> Project needs { Storage, std.sys.Clock } fails { Error } {
+    let at = std.time.wall_ns() / 1000000
+    storage_mutate { mut snapshot => try create_project_snapshot(mut snapshot, draft, at) }?
+}
+
+pub fn update_project(edited: Project) -> Project needs { Storage } fails { Error } {
+    storage_mutate { mut snapshot => try update_project_snapshot(mut snapshot, edited) }?
+}
+
+pub fn rename_project(id: str, name: str) -> Project needs { Storage } fails { Error } {
+    storage_mutate { mut snapshot => try rename_project_snapshot(mut snapshot, id, name) }?
+}
+
+pub fn move_project(id: str, index: u32) -> Vec<Project> needs { Storage } fails { Error } {
+    storage_mutate { mut snapshot => try move_project_snapshot(mut snapshot, id, index) }?
+}
+
+pub fn set_project_archived(id: str, archived: bool) -> Project needs { Storage } fails { Error } {
+    storage_mutate { mut snapshot => try set_project_archived_snapshot(mut snapshot, id, archived) }?
+}
+
+pub fn lanes(project_id: str) -> Vec<Lane> needs { Storage } fails { Error } {
+    let snapshot = storage_snapshot()?
+    lanes_from_snapshot(snapshot, project_id)
+}
+
+pub fn create_lane(project_id: str, name: str, status: TaskStatus) -> Lane needs { Storage } fails { Error } {
+    storage_mutate { mut snapshot => try create_lane_snapshot(mut snapshot, project_id, name, status) }?
+}
+
+pub fn rename_lane(id: str, name: str) -> Lane needs { Storage } fails { Error } {
+    storage_mutate { mut snapshot => try rename_lane_snapshot(mut snapshot, id, name) }?
+}
+
+pub fn set_lane_status(id: str, status: TaskStatus) -> Lane needs { Storage, std.sys.Clock } fails { Error } {
+    let at = std.time.wall_ns() / 1000000
+    storage_mutate { mut snapshot => try set_lane_status_snapshot(mut snapshot, id, status, at) }?
+}
+
+pub fn move_lane(id: str, index: u32) -> Vec<Lane> needs { Storage } fails { Error } {
+    storage_mutate { mut snapshot => try move_lane_snapshot(mut snapshot, id, index) }?
+}
+
+pub fn delete_lane(id: str, move_tasks_to: str) -> () needs { Storage, std.sys.Clock } fails { Error } {
+    let at = std.time.wall_ns() / 1000000
+    storage_mutate { mut snapshot => try delete_lane_snapshot(mut snapshot, id, move_tasks_to, at) }?
+}
+
+priv fn next_task_number(mut snapshot: Snapshot, project_id: str) -> i64 fails { Error } {
+    for sequence in mut snapshot.sequences {
+        if sequence.project_id == project_id {
+            let number = sequence.next_number
+            sequence.next_number += 1
+            return validate_task_number(number)?
+        }
+    }
+    let next: i64 = 1
+    for item in snapshot.tasks {
+        if item.project_id == project_id && item.number >= next {
+            if item.number == std.i64.MAX { fail store_error(.Conflict, "Task number space is exhausted.") }
+            next = item.number + 1
+        }
+    }
+    snapshot.sequences.push(TaskSequence { project_id: project_id.clone(), next_number: next + 1 })
+    next
+}
+
+priv fn lane_tasks(snapshot: Snapshot, lane_id: str) -> Vec<Task> {
+    let out: Vec<Task> = []
+    for item in snapshot.tasks {
+        if item.lane_id == lane_id { out.push(item.clone()) }
+    }
+    out.sort_by { a, b =>
+        if a.sort_order != b.sort_order { a.sort_order.cmp(b.sort_order) } else { a.id.cmp(b.id) }
+    }
+    out
+}
+
+priv fn set_lane_task_order(mut snapshot: Snapshot, lane_id: str, ordered: Vec<Task>) {
+    for i in 0..ordered.len() {
+        let id = ordered[i].id.clone()
+        for item in mut snapshot.tasks {
+            if item.id == id { item.sort_order = i.to_i64() }
+        }
+    }
+}
+
+priv fn place_task_snapshot(mut snapshot: Snapshot, id: str, lane_id: str, index: u64) -> Task fails { Error } {
+    let moved = require_task(snapshot, id)?
+    let others = lane_tasks(snapshot, lane_id)
+    let source: Option<u64> = Option.None
+    for i in 0..others.len() {
+        if others[i].id == id { source = Option.Some(i) }
+    }
+    if source is .Some(at) { let _ = remove_at(mut others, at)?; }
+    let target = std.num.min(index, others.len())
+    insert_at(mut others, target, moved.clone())?
+    set_lane_task_order(mut snapshot, lane_id, others)
+    require_task(snapshot, id)?
+}
+
+priv fn create_task_snapshot(mut snapshot: Snapshot, lane_id: str, title: str, at_top: bool, at: i64) -> Task fails { Error } {
+    let lane = require_lane(snapshot, lane_id)?
+    let _ = require_project(snapshot, lane.project_id)?
+    let id = allocate_id(mut snapshot.next_task_id, "task")
+    let number = next_task_number(mut snapshot, lane.project_id)?
+    let completed_at: Option<i64> = if lane.status == .Done { Option.Some(at) } else { Option.None }
+    let task = Task {
+        id: id.clone(),
+        project_id: lane.project_id.clone(),
+        lane_id: lane.id.clone(),
+        number,
+        title: required_text(title, "Task title")?,
+        status: lane.status,
+        sort_order: 0,
+        created_at: at,
+        completed_at,
+    }
+    snapshot.tasks.push(task.clone())
+    let count = lane_tasks(snapshot, lane.id).len()
+    let index = if at_top || count == 0 { 0 } else { count - 1 }
+    place_task_snapshot(mut snapshot, id, lane.id, index)?
+}
+
+priv fn move_task_snapshot(mut snapshot: Snapshot, id: str, lane_id: str, index: u32, at: i64) -> Task fails { Error } {
+    let current = require_task(snapshot, id)?
+    let lane = require_lane(snapshot, lane_id)?
+    if current.project_id != lane.project_id {
+        fail store_invalid("A task can only move to a lane in its own project.")
+    }
+    if agent_session_holds(current.agent_session) { fail store_unsupported("Task claims") }
+    let moved = move_to_lane(current, lane, at)?
+    let task_at = task_index(snapshot, id)
+    if task_at is .None { fail store_not_found("Task", id) }
+    let at_index = task_at.unwrap_or(0)
+    snapshot.tasks[at_index] = moved.clone()
+    place_task_snapshot(mut snapshot, id, lane.id, index.to_u64())?
+}
+
+priv fn set_task_status_snapshot(mut snapshot: Snapshot, id: str, status: TaskStatus, at: i64) -> Task fails { Error } {
+    let current = require_task(snapshot, id)?
+    if agent_session_holds(current.agent_session) { fail store_unsupported("Task claims") }
+    if current.status == status { return current }
+    let project_lanes = lanes_from_snapshot(snapshot, current.project_id)
+    for lane in project_lanes {
+        if lane.status == status {
+            return move_task_snapshot(mut snapshot, id, lane.id, 0, at)?
+        }
+    }
+    fail store_invalid("This project has no lane with the requested status.")
+}
+
+priv fn reject_task_immutable_changes(current: Task, reference: Task, edited: Task) fails { Error } {
+    if edited.id != current.id || edited.project_id != current.project_id ||
+        edited.id != reference.id || edited.project_id != reference.project_id {
+        fail store_invalid("Task identity and project cannot be changed.")
+    }
+    if edited.lane_id != reference.lane_id || edited.status != reference.status ||
+        edited.number != reference.number || edited.sort_order != reference.sort_order ||
+        edited.created_at != reference.created_at || edited.completed_at != reference.completed_at ||
+        edited.archived_at != reference.archived_at {
+        fail store_invalid("Task lane, ordering, completion, and archive fields require dedicated operations.")
+    }
+    if edited.cycle_id != reference.cycle_id || edited.commit_id != reference.commit_id ||
+        edited.commit_date != reference.commit_date {
+        fail store_unsupported("Git and cycle fields")
+    }
+    if edited.agent != reference.agent || edited.agent_session != reference.agent_session {
+        fail store_unsupported("Task claims")
+    }
+}
+
+priv fn save_task_snapshot(
+    mut snapshot: Snapshot,
+    current: Task,
+    base: Task,
+    edited: Task,
+    patch: bool,
+) -> Task fails { Error } {
+    reject_task_immutable_changes(current, base, edited)?
+    let title = if patch && edited.title == base.title { current.title.clone() } else { edited.title.clone() }
+    let notes = if patch && edited.notes == base.notes { current.notes.clone() } else { edited.notes.clone() }
+    let priority = if patch && edited.priority == base.priority { current.priority } else { edited.priority }
+    let due_date = if patch && edited.due_date == base.due_date { current.due_date.clone() } else { edited.due_date.clone() }
+    let label_ids = if patch && edited.label_ids == base.label_ids { current.label_ids.clone() } else { edited.label_ids.clone() }
+    let kind = if patch && edited.kind == base.kind { current.kind } else { edited.kind }
+    let module_id = if patch && edited.module_id == base.module_id { current.module_id.clone() } else { edited.module_id.clone() }
+    let merged = Task {
+        title,
+        notes,
+        priority,
+        due_date,
+        label_ids,
+        kind,
+        module_id,
+        ..current.clone()
+    }
+    let lane = require_lane(snapshot, current.lane_id)?
+    let module: Option<Module> = match merged.module_id {
+        .Some(id) => Option.Some(require_module(snapshot, id)?),
+        .None => Option.None,
+    }
+    let normalized = normalize_task(merged, lane, snapshot.labels, module)?
+    let task_at = task_index(snapshot, current.id)
+    if task_at is .None { fail store_not_found("Task", current.id) }
+    let at = task_at.unwrap_or(0)
+    snapshot.tasks[at] = normalized.clone()
+    normalized
+}
+
+priv fn update_task_snapshot(mut snapshot: Snapshot, edited: Task) -> Task fails { Error } {
+    let current = require_task(snapshot, edited.id)?
+    save_task_snapshot(mut snapshot, current, current, edited, false)?
+}
+
+priv fn update_task_from_snapshot(mut snapshot: Snapshot, base: Task, edited: Task) -> Task fails { Error } {
+    let current = require_task(snapshot, edited.id)?
+    if base.id != current.id { fail store_invalid("Task identity cannot be changed.") }
+    save_task_snapshot(mut snapshot, current, base, edited, true)?
+}
+
+priv fn set_task_labels_snapshot(mut snapshot: Snapshot, id: str, label_ids: Vec<str>) -> Task fails { Error } {
+    let current = require_task(snapshot, id)?
+    let normalized_ids = normalize_task_labels(current.project_id, label_ids, snapshot.labels)?
+    let edited = Task { label_ids: normalized_ids, ..current.clone() }
+    update_task_snapshot(mut snapshot, edited)?
+}
+
+priv fn archive_task_snapshot(mut snapshot: Snapshot, id: str, at: i64) -> Task fails { Error } {
+    let current = require_task(snapshot, id)?
+    if agent_session_holds(current.agent_session) { fail store_unsupported("Task claims") }
+    if current.archived_at is .Some { return current }
+    let updated = Task { archived_at: Option.Some(at), ..current.clone() }
+    let task_at = task_index(snapshot, id)
+    if task_at is .None { fail store_not_found("Task", id) }
+    let index = task_at.unwrap_or(0)
+    snapshot.tasks[index] = updated.clone()
+    updated
+}
+
+priv fn restore_task_snapshot(mut snapshot: Snapshot, id: str) -> Task fails { Error } {
+    let current = require_task(snapshot, id)?
+    if current.archived_at is .None { return current }
+    let updated = Task { archived_at: Option.None, ..current.clone() }
+    let task_at = task_index(snapshot, id)
+    if task_at is .None { fail store_not_found("Task", id) }
+    let index = task_at.unwrap_or(0)
+    snapshot.tasks[index] = updated.clone()
+    updated
+}
+
+priv fn create_label_snapshot(mut snapshot: Snapshot, project_id: str, name: str, color: str) -> Label fails { Error } {
+    let _ = require_project(snapshot, project_id)?
+    let id = allocate_id(mut snapshot.next_label_id, "label")
+    let label = normalize_label(Label {
+        id: id.clone(),
+        project_id: project_id.clone(),
+        name: required_text(name, "Label name")?,
+        color: color.clone(),
+        sort_order: next_label_order(snapshot, project_id),
+    })?
+    snapshot.labels.push(label.clone())
+    label
+}
+
+priv fn update_label_snapshot(mut snapshot: Snapshot, edited: Label) -> Label fails { Error } {
+    let current = require_label(snapshot, edited.id)?
+    if edited.project_id != current.project_id { fail store_invalid("A label cannot change projects.") }
+    if edited.sort_order != current.sort_order { fail store_invalid("Label order requires a dedicated operation.") }
+    let normalized = normalize_label(edited)?
+    let updated = Label { name: normalized.name, color: normalized.color, ..current.clone() }
+    let label_at = label_index(snapshot, edited.id)
+    if label_at is .None { fail store_not_found("Label", edited.id) }
+    let index = label_at.unwrap_or(0)
+    snapshot.labels[index] = updated.clone()
+    updated
+}
+
+priv fn delete_label_snapshot(mut snapshot: Snapshot, id: str) -> () fails { Error } {
+    let _ = require_label(snapshot, id)?
+    let remaining: Vec<Label> = []
+    for item in snapshot.labels {
+        if item.id != id { remaining.push(item.clone()) }
+    }
+    snapshot.labels = move remaining
+    for item in mut snapshot.tasks {
+        let ids: Vec<str> = []
+        for label_id in item.label_ids.clone() {
+            if label_id != id { ids.push(label_id.clone()) }
+        }
+        item.label_ids = move ids
+    }
+}
+
+priv fn create_module_snapshot(mut snapshot: Snapshot, project_id: str, name: str, description: str) -> Module fails { Error } {
+    let _ = require_project(snapshot, project_id)?
+    let id = allocate_id(mut snapshot.next_module_id, "module")
+    let module = normalize_module(Module {
+        id: id.clone(),
+        project_id: project_id.clone(),
+        name: required_text(name, "Module name")?,
+        description: description.clone(),
+        sort_order: next_module_order(snapshot, project_id),
+    })?
+    snapshot.modules.push(module.clone())
+    module
+}
+
+priv fn update_module_snapshot(mut snapshot: Snapshot, edited: Module) -> Module fails { Error } {
+    let current = require_module(snapshot, edited.id)?
+    if edited.project_id != current.project_id { fail store_invalid("A module cannot change projects.") }
+    if edited.sort_order != current.sort_order || edited.archived != current.archived {
+        fail store_invalid("Module order and archive require dedicated operations.")
+    }
+    let normalized = normalize_module(edited)?
+    let updated = Module {
+        name: normalized.name,
+        description: normalized.description,
+        ..current.clone()
+    }
+    let module_at = module_index(snapshot, edited.id)
+    if module_at is .None { fail store_not_found("Module", edited.id) }
+    let index = module_at.unwrap_or(0)
+    snapshot.modules[index] = updated.clone()
+    updated
+}
+
+priv fn set_module_archived_snapshot(mut snapshot: Snapshot, id: str, archived: bool) -> Module fails { Error } {
+    let current = require_module(snapshot, id)?
+    let updated = Module { archived, ..current.clone() }
+    let module_at = module_index(snapshot, id)
+    if module_at is .None { fail store_not_found("Module", id) }
+    let index = module_at.unwrap_or(0)
+    snapshot.modules[index] = updated.clone()
+    updated
+}
+
+priv fn delete_module_snapshot(mut snapshot: Snapshot, id: str) -> () fails { Error } {
+    let _ = require_module(snapshot, id)?
+    let remaining: Vec<Module> = []
+    for item in snapshot.modules {
+        if item.id != id { remaining.push(item.clone()) }
+    }
+    snapshot.modules = move remaining
+    for item in mut snapshot.tasks {
+        if item.module_id == Option.Some(id.clone()) { item.module_id = Option.None }
+    }
+}
+
+pub fn tasks(project_id: str) -> Vec<Task> needs { Storage } fails { Error } {
+    let snapshot = storage_snapshot()?
+    tasks_from_snapshot(snapshot, project_id)
+}
+
+pub fn task(id: str) -> Option<Task> needs { Storage } fails { Error } {
+    let snapshot = storage_snapshot()?
+    find_task(snapshot, id)
+}
+
+pub fn archived_tasks(project_id: str) -> Vec<Task> needs { Storage } fails { Error } {
+    let snapshot = storage_snapshot()?
+    archived_tasks_from_snapshot(snapshot, project_id)
+}
+
+pub fn create_task(lane_id: str, title: str, at_top: bool) -> Task needs { Storage, std.sys.Clock } fails { Error } {
+    let at = std.time.wall_ns() / 1000000
+    storage_mutate { mut snapshot => try create_task_snapshot(mut snapshot, lane_id, title, at_top, at) }?
+}
+
+pub fn update_task(edited: Task) -> Task needs { Storage } fails { Error } {
+    storage_mutate { mut snapshot => try update_task_snapshot(mut snapshot, edited) }?
+}
+
+pub fn update_task_from(base: Task, edited: Task) -> Task needs { Storage } fails { Error } {
+    storage_mutate { mut snapshot => try update_task_from_snapshot(mut snapshot, base, edited) }?
+}
+
+pub fn move_task(id: str, lane_id: str, index: u32) -> Task needs { Storage, std.sys.Clock } fails { Error } {
+    let at = std.time.wall_ns() / 1000000
+    storage_mutate { mut snapshot => try move_task_snapshot(mut snapshot, id, lane_id, index, at) }?
+}
+
+pub fn set_task_status(id: str, status: TaskStatus) -> Task needs { Storage, std.sys.Clock } fails { Error } {
+    let at = std.time.wall_ns() / 1000000
+    storage_mutate { mut snapshot => try set_task_status_snapshot(mut snapshot, id, status, at) }?
+}
+
+pub fn set_task_labels(id: str, label_ids: Vec<str>) -> Task needs { Storage } fails { Error } {
+    storage_mutate { mut snapshot => try set_task_labels_snapshot(mut snapshot, id, label_ids) }?
+}
+
+pub fn archive_task(id: str) -> Task needs { Storage, std.sys.Clock } fails { Error } {
+    let at = std.time.wall_ns() / 1000000
+    storage_mutate { mut snapshot => try archive_task_snapshot(mut snapshot, id, at) }?
+}
+
+pub fn restore_task(id: str) -> Task needs { Storage } fails { Error } {
+    storage_mutate { mut snapshot => try restore_task_snapshot(mut snapshot, id) }?
+}
+
+pub fn labels(project_id: str) -> Vec<Label> needs { Storage } fails { Error } {
+    let snapshot = storage_snapshot()?
+    labels_from_snapshot(snapshot, project_id)
+}
+
+pub fn create_label(project_id: str, name: str, color: str) -> Label needs { Storage } fails { Error } {
+    storage_mutate { mut snapshot => try create_label_snapshot(mut snapshot, project_id, name, color) }?
+}
+
+pub fn update_label(edited: Label) -> Label needs { Storage } fails { Error } {
+    storage_mutate { mut snapshot => try update_label_snapshot(mut snapshot, edited) }?
+}
+
+pub fn delete_label(id: str) -> () needs { Storage } fails { Error } {
+    storage_mutate { mut snapshot => try delete_label_snapshot(mut snapshot, id) }?
+}
+
+pub fn modules(project_id: str) -> Vec<Module> needs { Storage } fails { Error } {
+    let snapshot = storage_snapshot()?
+    modules_from_snapshot(snapshot, project_id)
+}
+
+pub fn create_module(project_id: str, name: str, description: str) -> Module needs { Storage } fails { Error } {
+    storage_mutate { mut snapshot => try create_module_snapshot(mut snapshot, project_id, name, description) }?
+}
+
+pub fn update_module(edited: Module) -> Module needs { Storage } fails { Error } {
+    storage_mutate { mut snapshot => try update_module_snapshot(mut snapshot, edited) }?
+}
+
+pub fn set_module_archived(id: str, archived: bool) -> Module needs { Storage } fails { Error } {
+    storage_mutate { mut snapshot => try set_module_archived_snapshot(mut snapshot, id, archived) }?
+}
+
+pub fn delete_module(id: str) -> () needs { Storage } fails { Error } {
+    storage_mutate { mut snapshot => try delete_module_snapshot(mut snapshot, id) }?
+}

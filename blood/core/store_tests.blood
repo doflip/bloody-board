@@ -1,0 +1,304 @@
+namespace bloody_board_core
+
+priv fn store_test_lane(project_id: str, status: TaskStatus) -> Lane needs { Storage } fails { Error } {
+    for lane in lanes(project_id)? {
+        if lane.status == status { return lane.clone() }
+    }
+    fail store_not_found("Lane", project_id)
+}
+
+test "projects create default lanes and data version only advances on writes" {
+    provide { Storage.Memory, std.sys.Clock.Test } {
+        assert data_version()? == 0
+        let first = create_project(NewProject { name: " Website " })?
+        assert first.name == "Website"
+        assert first.key == "WEB"
+        assert first.created_at == 0
+        assert lanes(first.id)?.len() == 4
+        assert data_version()? == 1
+
+        let second = create_project(NewProject { name: "Website" })?
+        assert second.key == "WEB2"
+        assert suggest_unique_project_key("Website")? == "WEB3"
+        assert data_version()? == 2
+
+        assert (try create_project(NewProject { name: "   " })).is_err()
+        assert (try create_project(NewProject { name: "Other", key: "web" })).is_err()
+        assert data_version()? == 2
+    }
+}
+
+test "project edits preserve identity and archive hides only ordinary lists" {
+    provide { Storage.Memory, std.sys.Clock.Fixed } {
+        let first = create_project(NewProject { name: "Website" })?
+        let second = create_project(NewProject { name: "Site" })?
+        let edited = Project {
+            name: "  Renamed  ",
+            notes: "  Notes  ",
+            theme_intensity: 140,
+            ..first.clone()
+        }
+        let updated = update_project(edited)?
+        assert updated.id == first.id
+        assert updated.name == "Renamed"
+        assert updated.created_at == first.created_at
+        assert updated.theme_intensity == 100
+
+        let archived = set_project_archived(first.id, true)?
+        assert archived.archived
+        assert projects(false)?.len() == 1
+        assert projects(true)?.len() == 2
+        assert project(first.id)? is .Some
+
+        let reordered = move_project(second.id, 0)?
+        assert reordered.len() == 1
+        assert reordered[0].id == second.id
+        assert (try move_project(first.id, 0)).is_err()
+    }
+}
+
+test "tasks inherit lane status order numbers and completion timestamps" {
+    provide { Storage.Memory, std.sys.Clock.Test } {
+        let project = create_project(NewProject { name: "Website" })?
+        let todo = store_test_lane(project.id, .Todo)?
+        let done = store_test_lane(project.id, .Done)?
+        let first = create_task(todo.id, "  First  ", false)?
+        assert first.title == "First"
+        assert first.number == 1
+        assert first.status == .Todo
+        assert first.created_at == 0
+
+        let second = create_task(todo.id, "Second", true)?
+        assert second.number == 2
+        let ordered = tasks(project.id)?
+        assert ordered.len() == 2
+        assert ordered[0].id == second.id
+        assert ordered[1].id == first.id
+
+        let completed = move_task(first.id, done.id, 0)?
+        assert completed.status == .Done
+        assert completed.completed_at is .Some
+        let reopened = move_task(first.id, todo.id, 0)?
+        assert reopened.status == .Todo
+        assert reopened.completed_at is .None
+
+        let edited = update_task(Task {
+            title: "  Updated  ",
+            notes: "Notes",
+            priority: .High,
+            due_date: Option.Some("2024-02-29"),
+            kind: .Bug,
+            ..reopened.clone()
+        })?
+        assert edited.title == "Updated"
+        assert edited.priority == .High
+        assert edited.kind == .Bug
+        assert edited.due_date == Option.Some("2024-02-29")
+        let version = data_version()?
+        assert (try update_task(Task {
+            due_date: Option.Some("2026-02-30"),
+            ..edited.clone()
+        })).is_err()
+        assert data_version()? == version
+    }
+}
+
+test "task patches preserve unrelated current fields and reject invalid references" {
+    provide { Storage.Memory, std.sys.Clock.Fixed } {
+        let first_project = create_project(NewProject { name: "Website" })?
+        let second_project = create_project(NewProject { name: "Other" })?
+        let todo = store_test_lane(first_project.id, .Todo)?
+        let other_todo = store_test_lane(second_project.id, .Todo)?
+        let label = create_label(first_project.id, " Bug ", " BLUE ")?
+        let other_label = create_label(second_project.id, "Other", "red")?
+        let module = create_module(first_project.id, " Launch ", "  Details  ")?
+        let other_module = create_module(second_project.id, "Other", "")?
+        let item = create_task(todo.id, "Ship", false)?
+
+        let labelled = set_task_labels(item.id, [label.id.clone(), label.id.clone()])?
+        assert labelled.label_ids.len() == 1
+        assert labelled.label_ids[0] == label.id
+        let assigned = update_task(Task {
+            module_id: Option.Some(module.id.clone()),
+            ..labelled.clone()
+        })?
+        assert assigned.module_id == Option.Some(module.id.clone())
+        assert (try set_task_labels(item.id, [other_label.id])).is_err()
+        assert (try update_task(Task {
+            module_id: Option.Some(other_module.id),
+            ..assigned.clone()
+        })).is_err()
+        assert (try move_task(item.id, other_todo.id, 0)).is_err()
+
+        let base = assigned.clone()
+        let concurrent = update_task(Task { notes: "Concurrent", ..assigned.clone() })?
+        let patched = update_task_from(base, Task {
+            title: "Patched",
+            ..base.clone()
+        })?
+        assert patched.title == "Patched"
+        assert patched.notes == concurrent.notes
+        assert patched.module_id == Option.Some(module.id.clone())
+    }
+}
+
+test "labels and modules archive delete and preserve task relationships correctly" {
+    provide { Storage.Memory, std.sys.Clock.Fixed } {
+        let project = create_project(NewProject { name: "Website" })?
+        let todo = store_test_lane(project.id, .Todo)?
+        let label = create_label(project.id, "Bug", "blue")?
+        let module = create_module(project.id, "Launch", "Details")?
+        let item = create_task(todo.id, "Ship", false)?
+        let assigned = update_task(Task {
+            label_ids: [label.id.clone()],
+            module_id: Option.Some(module.id.clone()),
+            ..item.clone()
+        })?
+        assert assigned.label_ids.len() == 1
+        assert assigned.module_id == Option.Some(module.id.clone())
+
+        let archived = set_module_archived(module.id, true)?
+        assert archived.archived
+        let still_assigned = task(item.id)?
+        if still_assigned is .Some(current) {
+            assert current.module_id == Option.Some(module.id.clone())
+        } else {
+            assert false
+        }
+        delete_module(module.id)?
+        let unassigned = task(item.id)?
+        assert unassigned is .Some
+        if unassigned is .Some(current) { assert current.module_id is .None }
+
+        delete_label(label.id)?
+        let unlabelled = task(item.id)?
+        if unlabelled is .Some(current) { assert current.label_ids.len() == 0 }
+        assert (try update_label(Label { project_id: "other", ..label.clone() })).is_err()
+        assert (try update_module(Module { project_id: "other", ..module.clone() })).is_err()
+    }
+}
+
+test "archive and restore hide tasks without deleting them" {
+    provide { Storage.Memory, std.sys.Clock.Test } {
+        let project = create_project(NewProject { name: "Website" })?
+        let todo = store_test_lane(project.id, .Todo)?
+        let item = create_task(todo.id, "Ship", false)?
+        let archived = archive_task(item.id)?
+        assert archived.archived_at is .Some
+        assert tasks(project.id)?.len() == 0
+        assert archived_tasks(project.id)?.len() == 1
+        assert task(item.id)? is .Some
+
+        let restored = restore_task(item.id)?
+        assert restored.archived_at is .None
+        assert tasks(project.id)?.len() == 1
+        assert archived_tasks(project.id)?.len() == 0
+        let version = data_version()?
+        let unchanged = restore_task(item.id)?
+        assert unchanged.id == item.id
+        assert data_version()? == version
+    }
+}
+
+test "lane creation reordering and status updates preserve project isolation" {
+    provide { Storage.Memory, std.sys.Clock.Test } {
+        let first_project = create_project(NewProject { name: "Website" })?
+        let second_project = create_project(NewProject { name: "Other" })?
+        let review = create_lane(first_project.id, " Review ", .Doing)?
+        assert review.name == "Review"
+        let later = create_lane(first_project.id, "Later", .Done)?
+        let project_lanes = lanes(first_project.id)?
+        assert project_lanes.len() == 6
+        assert project_lanes[project_lanes.len() - 1].id == later.id
+        assert (try create_lane(first_project.id, "Backlog", .Backlog)).is_err()
+
+        let renamed = rename_lane(review.id, "  Review  ")?
+        assert renamed.name == "Review"
+        let moved = move_lane(later.id, 0)?
+        assert moved.len() == 6
+        assert moved[1].id == later.id
+        assert lanes(second_project.id)?.len() == 4
+
+        let todo = store_test_lane(first_project.id, .Todo)?
+        let item = create_task(todo.id, "Ship", false)?
+        let completed = set_task_status(item.id, .Done)?
+        assert completed.status == .Done
+        assert completed.completed_at is .Some
+        let review_item = create_task(review.id, "Review task", false)?
+        let retyped = set_lane_status(review.id, .Done)?
+        assert retyped.status == .Done
+        let completed_review = task(review_item.id)?
+        if completed_review is .Some(current) {
+            assert current.status == .Done
+            assert current.completed_at is .Some
+        } else {
+            assert false
+        }
+    }
+}
+
+test "deleting a lane moves its tasks and protects the backlog" {
+    provide { Storage.Memory, std.sys.Clock.Test } {
+        let project = create_project(NewProject { name: "Website" })?
+        let todo = store_test_lane(project.id, .Todo)?
+        let review = create_lane(project.id, "Review", .Doing)?
+        let item = create_task(review.id, "Ship", false)?
+        delete_lane(review.id, todo.id)?
+        let moved = task(item.id)?
+        if moved is .Some(current) {
+            assert current.lane_id == todo.id
+            assert current.status == .Todo
+        } else {
+            assert false
+        }
+        assert lanes(project.id)?.len() == 4
+        let backlog = store_test_lane(project.id, .Backlog)?
+        assert (try delete_lane(backlog.id, todo.id)).is_err()
+        assert (try delete_lane(todo.id, todo.id)).is_err()
+    }
+}
+
+test "storage transactions commit rollback conflict and close handles" {
+    provide { Storage.Memory, std.sys.Clock.Fixed } {
+        let project = create_project(NewProject { name: "Website" })?
+        let handle = Storage.open("")?
+        let closed = handle
+        let version = Storage.data_version(handle)?
+        let transaction = Storage.begin(handle)?
+        transaction.snapshot.projects[0].name = "Changed"
+        let committed = Storage.commit(move transaction)?
+        assert committed == version + 1
+        assert Storage.read(handle)?.projects[0].name == "Changed"
+        assert Storage.read(handle)?.projects[0].id == project.id
+
+        let rolled_back = Storage.begin(handle)?
+        rolled_back.snapshot.projects.clear()
+        Storage.rollback(move rolled_back)
+        assert Storage.read(handle)?.projects.len() == 1
+
+        let winning = Storage.begin(handle)?
+        winning.snapshot.projects[0].name = "Winner"
+        Storage.commit(move winning)?
+        let stale_handle = Storage.open("")?
+        let stale_transaction = Storage.begin(stale_handle)?
+        let newer = Storage.begin(handle)?
+        newer.snapshot.projects[0].name = "Newer"
+        Storage.commit(move newer)?
+        let after_newer = Storage.data_version(handle)?
+        match try Storage.commit(move stale_transaction) {
+            .Err(error) => assert error.kind == .Conflict,
+            .Ok(_) => assert false,
+        }
+        assert Storage.data_version(handle)? == after_newer
+        Storage.close(move stale_handle)
+        Storage.close(move handle)
+        assert (try Storage.read(closed)).is_err()
+    }
+}
+
+test "later capabilities return an explicit unsupported error" {
+    match try unsupported("history") {
+        .Err(error) => assert error.kind == .Unsupported,
+        .Ok(_) => assert false,
+    }
+}
