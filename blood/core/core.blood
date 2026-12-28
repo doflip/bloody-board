@@ -1,0 +1,9 @@
+namespace bloody_board_core
+
+/// ABI version for the initial Linux bridge.
+@export("bloody_board_core_abi_version")
+pub fn abi_version() -> u32 { 1u32 }
+
+test "ABI version" {
+    assert abi_version() == 1u32
+}

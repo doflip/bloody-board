@@ -1,0 +1,5 @@
+Package {
+    name: "bloody_board_core"
+    src: "."
+    ffi: Ffi { symbols: ["bloody_board_core_*"] }
+}
