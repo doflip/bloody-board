@@ -8,7 +8,8 @@ namespace bloody_board_core
 // OpenBoardTransfer keeps a sanitized source DOM alongside the neutral snapshot. Unknown object
 // members and collections for features not represented by Snapshot (cycles, pins, history, links,
 // and attachments) therefore survive an import/export round trip opaquely. They are not implemented
-// domain behavior. Sensitive local fields are removed recursively at import and before export.
+// domain behavior. Sensitive local fields are removed with scoped rules (see sanitize_document)
+// at import and before export; unrelated extension objects are never stripped recursively.
 // export_openboard preserves safe unknown extensions; export_snapshot deliberately emits clean current
 // OpenBoard JSON without extensions. Opaque features are not implemented domain behavior.
 
@@ -414,14 +415,167 @@ priv fn parse_lane(value: std.json.Value) -> Lane fails { Error } {
 
 priv fn parse_label(value: std.json.Value) -> Label fails { Error } {
     ensure_unique_keys(value, "OpenBoard label")?
-    let label = Label {
-        id: required_string(value, "id")?,
-        project_id: required_string(value, "project_id")?,
-        name: required_string(value, "name")?,
+    let id = required_string(value, "id")?
+    let project_id = required_string(value, "project_id")?
+    if id.trim().is_empty() { fail import_error("Label id cannot be empty.") }
+    if project_id.trim().is_empty() { fail import_error("Project id cannot be empty.") }
+    let name = import_unwrap(try required_text(required_string(value, "name")?, "Label name"))?
+    // Like OpenBoard imports, label colors are not restricted to the live-creation palette.
+    Label {
+        id,
+        project_id,
+        name,
         color: required_string(value, "color")?,
         sort_order: required_i64(value, "sort_order")?,
     }
-    import_unwrap(try normalize_label(label))?
+}
+
+priv struct CycleRef {
+    priv id: str
+    priv project_id: str
+}
+
+priv fn date_after(a: str, b: str) -> bool {
+    for i in 0..a.len() {
+        if a.byte(i) != b.byte(i) { return a.byte(i) > b.byte(i) }
+    }
+    false
+}
+
+/// Cycles are opaque, but their name, dates and project reference are validated like OpenBoard.
+priv fn parse_cycle(value: std.json.Value) -> CycleRef fails { Error } {
+    ensure_unique_keys(value, "OpenBoard cycle")?
+    let id = required_string(value, "id")?
+    let project_id = required_string(value, "project_id")?
+    let _ = import_unwrap(try required_text(required_string(value, "name")?, "Cycle name"))?
+    let start = required_string(value, "start_date")?
+    let end = required_string(value, "end_date")?
+    let _ = required_i64(value, "sort_order")?
+    let _ = import_unwrap(try validate_calendar_date(start))?
+    let _ = import_unwrap(try validate_calendar_date(end))?
+    if date_after(start, end) {
+        fail import_error("A cycle must end on or after the day it starts.")
+    }
+    CycleRef { id, project_id }
+}
+
+priv fn is_lower_hex(c: u8) -> bool {
+    std.text.is_ascii_digit(c) || (c >= 'a' && c <= 'f')
+}
+
+priv fn two_digits_at(value: str, at: u64) -> Option<u64> {
+    let a = value.byte(at)
+    let b = value.byte(at + 1)
+    if !std.text.is_ascii_digit(a) || !std.text.is_ascii_digit(b) { return Option.None }
+    Option.Some((a - '0').to_u64() * 10 + (b - '0').to_u64())
+}
+
+/// Mirror OpenBoard's validate_commit_metadata: both or neither, full hash, exact Git timestamp.
+priv fn validate_commit_metadata(id: Option<str>, date: Option<str>) fails { Error } {
+    if id is .None && date is .None { return }
+    let .Some(commit_id) = id else {
+        fail import_error("A commit hash and its Git timestamp must be stored together.")
+    }
+    let .Some(commit_date) = date else {
+        fail import_error("A commit hash and its Git timestamp must be stored together.")
+    }
+    if commit_id.len() != 40 && commit_id.len() != 64 {
+        fail import_error("A resolved commit requires its full Git hash.")
+    }
+    for i in 0..commit_id.len() {
+        if !std.text.is_ascii_hexdigit(commit_id.byte(i)) {
+            fail import_error("A resolved commit requires its full Git hash.")
+        }
+    }
+    let stamp_error = "A commit requires Git's exact ISO 8601 timestamp with timezone."
+    if commit_date.len() != 25 { fail import_error(stamp_error) }
+    for i in 0..commit_date.len() {
+        if commit_date.byte(i) >= 128 { fail import_error(stamp_error) }
+    }
+    let sign = commit_date.byte(19)
+    if commit_date.byte(10) != 'T' || commit_date.byte(13) != ':' || commit_date.byte(16) != ':' ||
+        (sign != '+' && sign != '-') || commit_date.byte(22) != ':' {
+        fail import_error(stamp_error)
+    }
+    let _ = import_unwrap(try validate_calendar_date(commit_date[0..10].clone()))?
+    let starts: [u64; 5] = [11, 14, 17, 20, 23]
+    let limits: [u64; 5] = [23, 59, 59, 23, 59]
+    for k in 0..5 {
+        match two_digits_at(commit_date, starts[k]) {
+            .Some(n) => {
+                if n > limits[k] { fail import_error("Invalid commit timestamp.") }
+            },
+            .None => fail import_error("Invalid commit timestamp."),
+        }
+    }
+}
+
+priv fn valid_attachment_filename(name: str) -> bool {
+    let t = name.trim()
+    if t.is_empty() || t == "." || t == ".." { return false }
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c < 32 || c == 127 || c == '/' || c == '\\' { return false }
+        // C1 control characters (U+0080..U+009F) are encoded as 0xC2 0x80..0x9F.
+        if c == 194 && i + 1 < t.len() {
+            let d = t.byte(i + 1)
+            if d >= 128 && d <= 159 { return false }
+        }
+    }
+    true
+}
+
+/// Flat `<uuid32>` or `<uuid32>.<ext>` keys with lowercase hex and a 1-16 character alphanumeric extension.
+priv fn valid_storage_key(key: str) -> bool {
+    let dot: u64 = key.len()
+    let found = false
+    for i in 0..key.len() {
+        if !found && key.byte(i) == '.' {
+            dot = i
+            found = true
+        }
+    }
+    if dot != 32 { return false }
+    for i in 0..32 {
+        if !is_lower_hex(key.byte(i)) { return false }
+    }
+    if found {
+        let ext_len = key.len() - dot - 1
+        if ext_len < 1 || ext_len > 16 { return false }
+        for i in (dot + 1)..key.len() {
+            let c = key.byte(i)
+            if !(c >= 'a' && c <= 'z') && !std.text.is_ascii_digit(c) { return false }
+        }
+    }
+    true
+}
+
+/// Attachments stay opaque metadata, but invalid metadata fails the import as in OpenBoard.
+priv fn validate_attachment(value: std.json.Value, mut ids: Vec<str>, mut keys: Vec<str>) fails { Error } {
+    ensure_unique_keys(value, "OpenBoard attachment")?
+    let id = required_string(value, "id")?
+    if id.trim().is_empty() { fail import_error("Attachment id cannot be empty.") }
+    let _ = required_string(value, "task_id")?
+    let filename = required_string(value, "filename")?
+    if !valid_attachment_filename(filename) {
+        fail import_error("'${filename.trim()}' is not a valid attachment filename.")
+    }
+    let storage_key = required_string(value, "storage_key")?
+    if !valid_storage_key(storage_key) {
+        fail import_error("'${storage_key}' is not a valid attachment storage key.")
+    }
+    let _ = required_string(value, "mime_type")?
+    let size = required_i64(value, "size_bytes")?
+    if size < 0 || size > 104857600 {
+        fail import_error("Attachment '${filename}' has an invalid size (${size} bytes).")
+    }
+    let _ = required_i64(value, "created_at")?
+    if ids.contains(id) { fail import_error("Attachment id ${id} appears twice.") }
+    if keys.contains(storage_key) {
+        fail import_error("Attachment storage key '${storage_key}' appears twice.")
+    }
+    ids.push(id.clone())
+    keys.push(storage_key.clone())
 }
 
 priv fn parse_module(value: std.json.Value) -> Module fails { Error } {
@@ -452,6 +606,8 @@ priv fn parse_task(value: std.json.Value, version: u64) -> Task fails { Error } 
     // Cycle and commit fields are opaque compatibility payloads, not cycle or Git behavior.
     let imported_commit_id = nullable_string(value, "commit_id")?
     let imported_commit_date = nullable_string(value, "commit_date")?
+    // Commit metadata is validated on every version when present, as OpenBoard's validate does.
+    validate_commit_metadata(imported_commit_id, imported_commit_date)?
     let commit_id: Option<str> = if version >= 10 { imported_commit_id } else { Option.None }
     let commit_date: Option<str> = if version >= 10 { imported_commit_date } else { Option.None }
     let imported_agent = normalize_imported_agent(optional_string(value, "agent", "")?)
@@ -615,9 +771,10 @@ priv fn ensure_project_lanes(mut snapshot: Snapshot) fails { Error } {
         for lane in snapshot.lanes {
             if lane.project_id == project_id { project_lanes.push(lane.clone()) }
         }
+        // OpenBoard imposes no Backlog cardinality on import (0, 1 or many Backlog lanes load);
+        // live create/delete invariants stay in model.blood and store.blood. Backlog lanes sort first.
         let ordered = ordered_project_lanes(project_lanes)
-        let normalized = import_unwrap(try normalize_project_lanes(project_id, ordered))?
-        transfer_replace_project_lanes(mut snapshot, project_id, normalized)
+        transfer_replace_project_lanes(mut snapshot, project_id, ordered)
     }
 }
 
@@ -635,12 +792,8 @@ priv fn check_task_numbers(tasks: Vec<Task>) fails { Error } {
     for i in 0..tasks.len() {
         let number = tasks[i].number
         if number > 0 {
+            // Duplicate positive numbers are accepted like OpenBoard; the sequence still advances past the max.
             let _ = import_unwrap(try validate_task_number(number))?
-            for j in 0..i {
-                if tasks[i].project_id == tasks[j].project_id && tasks[j].number == number {
-                    fail import_error("Task number ${number} appears twice in project '${tasks[i].project_id}'.")
-                }
-            }
         }
     }
 }
@@ -685,6 +838,29 @@ priv fn allocate_legacy_numbers(mut snapshot: Snapshot) fails { Error } {
     }
 }
 
+/// Keep only labels of the task's own project, deduplicated in first-seen order.
+priv fn filter_task_labels(project_id: str, label_ids: Vec<str>, labels: Vec<Label>) -> Vec<str> {
+    let kept: Vec<str> = []
+    for id in label_ids {
+        for label in labels {
+            if label.id == id && label.project_id == project_id && !kept.contains(id) {
+                kept.push(id.clone())
+            }
+        }
+    }
+    kept
+}
+
+/// The cycle id survives only if a cycle of the same project carries it.
+priv fn filter_task_cycle(project_id: str, cycle_id: Option<str>, cycles: Vec<CycleRef>) -> Option<str> {
+    let .Some(id) = cycle_id else { return Option.None }
+    let result: Option<str> = Option.None
+    for cycle in cycles {
+        if cycle.id == id { result = if cycle.project_id == project_id { Option.Some(id.clone()) } else { Option.None } }
+    }
+    result
+}
+
 priv fn normalize_imported_tasks(mut snapshot: Snapshot) fails { Error } {
     for i in 0..snapshot.tasks.len() {
         let task = snapshot.tasks[i].clone()
@@ -692,14 +868,21 @@ priv fn normalize_imported_tasks(mut snapshot: Snapshot) fails { Error } {
             .Some(lane) => lane,
             .None => fail import_error("Task '${task.id}' has no resolved lane."),
         }
+        // Missing or cross-project module and label references are filtered, never rejected.
         let module: Option<Module> = match task.module_id.clone() {
-            .Some(id) => find_module(snapshot.modules, id),
+            .Some(id) => match find_module(snapshot.modules, id) {
+                .Some(item) => if item.project_id == task.project_id { Option.Some(item) } else { Option.None },
+                .None => Option.None,
+            },
             .None => Option.None,
         }
-        if task.module_id is .Some && module is .None {
-            fail import_error("Task '${task.id}' references a missing module.")
+        let module_id: Option<str> = match module.clone() {
+            .Some(item) => Option.Some(item.id.clone()),
+            .None => Option.None,
         }
-        let normalized = import_unwrap(try normalize_task(task, lane, snapshot.labels, module))?
+        let label_ids = filter_task_labels(task.project_id, task.label_ids, snapshot.labels)
+        let filtered = Task { module_id, label_ids, ..task.clone() }
+        let normalized = import_unwrap(try normalize_task(filtered, lane, snapshot.labels, module))?
         snapshot.tasks[i] = normalized
     }
 }
@@ -714,8 +897,9 @@ priv fn finish_import_snapshot(mut snapshot: Snapshot) -> Snapshot {
     snapshot.clone()
 }
 
-priv fn import_snapshot_document(document: std.json.Value) -> Snapshot fails { Error } {
+priv fn import_snapshot_document(document: std.json.Value, now_ms: i64) -> Snapshot fails { Error } {
     let version = required_u64(document, "version")?
+    let cycles_json = json_collection(document, "cycles", false)?
     let projects_json = json_collection(document, "projects", true)?
     let lanes_json = json_collection(document, "lanes", false)?
     let labels_json = json_collection(document, "labels", false)?
@@ -768,11 +952,38 @@ priv fn import_snapshot_document(document: std.json.Value) -> Snapshot fails { E
         if transfer_find_project(snapshot.projects, module.project_id) is .None {
             fail import_error("Module '${module.name}' belongs to a project that is not in the file.")
         }
-        for existing in snapshot.modules {
-            if existing.id == module.id { fail import_error("Module id ${module.id} appears twice.") }
+        // A repeated module id is an upsert in OpenBoard: the last record wins, in the first slot.
+        let existing_at: Option<u64> = Option.None
+        for k in 0..snapshot.modules.len() {
+            if snapshot.modules[k].id == module.id && existing_at is .None { existing_at = Option.Some(k) }
         }
-        snapshot.modules.push(module)
+        match existing_at {
+            .Some(k) => snapshot.modules[k] = module,
+            .None => snapshot.modules.push(module),
+        }
     }
+
+    let cycles: Vec<CycleRef> = []
+    for i in 0..cycles_json.len() {
+        let .Some(record) = cycles_json.at_view(i) else {
+            fail import_error("OpenBoard cycle is missing.")
+        }
+        let cycle = parse_cycle(record.clone())?
+        if transfer_find_project(snapshot.projects, cycle.project_id) is .None {
+            fail import_error("A cycle belongs to a project that is not in the file.")
+        }
+        cycles.push(cycle)
+    }
+    let attachments_json = json_collection(document, "attachments", false)?
+    let attachment_ids: Vec<str> = []
+    let storage_keys: Vec<str> = []
+    for i in 0..attachments_json.len() {
+        let .Some(record) = attachments_json.at_view(i) else {
+            fail import_error("OpenBoard attachment is missing.")
+        }
+        validate_attachment(record.clone(), mut attachment_ids, mut storage_keys)?
+    }
+    ensure_opaque_records(document)?
 
     for i in 0..tasks_json.len() {
         let .Some(record) = tasks_json.at_view(i) else {
@@ -790,12 +1001,13 @@ priv fn import_snapshot_document(document: std.json.Value) -> Snapshot fails { E
     for i in 0..snapshot.tasks.len() {
         let task = snapshot.tasks[i].clone()
         let lane = resolve_task_lane(snapshot, task)?
+        // OpenBoard with_status: clear outside Done, keep (even None) on Done -> Done, stamp now_ms otherwise.
         let completed_at: Option<i64> = if lane.status != .Done {
             Option.None
-        } else if task.status == .Done || task.completed_at is .Some {
+        } else if task.status == .Done {
             task.completed_at
         } else {
-            Option.Some(task.created_at)
+            Option.Some(now_ms)
         }
         // File claims are stale credentials, never live ownership in this conversion.
         let session: AgentSession = if task.agent.is_empty() || lane.status == .Done || task.archived_at is .Some {
@@ -810,6 +1022,7 @@ priv fn import_snapshot_document(document: std.json.Value) -> Snapshot fails { E
             status: lane.status,
             completed_at,
             agent_session: session,
+            cycle_id: filter_task_cycle(task.project_id, task.cycle_id, cycles),
             ..task
         }
     }
@@ -821,23 +1034,48 @@ priv fn import_snapshot_document(document: std.json.Value) -> Snapshot fails { E
     finish_import_snapshot(mut snapshot)
 }
 
-/// Convert a parsed OpenBoard DOM value into the neutral in-memory snapshot.
-/// This domain-only view does not carry extensions; use `import_openboard` for lossless transfer.
-pub fn snapshot_from_openboard(document: std.json.Value) -> Snapshot fails { Error } {
+/// Convert a parsed OpenBoard DOM value into the neutral in-memory snapshot, stamping tasks that
+/// enter a Done lane with `now_ms` (OpenBoard's `with_status` clock, passed in so the converter stays pure).
+/// This domain-only view does not carry extensions; use `import_openboard_at` for lossless transfer.
+pub fn snapshot_from_openboard_at(document: std.json.Value, now_ms: i64) -> Snapshot fails { Error } {
     validate_envelope(document)?
-    import_snapshot_document(document)?
+    import_snapshot_document(document, now_ms)?
 }
 
-/// Parse and validate an OpenBoard document without touching a store.
+/// Like `snapshot_from_openboard_at`, defaulting `now_ms` to the document's own `exported_at`.
+pub fn snapshot_from_openboard(document: std.json.Value) -> Snapshot fails { Error } {
+    validate_envelope(document)?
+    let exported_at = required_i64(document, "exported_at")?
+    import_snapshot_document(document, exported_at)?
+}
+
+/// Parse and validate an OpenBoard document without touching a store. `now_ms` is the completion
+/// timestamp for tasks that move into a Done lane during import.
+pub fn import_openboard_at(text: str, now_ms: i64) -> OpenBoardTransfer fails { Error } {
+    let document = parse_document(text)?
+    let snapshot = snapshot_from_openboard_at(document, now_ms)?
+    let clean_source = sanitize_document(document)
+    OpenBoardTransfer { snapshot, source: clean_source }
+}
+
+/// Parse and validate an OpenBoard document without touching a store. `now_ms` defaults to the
+/// document's `exported_at`, which keeps the conversion deterministic; use `import_openboard_at`
+/// to supply the real clock.
 pub fn import_openboard(text: str) -> OpenBoardTransfer fails { Error } {
     let document = parse_document(text)?
-    let clean_source = sanitize_document(document)
     let snapshot = snapshot_from_openboard(document)?
+    let clean_source = sanitize_document(document)
     OpenBoardTransfer { snapshot, source: clean_source }
 }
 
 /// Domain-only convenience for callers that do not need extension passthrough. Use
 /// `import_openboard` and `export_openboard` when unknown fields must survive the round trip.
+pub fn import_snapshot_at(text: str, now_ms: i64) -> Snapshot fails { Error } {
+    let transfer = import_openboard_at(text, now_ms)?
+    transfer.snapshot
+}
+
+/// Like `import_snapshot_at`, with `now_ms` defaulting to the document's `exported_at`.
 pub fn import_snapshot(text: str) -> Snapshot fails { Error } {
     let transfer = import_openboard(text)?
     transfer.snapshot
@@ -929,82 +1167,77 @@ priv fn find_record(collection: std.json.Value, id: str) -> Option<std.json.Valu
     Option.None
 }
 
-priv fn sensitive_key(key: str) -> bool {
-    key == "agent_claim" || key == "claim_key" || key == "repository" ||
-        key == "repository_path" || key == "repo_path" || key == "local_repository_path" ||
-        key == "attachment_bytes" || key == "attachment_data" || key == "file_bytes" ||
-        key == "file_data" || key == "content_base64"
-}
+priv const REPOSITORY_KEYS: [str; 4] = ["repository", "repository_path", "repo_path", "local_repository_path"]
+priv const TASK_SECRET_KEYS: [str; 2] = ["agent_claim", "claim_key"]
+priv const HISTORY_LOCAL_KEYS: [str; 7] = ["seq", "device", "clock", "origin", "old_raw", "new_raw", "reason"]
+priv const ATTACHMENT_PAYLOAD_KEYS: [str; 8] = [
+    "bytes", "data", "content", "content_base64", "file_bytes", "file_data", "attachment_bytes", "attachment_data",
+]
 
-/// Remove credentials and local payloads without discarding unrelated extension data.
-priv fn sanitize_json(value: std.json.Value) -> std.json.Value {
+/// Drop the named direct members of an object; nested values are never inspected.
+priv fn strip_members(value: std.json.Value, forbidden: [str]) -> std.json.Value {
     match value {
-        .Null => .Null,
-        .Bool { value: flag } => .Bool { value: flag },
-        .Number { value: number } => .Number { value: number.clone() },
-        .Str { value: text } => .Str { value: text.clone() },
-        .List { items } => {
-            let clean = std.buf.new<std.json.Value>()
-            for i in 0..items.len() {
-                clean.push(sanitize_json(items.get(i).clone()))
-            }
-            .List { items: clean }
-        },
         .Object { keys, values } => {
             let clean = std.json.object()
             let count = std.num.min<u64>(keys.len(), values.len())
             for i in 0..count {
                 let key = keys.get(i).clone()
-                if !sensitive_key(key) {
-                    clean.push(key, sanitize_json(values.get(i).clone()))
+                let drop = false
+                for name in forbidden {
+                    if key == name { drop = true }
                 }
+                if !drop { clean.push(key, values.get(i).clone()) }
             }
             clean.finish()
         },
+        _ => value.clone(),
     }
 }
 
-priv fn attachment_payload_key(key: str) -> bool {
-    key == "bytes" || key == "data" || key == "content" || key == "content_base64" ||
-        key == "file_bytes" || key == "file_data" || key == "attachment_bytes" ||
-        key == "attachment_data"
-}
-
-/// Attachment JSON is metadata only. Remove payload fields if a producer included them.
-priv fn sanitize_attachment_json(value: std.json.Value) -> std.json.Value {
-    match value {
-        .Null => .Null,
-        .Bool { value: flag } => .Bool { value: flag },
-        .Number { value: number } => .Number { value: number.clone() },
-        .Str { value: text } => .Str { value: text.clone() },
-        .List { items } => {
+/// Strip direct members from every element object of `document[collection]`, in place.
+priv fn strip_collection_members(document: std.json.Value, collection: str, forbidden: [str]) -> std.json.Value {
+    match json_field(document, collection) {
+        .Some(items) => {
+            if !items.is_array() { return document.clone() }
             let clean = std.buf.new<std.json.Value>()
             for i in 0..items.len() {
-                clean.push(sanitize_attachment_json(items.get(i).clone()))
-            }
-            .List { items: clean }
-        },
-        .Object { keys, values } => {
-            let clean = std.json.object()
-            let count = std.num.min<u64>(keys.len(), values.len())
-            for i in 0..count {
-                let key = keys.get(i).clone()
-                if !attachment_payload_key(key) {
-                    clean.push(key, sanitize_attachment_json(values.get(i).clone()))
+                match items.at_view(i) {
+                    .Some(item) => clean.push(strip_members(item.clone(), forbidden)),
+                    .None => {},
                 }
             }
-            clean.finish()
+            replace_fields(document, [json_member(collection, .List { items: clean })])
         },
+        .None => document.clone(),
     }
 }
 
+/// Remove credentials, machine-local paths, store-local history metadata and attachment payloads
+/// using scoped path rules only. Keys such as `data`, `bytes` or `repository` inside unknown
+/// extension objects (or nested inside attachment extensions) are untouched.
 priv fn sanitize_document(value: std.json.Value) -> std.json.Value {
-    let clean = sanitize_json(value)
-    if json_field(clean, "attachments") is .Some {
-        let attachments = sanitize_attachment_json(collection_or_empty(clean, "attachments"))
-        replace_fields(clean, [json_member("attachments", attachments)])
-    } else {
-        clean
+    let top = strip_members(value, REPOSITORY_KEYS)
+    let projects = strip_collection_members(top, "projects", REPOSITORY_KEYS)
+    let tasks = strip_collection_members(projects, "tasks", TASK_SECRET_KEYS)
+    let history = strip_collection_members(tasks, "history", HISTORY_LOCAL_KEYS)
+    strip_collection_members(history, "attachments", ATTACHMENT_PAYLOAD_KEYS)
+}
+
+/// Every element of an opaque collection must be an object without duplicate members.
+priv fn ensure_opaque_records(document: std.json.Value) fails { Error } {
+    let names: [str; 6] = ["cycles", "pins", "history", "links", "outside_links", "attachments"]
+    for name in names {
+        match json_field(document, name) {
+            .Some(items) => {
+                for i in 0..items.len() {
+                    match items.at_view(i) {
+                        .Some(item) => ensure_unique_keys(item.clone(), "OpenBoard ${name} entry")?,
+                        .None => {},
+                    }
+                }
+            },
+            .None => {},
+        }
     }
 }
 
@@ -1134,7 +1367,7 @@ priv fn export_document(snapshot: Snapshot, source: Option<std.json.Value>, expo
         json_member("history", collection_or_empty(clean_source, "history")),
         json_member("links", collection_or_empty(clean_source, "links")),
         json_member("outside_links", collection_or_empty(clean_source, "outside_links")),
-        json_member("attachments", sanitize_attachment_json(collection_or_empty(clean_source, "attachments"))),
+        json_member("attachments", collection_or_empty(clean_source, "attachments")),
     ]
     replace_fields(clean_source, replacements)
 }
