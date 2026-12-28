@@ -157,15 +157,18 @@ pub fn build_window(
     error_banner.append(&dismiss_error_btn);
     root.append(&error_banner);
 
-    // Main 3-pane body
-    let body = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    body.set_vexpand(true);
-    body.set_hexpand(true);
+    // Main 3-pane body (resizable Projects sidebar + center board + right detail pane)
+    let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
+    paned.set_vexpand(true);
+    paned.set_hexpand(true);
+    paned.set_wide_handle(true);
+    paned.set_position(220);
 
     // Left sidebar: Projects + inline New Project composer
     let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 8);
     sidebar.add_css_class("bb-sidebar");
-    sidebar.set_width_request(248);
+    sidebar.set_width_request(170);
+    sidebar.set_hexpand(false);
 
     let sidebar_title = gtk::Label::new(Some("Projects"));
     sidebar_title.set_xalign(0.0);
@@ -189,6 +192,7 @@ pub fn build_window(
 
     let new_project_entry = gtk::Entry::builder()
         .placeholder_text("Project name…")
+        .width_chars(10)
         .build();
     sidebar.append(&new_project_entry);
 
@@ -196,6 +200,7 @@ pub fn build_window(
     let key_preview_label = gtk::Label::new(Some("Key: auto"));
     key_preview_label.set_xalign(0.0);
     key_preview_label.set_hexpand(true);
+    key_preview_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
     key_preview_label.add_css_class("bb-dim");
     key_preview_label.add_css_class("bb-small");
     let create_project_btn = gtk::Button::with_label("Create");
@@ -204,7 +209,13 @@ pub fn build_window(
     composer_footer.append(&create_project_btn);
     sidebar.append(&composer_footer);
 
-    body.append(&sidebar);
+    paned.set_start_child(Some(&sidebar));
+    paned.set_resize_start_child(false);
+    paned.set_shrink_start_child(false);
+
+    let content = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    content.set_hexpand(true);
+    content.set_vexpand(true);
 
     // Center pane: empty state OR board shell
     let center = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -271,17 +282,22 @@ pub fn build_window(
     board_shell.append(&board_scroll);
     center.append(&board_shell);
 
-    body.append(&center);
+    content.append(&center);
 
     // Right pane: Task detail editor (hidden until a task is selected)
     let detail_pane = gtk::Box::new(gtk::Orientation::Vertical, 10);
     detail_pane.add_css_class("bb-detail");
-    detail_pane.set_width_request(340);
+    detail_pane.set_width_request(320);
+    detail_pane.set_hexpand(false);
     detail_pane.set_vexpand(true);
     detail_pane.set_visible(false);
-    body.append(&detail_pane);
+    content.append(&detail_pane);
 
-    root.append(&body);
+    paned.set_end_child(Some(&content));
+    paned.set_resize_end_child(true);
+    paned.set_shrink_end_child(false);
+
+    root.append(&paned);
     window.set_child(Some(&root));
 
     let app = Rc::new(App {
