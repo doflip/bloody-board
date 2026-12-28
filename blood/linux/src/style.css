@@ -1,0 +1,742 @@
+/* Bloody Board — Blood theme for GTK4
+ * Palette derived from blood/site/builder/styles.css and blood/site/home-preview.css.
+ * All selectors and properties are pure GTK4 CSS (no CSS custom properties or ::before/::after).
+ */
+
+@define-color bb_bg #0b0909;
+@define-color bb_surface #131010;
+@define-color bb_elevated #1d1818;
+@define-color bb_hover #241e1e;
+@define-color bb_line #2b2424;
+@define-color bb_line_strong #473c3c;
+@define-color bb_ink #f3efe6;
+@define-color bb_muted #9c938d;
+@define-color bb_accent #e01e32;
+@define-color bb_ember #ff4254;
+@define-color bb_ok #58c48a;
+@define-color bb_warn #e5a93c;
+
+/* ── Window, Typography & Tooltips ────────────────────────────────────────── */
+
+window.bb-window,
+popover {
+    font-family: "Inter Variable", Inter, sans-serif;
+    font-size: 13px;
+}
+
+window.bb-window {
+    background-color: @bb_bg;
+    color: @bb_ink;
+}
+
+window.bb-window headerbar {
+    background-color: @bb_surface;
+    background-image: none;
+    color: @bb_ink;
+    border-bottom: 1px solid @bb_line;
+    box-shadow: none;
+}
+
+tooltip.background {
+    background-color: @bb_elevated;
+    color: @bb_ink;
+    border: 1px solid @bb_line_strong;
+    border-radius: 2px;
+}
+
+.bb-dim {
+    color: @bb_muted;
+}
+
+.bb-small {
+    font-size: 0.88em;
+}
+
+.bb-eyebrow {
+    font-family: "JetBrains Mono", "IBM Plex Mono", ui-monospace, monospace;
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    color: @bb_muted;
+}
+
+.bb-field-label {
+    font-family: "JetBrains Mono", "IBM Plex Mono", ui-monospace, monospace;
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    color: @bb_muted;
+    margin-top: 2px;
+}
+
+separator.bb-vsep {
+    background-color: @bb_line;
+    min-width: 1px;
+    margin-top: 2px;
+    margin-bottom: 2px;
+}
+
+separator.bb-hsep {
+    background-color: @bb_line;
+    min-height: 1px;
+    margin-top: 4px;
+    margin-bottom: 4px;
+}
+
+/* ── Top Header & Brand Lockup ────────────────────────────────────────────── */
+
+.bb-header {
+    background-color: @bb_surface;
+    border-bottom: 1px solid @bb_line;
+    padding: 9px 14px;
+}
+
+.bb-wordmark {
+    font-weight: 800;
+    font-size: 14px;
+    letter-spacing: 0.08em;
+    color: @bb_ink;
+}
+
+.bb-key-stamp {
+    font-family: "JetBrains Mono", "IBM Plex Mono", ui-monospace, monospace;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    padding: 1px 6px;
+    border-radius: 2px;
+    background-color: alpha(@bb_accent, 0.16);
+    border: 1px solid alpha(@bb_accent, 0.78);
+    color: @bb_ember;
+}
+
+.bb-project-title {
+    font-weight: 600;
+    font-size: 13.5px;
+    color: @bb_ink;
+}
+
+.bb-project-title.bb-dim {
+    font-weight: 400;
+    color: @bb_muted;
+}
+
+.bb-version {
+    font-family: "JetBrains Mono", "IBM Plex Mono", ui-monospace, monospace;
+    font-size: 0.78em;
+    color: @bb_muted;
+    opacity: 0.78;
+}
+
+/* ── Error Banner ─────────────────────────────────────────────────────────── */
+
+.bb-error-banner {
+    padding: 8px 14px;
+    background-color: alpha(@bb_accent, 0.16);
+    border-bottom: 1px solid @bb_accent;
+}
+
+.bb-error-tag {
+    font-family: "JetBrains Mono", "IBM Plex Mono", ui-monospace, monospace;
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    padding: 1px 6px;
+    border-radius: 2px;
+    background-color: @bb_accent;
+    color: @bb_bg;
+}
+
+.bb-error-text {
+    color: @bb_ink;
+    font-weight: 500;
+}
+
+button.bb-btn-error-dismiss {
+    background-color: @bb_elevated;
+    background-image: none;
+    color: @bb_ink;
+    border: 1px solid alpha(@bb_ember, 0.6);
+    border-radius: 2px;
+    box-shadow: none;
+    padding: 3px 10px;
+    min-height: 24px;
+    font-family: "JetBrains Mono", "IBM Plex Mono", ui-monospace, monospace;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+button.bb-btn-error-dismiss:hover {
+    background-color: @bb_hover;
+    border-color: @bb_ember;
+    color: @bb_ember;
+}
+
+/* ── Paned Divider & Projects Sidebar ─────────────────────────────────────── */
+
+paned.bb-paned > separator {
+    background-color: @bb_line;
+    min-width: 2px;
+    min-height: 2px;
+    transition: background-color 120ms ease;
+}
+
+paned.bb-paned > separator:hover {
+    background-color: @bb_line_strong;
+}
+
+paned.bb-paned > separator:active {
+    background-color: @bb_accent;
+}
+
+.bb-sidebar {
+    background-color: @bb_surface;
+    padding: 12px;
+}
+
+button.bb-project-row {
+    background-color: transparent;
+    background-image: none;
+    color: @bb_ink;
+    border: 1px solid transparent;
+    border-radius: 2px;
+    box-shadow: none;
+    padding: 6px 8px;
+    min-height: 30px;
+    transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+button.bb-project-row:hover {
+    background-color: @bb_hover;
+    border-color: @bb_line;
+}
+
+button.bb-project-row.bb-selected {
+    background-color: @bb_elevated;
+    border-color: @bb_line;
+    box-shadow: inset 3px 0 0 @bb_accent;
+}
+
+button.bb-project-row.bb-selected:hover {
+    background-color: @bb_hover;
+    border-color: @bb_line_strong;
+    box-shadow: inset 3px 0 0 @bb_ember;
+}
+
+.bb-project-key {
+    font-family: "JetBrains Mono", "IBM Plex Mono", ui-monospace, monospace;
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 1px 5px;
+    border-radius: 2px;
+    background-color: @bb_elevated;
+    border: 1px solid @bb_line;
+    color: @bb_muted;
+}
+
+button.bb-project-row.bb-selected .bb-project-key {
+    background-color: @bb_accent;
+    border-color: @bb_accent;
+    color: @bb_bg;
+    font-weight: 700;
+}
+
+.bb-project-name {
+    font-weight: 500;
+    color: @bb_ink;
+}
+
+.bb-key-preview {
+    font-family: "JetBrains Mono", "IBM Plex Mono", ui-monospace, monospace;
+    font-size: 11px;
+    color: @bb_muted;
+}
+
+/* ── Board Canvas, Empty State & Toolbar ──────────────────────────────────── */
+
+.bb-board-canvas {
+    background-color: @bb_bg;
+}
+
+.bb-empty-state {
+    background-color: @bb_surface;
+    border: 1px solid @bb_line;
+    border-top: 2px solid @bb_accent;
+    border-radius: 3px;
+    padding: 24px 28px;
+}
+
+.bb-empty-title {
+    font-weight: 700;
+    font-size: 15px;
+    color: @bb_ink;
+}
+
+.bb-empty-hint {
+    color: @bb_muted;
+    font-size: 12.5px;
+}
+
+.bb-toolbar {
+    background-color: @bb_surface;
+    border-bottom: 1px solid @bb_line;
+    padding: 9px 12px;
+}
+
+/* ── Lane Columns & Semantic Status Accents ───────────────────────────────── */
+
+.bb-lane {
+    background-color: @bb_surface;
+    border: 1px solid @bb_line;
+    border-top-width: 2px;
+    border-radius: 3px;
+    padding: 10px;
+}
+
+.bb-lane.bb-status-backlog {
+    border-top-color: @bb_muted;
+}
+
+.bb-lane.bb-status-todo {
+    border-top-color: @bb_line_strong;
+}
+
+.bb-lane.bb-status-doing {
+    border-top-color: @bb_warn;
+}
+
+.bb-lane.bb-status-done {
+    border-top-color: @bb_ok;
+}
+
+.bb-lane-title {
+    font-weight: 700;
+    font-size: 13.5px;
+    color: @bb_ink;
+}
+
+.bb-status-dot {
+    min-width: 6px;
+    min-height: 6px;
+    border-radius: 1px;
+    background-color: @bb_muted;
+}
+
+.bb-status-dot.bb-status-backlog {
+    background-color: @bb_muted;
+}
+
+.bb-status-dot.bb-status-todo {
+    background-color: @bb_ink;
+}
+
+.bb-status-dot.bb-status-doing {
+    background-color: @bb_warn;
+}
+
+.bb-status-dot.bb-status-done {
+    background-color: @bb_ok;
+}
+
+.bb-lane-status {
+    font-family: "JetBrains Mono", "IBM Plex Mono", ui-monospace, monospace;
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    color: @bb_muted;
+}
+
+.bb-lane-status.bb-status-backlog {
+    color: @bb_muted;
+}
+
+.bb-lane-status.bb-status-todo {
+    color: @bb_ink;
+    opacity: 0.78;
+}
+
+.bb-lane-status.bb-status-doing {
+    color: @bb_warn;
+}
+
+.bb-lane-status.bb-status-done {
+    color: @bb_ok;
+}
+
+.bb-lane-count {
+    font-family: "JetBrains Mono", "IBM Plex Mono", ui-monospace, monospace;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 2px;
+    background-color: @bb_elevated;
+    border: 1px solid @bb_line;
+    color: @bb_muted;
+}
+
+/* ── Task Cards & Semantic Stamps ─────────────────────────────────────────── */
+
+button.bb-card {
+    background-color: @bb_elevated;
+    background-image: none;
+    color: @bb_ink;
+    border: 1px solid @bb_line;
+    border-radius: 3px;
+    box-shadow: none;
+    padding: 9px 10px;
+    transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+button.bb-card:hover {
+    background-color: @bb_hover;
+    border-color: @bb_line_strong;
+}
+
+button.bb-card.bb-selected {
+    background-color: @bb_elevated;
+    background-image: linear-gradient(to right, alpha(@bb_accent, 0.10), alpha(@bb_accent, 0.10));
+    border-color: @bb_accent;
+    box-shadow: inset 2px 0 0 @bb_accent;
+}
+
+button.bb-card.bb-selected:hover {
+    background-color: @bb_hover;
+    background-image: linear-gradient(to right, alpha(@bb_accent, 0.12), alpha(@bb_accent, 0.12));
+    border-color: @bb_ember;
+    box-shadow: inset 2px 0 0 @bb_ember;
+}
+
+.bb-card-id {
+    font-family: "JetBrains Mono", "IBM Plex Mono", ui-monospace, monospace;
+    font-size: 11px;
+    font-weight: 600;
+    color: @bb_muted;
+}
+
+.bb-card-title {
+    font-weight: 500;
+    font-size: 13px;
+    color: @bb_ink;
+}
+
+button.bb-card.bb-card-done .bb-card-title {
+    color: @bb_muted;
+    opacity: 0.72;
+}
+
+.bb-badge {
+    font-family: "JetBrains Mono", "IBM Plex Mono", ui-monospace, monospace;
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 5px;
+    border-radius: 2px;
+    border: 1px solid @bb_line_strong;
+    background-color: @bb_surface;
+    color: @bb_muted;
+}
+
+.bb-badge.bb-badge-urgent,
+.bb-badge.bb-badge-bug {
+    background-color: alpha(@bb_accent, 0.16);
+    border-color: alpha(@bb_accent, 0.78);
+    color: @bb_ember;
+}
+
+.bb-badge.bb-badge-high {
+    background-color: alpha(@bb_warn, 0.14);
+    border-color: alpha(@bb_warn, 0.65);
+    color: @bb_warn;
+}
+
+.bb-badge.bb-badge-neutral,
+.bb-badge.bb-badge-due {
+    background-color: @bb_surface;
+    border-color: @bb_line_strong;
+    color: @bb_muted;
+}
+
+/* ── Right Task Detail Pane ───────────────────────────────────────────────── */
+
+.bb-detail {
+    background-color: @bb_surface;
+    border-left: 1px solid @bb_line;
+    padding: 14px;
+}
+
+.bb-detail-id {
+    font-family: "JetBrains Mono", "IBM Plex Mono", ui-monospace, monospace;
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    padding: 2px 8px;
+    border-radius: 2px;
+    background-color: alpha(@bb_accent, 0.14);
+    border: 1px solid alpha(@bb_accent, 0.75);
+    color: @bb_ember;
+}
+
+.bb-notes-frame {
+    background-color: @bb_elevated;
+    border: 1px solid @bb_line;
+    border-radius: 2px;
+}
+
+.bb-notes-frame:hover {
+    border-color: @bb_line_strong;
+}
+
+.bb-notes-frame:focus-within {
+    border-color: @bb_ember;
+    box-shadow: 0 0 0 1px alpha(@bb_ember, 0.35);
+}
+
+textview.bb-notes-view {
+    background-color: @bb_elevated;
+    color: @bb_ink;
+    padding: 8px;
+}
+
+textview.bb-notes-view > text {
+    background-color: @bb_elevated;
+    color: @bb_ink;
+    caret-color: @bb_ember;
+}
+
+textview.bb-notes-view > text > selection {
+    background-color: @bb_accent;
+    color: @bb_ink;
+}
+
+/* ── Inputs, DropDowns & Dark Popovers ────────────────────────────────────── */
+
+window.bb-window entry {
+    background-color: @bb_elevated;
+    background-image: none;
+    color: @bb_ink;
+    border: 1px solid @bb_line;
+    border-radius: 2px;
+    box-shadow: none;
+    padding: 5px 8px;
+    min-height: 30px;
+    caret-color: @bb_ember;
+    transition: border-color 120ms ease;
+}
+
+window.bb-window entry:hover {
+    border-color: @bb_line_strong;
+}
+
+window.bb-window entry:focus-within {
+    border-color: @bb_ember;
+    box-shadow: 0 0 0 1px alpha(@bb_ember, 0.35);
+}
+
+window.bb-window entry > placeholder {
+    color: @bb_muted;
+    opacity: 0.72;
+}
+
+window.bb-window entry > text > selection {
+    background-color: @bb_accent;
+    color: @bb_ink;
+}
+
+window.bb-window dropdown > button {
+    background-color: @bb_elevated;
+    background-image: none;
+    color: @bb_ink;
+    border: 1px solid @bb_line;
+    border-radius: 2px;
+    box-shadow: none;
+    padding: 5px 8px;
+    min-height: 30px;
+    transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+window.bb-window dropdown > button:hover {
+    background-color: @bb_hover;
+    border-color: @bb_line_strong;
+}
+
+window.bb-window dropdown > button:checked,
+window.bb-window dropdown > button:focus-visible {
+    border-color: @bb_ember;
+}
+
+popover > contents {
+    background-color: @bb_elevated;
+    background-image: none;
+    color: @bb_ink;
+    border: 1px solid @bb_line_strong;
+    border-radius: 3px;
+    box-shadow: 0 8px 24px alpha(black, 0.6);
+    padding: 4px;
+}
+
+popover > arrow {
+    background-color: @bb_elevated;
+    border: 1px solid @bb_line_strong;
+}
+
+popover listview {
+    background-color: transparent;
+    color: @bb_ink;
+}
+
+popover listview > row {
+    background-color: transparent;
+    color: @bb_ink;
+    border-radius: 2px;
+    padding: 5px 8px;
+}
+
+popover listview > row:hover {
+    background-color: @bb_hover;
+    color: @bb_ink;
+}
+
+popover listview > row:selected {
+    background-color: alpha(@bb_accent, 0.22);
+    color: @bb_ink;
+}
+
+popover label {
+    color: inherit;
+}
+
+/* ── Buttons ──────────────────────────────────────────────────────────────── */
+
+button.bb-btn-primary {
+    background-color: @bb_accent;
+    background-image: none;
+    color: @bb_ink;
+    border: 1px solid @bb_accent;
+    border-radius: 2px;
+    box-shadow: none;
+    font-weight: 700;
+    padding: 5px 12px;
+    min-height: 30px;
+    transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+button.bb-btn-primary:hover {
+    background-color: @bb_ember;
+    border-color: @bb_ember;
+    color: @bb_ink;
+}
+
+button.bb-btn-primary:active {
+    background-color: @bb_accent;
+    border-color: @bb_accent;
+}
+
+button.bb-btn-secondary {
+    background-color: @bb_elevated;
+    background-image: none;
+    color: @bb_ink;
+    border: 1px solid @bb_line;
+    border-radius: 2px;
+    box-shadow: none;
+    font-weight: 600;
+    padding: 5px 10px;
+    min-height: 30px;
+    transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+button.bb-btn-secondary:hover {
+    background-color: @bb_hover;
+    border-color: @bb_line_strong;
+    color: @bb_ink;
+}
+
+button.bb-btn-icon {
+    padding: 4px 10px;
+    min-width: 30px;
+    font-family: "JetBrains Mono", "IBM Plex Mono", ui-monospace, monospace;
+    font-weight: 700;
+}
+
+button.bb-btn-danger {
+    background-color: transparent;
+    background-image: none;
+    color: @bb_ember;
+    border: 1px solid alpha(@bb_accent, 0.7);
+    border-radius: 2px;
+    box-shadow: none;
+    font-weight: 600;
+    padding: 5px 12px;
+    min-height: 30px;
+    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+button.bb-btn-danger:hover {
+    background-color: alpha(@bb_accent, 0.16);
+    border-color: @bb_ember;
+    color: @bb_ink;
+}
+
+button.bb-btn-ghost {
+    background-color: transparent;
+    background-image: none;
+    color: @bb_muted;
+    border: 1px solid @bb_line;
+    border-radius: 2px;
+    box-shadow: none;
+    font-family: "JetBrains Mono", "IBM Plex Mono", ui-monospace, monospace;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 9px;
+    min-height: 26px;
+    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+button.bb-btn-ghost:hover {
+    background-color: @bb_hover;
+    border-color: @bb_line_strong;
+    color: @bb_ink;
+}
+
+/* ── Slim Dark Scrollbars ─────────────────────────────────────────────────── */
+
+window.bb-window scrollbar {
+    background-color: transparent;
+    border: none;
+}
+
+window.bb-window scrollbar > range > trough {
+    background-color: transparent;
+    border: none;
+    padding: 2px;
+}
+
+window.bb-window scrollbar slider {
+    background-color: @bb_line;
+    border: none;
+    border-radius: 2px;
+    min-width: 6px;
+    min-height: 6px;
+    transition: background-color 120ms ease;
+}
+
+window.bb-window scrollbar slider:hover {
+    background-color: @bb_line_strong;
+}
+
+window.bb-window scrollbar slider:active {
+    background-color: @bb_muted;
+}
+
+/* ── Keyboard Focus ───────────────────────────────────────────────────────── */
+
+window.bb-window button:focus-visible,
+window.bb-window dropdown > button:focus-visible,
+popover listview > row:focus-visible {
+    outline: 2px solid @bb_ember;
+    outline-offset: 1px;
+}
+
+button.bb-project-row:focus-visible,
+button.bb-card:focus-visible {
+    outline: 2px solid @bb_ember;
+    outline-offset: -2px;
+}

@@ -1,4 +1,4 @@
-use crate::bridge::{Bridge, BridgeError, Lane, Priority, Project, Task, TaskKind};
+use crate::bridge::{Bridge, BridgeError, Lane, Priority, Project, Task, TaskKind, TaskStatus};
 
 #[derive(Debug, Default)]
 pub struct BoardState {
@@ -102,18 +102,69 @@ pub fn normalize_optional_due_date(input: &str) -> Option<String> {
     }
 }
 
-pub fn task_badges(task: &Task) -> Vec<String> {
-    let mut badges = Vec::new();
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BadgeChip {
+    pub label: String,
+    pub css_class: &'static str,
+}
+
+pub fn lane_status_css_class(status: TaskStatus) -> &'static str {
+    match status {
+        TaskStatus::Backlog => "bb-status-backlog",
+        TaskStatus::Todo => "bb-status-todo",
+        TaskStatus::Doing => "bb-status-doing",
+        TaskStatus::Done => "bb-status-done",
+    }
+}
+
+pub fn priority_badge_css_class(priority: Priority) -> &'static str {
+    match priority {
+        Priority::Urgent => "bb-badge-urgent",
+        Priority::High => "bb-badge-high",
+        Priority::Medium | Priority::Low | Priority::NoPriority => "bb-badge-neutral",
+    }
+}
+
+pub fn kind_badge_css_class(kind: TaskKind) -> &'static str {
+    match kind {
+        TaskKind::Bug => "bb-badge-bug",
+        TaskKind::Feature | TaskKind::Improvement | TaskKind::Task => "bb-badge-neutral",
+    }
+}
+
+pub fn is_task_done(task: &Task) -> bool {
+    task.status == TaskStatus::Done || task.completed_at.is_some()
+}
+
+pub fn task_badge_chips(task: &Task) -> Vec<BadgeChip> {
+    let mut chips = Vec::new();
     if !task.priority.is_default() {
-        badges.push(task.priority.label().to_string());
+        chips.push(BadgeChip {
+            label: task.priority.label().to_string(),
+            css_class: priority_badge_css_class(task.priority),
+        });
     }
     if !task.kind.is_default() {
-        badges.push(task.kind.label().to_string());
+        chips.push(BadgeChip {
+            label: task.kind.label().to_string(),
+            css_class: kind_badge_css_class(task.kind),
+        });
     }
     if let Some(due) = task.due_date.as_deref().filter(|d| !d.is_empty()) {
-        badges.push(format!("Due {due}"));
+        chips.push(BadgeChip {
+            label: format!("Due {due}"),
+            css_class: "bb-badge-due",
+        });
     }
-    badges
+    chips
+}
+
+#[allow(dead_code)]
+pub fn task_badges(task: &Task) -> Vec<String> {
+    task_badge_chips(task)
+        .into_iter()
+        .map(|chip| chip.label)
+        .collect()
 }
 
 pub fn apply_task_edits(
@@ -153,7 +204,6 @@ pub fn save_task_changes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bridge::TaskStatus;
 
     fn sample_task(
         id: &str,
@@ -327,5 +377,106 @@ mod tests {
         let current = bridge.tasks(&project.id).unwrap();
         assert_eq!(current[0].lane_id, todo.id);
         assert!(current[0].completed_at.is_none());
+    }
+
+    #[test]
+    fn semantic_css_classes_cover_all_statuses_priorities_and_kinds() {
+        assert_eq!(lane_status_css_class(TaskStatus::Backlog), "bb-status-backlog");
+        assert_eq!(lane_status_css_class(TaskStatus::Todo), "bb-status-todo");
+        assert_eq!(lane_status_css_class(TaskStatus::Doing), "bb-status-doing");
+        assert_eq!(lane_status_css_class(TaskStatus::Done), "bb-status-done");
+
+        assert_eq!(priority_badge_css_class(Priority::Urgent), "bb-badge-urgent");
+        assert_eq!(priority_badge_css_class(Priority::High), "bb-badge-high");
+        assert_eq!(priority_badge_css_class(Priority::Medium), "bb-badge-neutral");
+        assert_eq!(priority_badge_css_class(Priority::Low), "bb-badge-neutral");
+        assert_eq!(priority_badge_css_class(Priority::NoPriority), "bb-badge-neutral");
+
+        assert_eq!(kind_badge_css_class(TaskKind::Bug), "bb-badge-bug");
+        assert_eq!(kind_badge_css_class(TaskKind::Feature), "bb-badge-neutral");
+        assert_eq!(kind_badge_css_class(TaskKind::Improvement), "bb-badge-neutral");
+        assert_eq!(kind_badge_css_class(TaskKind::Task), "bb-badge-neutral");
+    }
+
+    #[test]
+    fn task_badge_chips_assign_semantic_classes_and_skip_defaults() {
+        let plain = sample_task("t1", "l1", 1, Priority::NoPriority, TaskKind::Task, Some(""));
+        assert!(task_badge_chips(&plain).is_empty());
+
+        let urgent_bug = sample_task(
+            "t2",
+            "l1",
+            2,
+            Priority::Urgent,
+            TaskKind::Bug,
+            Some("2026-12-31"),
+        );
+        assert_eq!(
+            task_badge_chips(&urgent_bug),
+            vec![
+                BadgeChip {
+                    label: "Urgent".to_string(),
+                    css_class: "bb-badge-urgent",
+                },
+                BadgeChip {
+                    label: "Bug".to_string(),
+                    css_class: "bb-badge-bug",
+                },
+                BadgeChip {
+                    label: "Due 2026-12-31".to_string(),
+                    css_class: "bb-badge-due",
+                },
+            ]
+        );
+
+        let high_feature = sample_task("t3", "l1", 3, Priority::High, TaskKind::Feature, None);
+        assert_eq!(
+            task_badge_chips(&high_feature),
+            vec![
+                BadgeChip {
+                    label: "High".to_string(),
+                    css_class: "bb-badge-high",
+                },
+                BadgeChip {
+                    label: "Feature".to_string(),
+                    css_class: "bb-badge-neutral",
+                },
+            ]
+        );
+
+        let medium_improvement = sample_task(
+            "t4",
+            "l1",
+            4,
+            Priority::Medium,
+            TaskKind::Improvement,
+            None,
+        );
+        assert_eq!(
+            task_badge_chips(&medium_improvement),
+            vec![
+                BadgeChip {
+                    label: "Medium".to_string(),
+                    css_class: "bb-badge-neutral",
+                },
+                BadgeChip {
+                    label: "Improvement".to_string(),
+                    css_class: "bb-badge-neutral",
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn is_task_done_checks_status_and_completed_at() {
+        let mut task = sample_task("t1", "l1", 1, Priority::NoPriority, TaskKind::Task, None);
+        assert!(!is_task_done(&task));
+
+        task.status = TaskStatus::Done;
+        assert!(is_task_done(&task));
+
+        task.status = TaskStatus::Todo;
+        task.completed_at = Some(123456);
+        assert!(is_task_done(&task));
     }
 }
