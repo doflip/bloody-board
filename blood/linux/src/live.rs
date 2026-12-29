@@ -8,18 +8,49 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use futures_channel::oneshot;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 use gtk4 as gtk;
 
-use crate::bridge::{Bridge, BridgeError};
-use crate::state::format_bridge_error;
+use crate::bridge::{Bridge, BridgeError, FileId};
+use crate::draft::Gone;
+use crate::panel::Whereabouts;
+use crate::state::{BoardState, format_bridge_error};
 use crate::ui::App;
+use crate::waiting::Waiting;
 use crate::widgets;
+use crate::worker::Rounds;
 
 const POLL: Duration = Duration::from_secs(1);
 /// When a refresh has to wait for the person's hands.
 const POLL_AGAIN: Duration = Duration::from_millis(150);
+
+/// What a refresh reads.
+struct Read {
+    state: BoardState,
+    /// What happened to the open task, if it is not on that board.
+    gone: Option<(String, Gone)>,
+}
+
+impl Read {
+    fn new(
+        bridge: &Bridge,
+        project_id: Option<&str>,
+        open: Option<Whereabouts>,
+    ) -> Result<Option<Self>, BridgeError> {
+        let Some(state) = BoardState::read(bridge, project_id)? else {
+            return Ok(None);
+        };
+        let gone = open.filter(|open| !state.tasks.iter().any(|task| task.id == open.task_id));
+        let gone = gone.and_then(|open| {
+            let found = Gone::find(bridge, &open.task_id, &open.project_id, &open.project_name);
+            // If it is there after all, it has just come back, and the next refresh shows it.
+            Some((open.task_id, found.ok()?.unwrap_or(Gone::Deleted)))
+        });
+        Ok(Some(Self { state, gone }))
+    }
+}
 
 /// What the pointer does. A refresh waits while it is on its way to a click, so that the click
 /// lands on what the person saw.
@@ -27,7 +58,7 @@ const POLL_AGAIN: Duration = Duration::from_millis(150);
 struct Hands {
     pressed: Option<Instant>,
     moved: Option<Instant>,
-    /// Since when a refresh is waiting for the pointer to rest.
+    /// Since when a refresh is waiting for the pointer to rest. Nothing once it is shown.
     waiting: Option<Instant>,
 }
 
@@ -44,12 +75,7 @@ impl Hands {
         if within(self.pressed, Self::LONGEST_PRESS) {
             return true;
         }
-        let aiming = within(self.moved, Self::REST)
-            && now - *self.waiting.get_or_insert(now) < Self::PATIENCE;
-        if !aiming {
-            self.waiting = None;
-        }
-        aiming
+        within(self.moved, Self::REST) && now - *self.waiting.get_or_insert(now) < Self::PATIENCE
     }
 }
 
@@ -59,12 +85,12 @@ struct Health {
     failure: Option<String>,
     /// The person has closed the message about it.
     dismissed: bool,
-    /// The next look at the file, after one that blocked the window for long.
+    /// The next look at the file, after a refresh that was much work.
     not_before: Option<Instant>,
 }
 
 impl Health {
-    /// Pauses after a refresh that took `spent`, so that the window is free most of the time.
+    /// Pauses after a refresh that took `spent`, so that the app is idle most of the time.
     fn rest(&mut self, now: Instant, spent: Duration) {
         let pause = (spent * 5).min(Duration::from_secs(60));
         self.not_before = (pause > POLL).then(|| now + pause);
@@ -99,18 +125,16 @@ impl Health {
 pub struct Watch {
     hands: RefCell<Hands>,
     health: RefCell<Health>,
-    /// The file that was opened, by device and inode.
-    file: Cell<Option<(u64, u64)>>,
+    /// The file that was opened.
+    file: Cell<Option<FileId>>,
     asked_again: Cell<bool>,
+    looking: Cell<bool>,
+    refreshes: Rounds,
+    /// The project to show from the next refresh on, if it is another one than now.
+    wanted: RefCell<Option<String>>,
 }
 
 impl Watch {
-    pub fn new(bridge: &Result<Bridge, BridgeError>) -> Self {
-        let watch = Self::default();
-        watch.file.set(bridge.as_ref().ok().and_then(Bridge::file));
-        watch
-    }
-
     /// The message that the error banner goes back to when nothing else is wrong.
     pub fn standing_failure(&self) -> Option<String> {
         self.health.borrow().standing().cloned()
@@ -118,6 +142,14 @@ impl Watch {
 
     pub fn dismiss_failure(&self) {
         self.health.borrow_mut().dismissed = true;
+    }
+
+    pub fn wants_no_project(&self) -> bool {
+        self.wanted.borrow().is_none()
+    }
+
+    pub fn want_project(&self, id: &str) {
+        self.wanted.replace(Some(id.to_string()));
     }
 }
 
@@ -180,29 +212,40 @@ impl App {
         }
     }
 
-    /// Shows what other programs have changed since the last look, if anything.
+    /// Looks whether other programs have changed something, and shows it.
     fn poll(self: &Rc<Self>) {
-        let Ok(bridge) = &self.bridge else {
-            return;
-        };
-        let now = Instant::now();
-        let health = &self.watch.health;
-        if !health.borrow().may_look(now) {
-            return;
-        }
-        let shown = self.state.borrow().data_version;
-        // The core's version says nothing about a file that was moved away.
-        if bridge.data_version().is_ok_and(|version| version == shown)
-            && bridge.file() == self.watch.file.get()
-            && health.borrow().failure.is_none()
+        let watch = &self.watch;
+        if self.usable.get() != Some(true)
+            || !watch.health.borrow().may_look(Instant::now())
+            || watch.looking.replace(true)
         {
             return;
         }
-        if self.has_open_popover() || self.watch.hands.borrow_mut().busy(now) {
-            self.poll_again();
-            return;
-        }
-        self.refresh();
+        let app = Rc::clone(self);
+        glib::spawn_future_local(async move {
+            let look =
+                |bridge: &Bridge| Ok::<_, BridgeError>((bridge.data_version()?, bridge.file()));
+            let found = app.core.read(look).await;
+            let watch = &app.watch;
+            watch.looking.set(false);
+            let shown = app.state.borrow().data_version;
+            // The core's version says nothing about a file that was moved away.
+            if found.is_ok_and(|(version, file)| version == shown && file == watch.file.get())
+                && watch.health.borrow().failure.is_none()
+                && watch.wanted.borrow().is_none()
+            {
+                return;
+            }
+            if app.hands_are_busy() {
+                app.poll_again();
+            } else {
+                drop(app.ask_refresh(false));
+            }
+        });
+    }
+
+    fn hands_are_busy(&self) -> bool {
+        self.has_open_popover() || self.watch.hands.borrow_mut().busy(Instant::now())
     }
 
     /// Whether a menu, a list of choices, a calendar or a form is open over the page. What is behind
@@ -215,43 +258,143 @@ impl App {
                 .is_some_and(|popover| popover.is_mapped())
     }
 
-    /// Reads the data and shows it.
-    pub fn refresh(self: &Rc<Self>) {
-        let Some(bridge) = self.bridge_or_error() else {
-            return self.render();
-        };
-        let started = Instant::now();
-        let mut result = self.state.borrow_mut().refresh_from(bridge);
-        if result.is_ok() && self.go_back_to_project() {
-            result = self.state.borrow_mut().refresh_from(bridge);
-        }
-        let read = started.elapsed();
-        match result {
-            Ok(()) => {
-                let past = self.watch.health.borrow_mut().works();
-                if let Some(past) = past {
-                    self.withdraw_error(&past);
-                }
+    /// Opens the data file and shows the board for the first time.
+    pub async fn read_board(self: &Rc<Self>) {
+        let waiting = self.waiting_to_open("the board");
+        let opened = self.core.read(|bridge| Ok(bridge.file())).await;
+        match opened {
+            Ok(file) => {
+                self.watch.file.set(file);
+                // So that the first change does not have to wait for it.
+                let app = Rc::clone(self);
+                glib::spawn_future_local(async move {
+                    let _ = app.core.write(|_| Ok::<_, BridgeError>(())).await;
+                });
+                self.fill_empty_page(true);
+                self.usable.set(Some(true));
+                self.refreshed().await;
             }
             Err(err) => {
+                self.fill_empty_page(false);
+                self.usable.set(Some(false));
+                self.show_bridge_error(&err);
+                self.render();
+            }
+        }
+        drop(waiting);
+    }
+
+    /// Says in the header that something is being read, if that takes long.
+    fn waiting_to_open(self: &Rc<Self>, what: &str) -> Waiting {
+        let app = Rc::clone(self);
+        Waiting::new(&format!("Opening {what}"), move |words| {
+            app.opening.replace(words.to_string());
+            app.show_signs();
+        })
+    }
+
+    /// Reads the data and shows it, soon.
+    pub fn refresh(self: &Rc<Self>) {
+        drop(self.ask_refresh(true));
+    }
+
+    /// Reads the data and shows it. Afterwards the window shows at least what is stored now, unless
+    /// that failed or a menu is open.
+    pub async fn refreshed(self: &Rc<Self>) {
+        let _ = self.ask_refresh(true).await;
+    }
+
+    /// `urgent`: the person has done something and waits for the result.
+    fn ask_refresh(self: &Rc<Self>, urgent: bool) -> oneshot::Receiver<()> {
+        let over = self.watch.refreshes.ask(urgent);
+        if self.watch.refreshes.begin() {
+            let app = Rc::clone(self);
+            glib::spawn_future_local(async move {
+                while let Some(round) = app.watch.refreshes.next() {
+                    app.read_and_show(round.urgent).await;
+                }
+            });
+        }
+        over
+    }
+
+    async fn read_and_show(self: &Rc<Self>, urgent: bool) {
+        let watch = &self.watch;
+        let started = Instant::now();
+        let read = loop {
+            let wanted = watch.wanted.borrow().clone();
+            let shown = self.state.borrow().selected_project_id.clone();
+            let open = self.panel.parts().map(|parts| parts.whereabouts());
+            let writes = self.core.writes();
+            let waiting = wanted
+                .as_ref()
+                .filter(|id| shown.as_ref() != Some(id))
+                .map(|_| self.waiting_to_open("the project"));
+            let project = wanted.clone().or(shown);
+            let read = move |bridge: &Bridge| Read::new(bridge, project.as_deref(), open);
+            let read = self.core.read(read).await;
+            drop(waiting);
+            // It must be newer than every change that is shown already, and of the right project.
+            if self.core.writes() != writes || *watch.wanted.borrow() != wanted {
+                continue;
+            }
+            if let Ok(Some(read)) = &read
+                && let Some(home) = self.project_to_go_back_to(&read.state)
+            {
+                watch.want_project(&home);
+                continue;
+            }
+            break read;
+        };
+        let spent = started.elapsed();
+        let read = match read {
+            Ok(Some(read)) => read,
+            // Still changing. What is shown stays, with its old version, so the next look tries again.
+            Ok(None) => return,
+            Err(err) => {
+                watch.wanted.take();
                 let message = format_bridge_error(&err);
-                let news = self.watch.health.borrow_mut().failed(message);
+                let news = watch.health.borrow_mut().failed(message);
                 if let Some(message) = news {
                     self.set_error(message);
                 }
+                return self.render();
             }
+        };
+        let switching = watch.wanted.borrow().is_some();
+        let must_wait = match urgent {
+            true => !switching && self.has_open_popover(),
+            false => self.hands_are_busy(),
+        };
+        if must_wait {
+            return self.poll_again();
         }
+
+        let begun = Instant::now();
+        watch.hands.borrow_mut().waiting = None;
+        let past = watch.health.borrow_mut().works();
+        if let Some(past) = past {
+            self.withdraw_error(&past);
+        }
+        let Read { state, gone } = read;
+        if watch.wanted.take().is_some() {
+            self.leave_task_of_another_project(&state);
+        }
+        self.panel.note_gone(gone);
+        self.state.borrow_mut().show(state);
         self.render();
-        let spent = started.elapsed();
-        let version = self.state.borrow().data_version;
+        watch.health.borrow_mut().rest(Instant::now(), spent);
         glib::g_debug!(
             "bloody-board",
-            "refresh to version {version}: read {read:?}, all {spent:?}"
+            "refresh to version {}: read {spent:?}, all {:?}, window {:?}",
+            self.state.borrow().data_version,
+            started.elapsed(),
+            begun.elapsed()
         );
-        self.watch.health.borrow_mut().rest(Instant::now(), spent);
     }
 
-    fn render(self: &Rc<Self>) {
+    /// Brings every part of the window in line with the state.
+    pub fn render(self: &Rc<Self>) {
         self.render_panel();
         self.render_header();
         self.render_sidebar();
@@ -280,6 +423,7 @@ mod tests {
         hands.moved = Some(start);
         assert!(hands.busy(start + 100 * MS));
         assert!(!hands.busy(start + 500 * MS));
+        hands.waiting = None;
 
         // A pointer that never rests gets its refresh too, and then a new wait begins.
         let mut waits = Vec::new();
@@ -287,6 +431,9 @@ mod tests {
             let now = start + tenth * 100 * MS;
             hands.moved = Some(now);
             if !hands.busy(now) {
+                // Also not while it is being read.
+                assert!(!hands.busy(now + 50 * MS));
+                hands.waiting = None;
                 waits.push(tenth);
             }
         }

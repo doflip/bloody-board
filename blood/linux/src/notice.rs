@@ -29,6 +29,8 @@ pub enum View {
     Gone(String),
     /// Something to know that needs no decision.
     Note(String),
+    /// Why the edits were not saved when the person was elsewhere.
+    NotSaved(String),
 }
 
 pub struct Notice {
@@ -272,6 +274,7 @@ impl Notice {
             }
             View::Gone(text) => ("No longer on the board", text.clone()),
             View::Note(text) => ("Changed elsewhere", text.clone()),
+            View::NotSaved(text) => ("Not saved", text.clone()),
         };
         self.word.set_text(word);
         self.text.set_text(&text);

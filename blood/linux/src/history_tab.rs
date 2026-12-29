@@ -8,7 +8,6 @@ use gtk::{accessible, glib};
 use gtk4 as gtk;
 
 use crate::bridge::Change;
-use crate::draft::Settled;
 use crate::history;
 use crate::icons::{self, Icon};
 use crate::panel::Parts;
@@ -26,6 +25,8 @@ pub struct HistoryList {
     older: gtk::Button,
     rows: RefCell<Vec<Row>>,
     shown: Cell<usize>,
+    /// Whether the last attempt to read it failed.
+    pub failed: Cell<bool>,
 }
 
 struct Row {
@@ -64,6 +65,7 @@ impl HistoryList {
             older,
             rows: RefCell::default(),
             shown: Cell::new(PAGE),
+            failed: Cell::new(false),
         }
     }
 
@@ -131,19 +133,17 @@ impl App {
 
     /// Reads and shows the history. An entry that is in the list already stays as it is, except
     /// for what its button offers.
-    pub fn update_history(self: &Rc<Self>, parts: &Parts) {
+    pub fn update_history(self: &Rc<Self>, parts: &Rc<Parts>) {
         let list = &parts.history;
-        let changes = match self.task_changes(parts) {
-            Ok(changes) => changes,
-            Err(err) => {
-                if list.rows.borrow().is_empty() {
-                    let hint = "It could not be read from the data file.";
-                    list.show_nothing("No history to show", hint);
-                }
-                self.show_bridge_error(&err);
-                return;
-            }
+        let Some((changes, true)) = self.task_changes(parts) else {
+            // It is being read.
+            return;
         };
+        if changes.is_empty() && list.failed.get() {
+            let hint = "It could not be read from the data file.";
+            list.show_nothing("No history to show", hint);
+            return;
+        }
         if changes.is_empty() {
             let hint = "Edits by you and by agents show up here, newest first.";
             list.show_nothing("No changes yet", hint);
@@ -226,24 +226,6 @@ impl App {
             change: change.clone(),
             offer: RefCell::new(None),
             restore,
-        }
-    }
-
-    fn restore_value(self: &Rc<Self>, change: &str, field: &str) {
-        let Some(bridge) = self.bridge_or_error() else {
-            return;
-        };
-        if let Err(err) = bridge.undo_change(change) {
-            self.show_bridge_error(&err);
-            return;
-        }
-        self.clear_error();
-        self.panel.settle(Settled::Field(field.to_string()));
-        self.refresh();
-        if let Some(parts) = self.panel.parts() {
-            // The new entry is at the top of the list, right below.
-            parts.focus_tab();
-            self.announce(&parts.content.borrow().now().sentence(field));
         }
     }
 }

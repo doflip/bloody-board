@@ -3,10 +3,11 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use gtk::glib;
 use gtk::prelude::*;
 use gtk4 as gtk;
 
-use crate::bridge::Project;
+use crate::bridge::{Bridge, Project};
 use crate::icons::{self, Icon};
 use crate::state::switcher;
 use crate::ui::App;
@@ -28,7 +29,10 @@ pub struct Sidebar {
     new_project: gtk::MenuButton,
     name: gtk::Entry,
     key_preview: gtk::Label,
+    /// Set while the key for a name is being looked up.
+    asking_key: Cell<bool>,
     create: gtk::Button,
+    sign: gtk::Label,
 }
 
 impl Sidebar {
@@ -71,6 +75,8 @@ impl Sidebar {
         foot.append(&key_preview);
         foot.append(&create);
         form.append(&foot);
+        let sign = widgets::sign();
+        form.append(&sign);
         let new_project =
             widgets::popover_button(&icons::icon(Icon::Plus), "bb-icon-button", &form);
         new_project.set_direction(gtk::ArrowType::Up);
@@ -95,7 +101,9 @@ impl Sidebar {
             new_project,
             name,
             key_preview,
+            asking_key: Cell::new(false),
             create,
+            sign,
         }
     }
 }
@@ -139,7 +147,8 @@ impl App {
         let (projects, current) = (&state.projects, state.active_project_index());
         bar.new_task.set_sensitive(current.is_some());
         bar.here.set_visible(current.is_some());
-        bar.new_project.set_sensitive(self.bridge.is_ok());
+        bar.new_project
+            .set_sensitive(self.usable.get() == Some(true));
 
         let arrows = switcher::has_arrows(projects.len());
         let shows = (projects.clone(), current, bar.start.get());
@@ -255,43 +264,62 @@ impl App {
         self.open_project(&id);
     }
 
-    pub fn update_project_key_preview(&self) {
-        let name = self.sidebar.name.text();
-        let preview = &self.sidebar.key_preview;
-        if name.trim().is_empty() {
-            preview.set_text("Key: auto");
+    pub fn update_project_key_preview(self: &Rc<Self>) {
+        let bar = &self.sidebar;
+        if bar.name.text().trim().is_empty() {
+            bar.key_preview.set_text("Key: auto");
             return;
         }
-        match &self.bridge {
-            Ok(bridge) => match bridge.suggest_project_key(&name) {
-                Ok(key) => preview.set_text(&format!("Key: {key}")),
-                Err(_) => preview.set_text("Key: —"),
-            },
-            Err(_) => preview.set_text("Key: unavailable"),
+        if bar.asking_key.replace(true) {
+            return;
         }
+        let app = Rc::clone(self);
+        glib::spawn_future_local(async move {
+            let bar = &app.sidebar;
+            loop {
+                let name = bar.name.text().to_string();
+                let sent = name.clone();
+                let key = app.core.read(move |b| b.suggest_project_key(&sent)).await;
+                if bar.name.text() == name {
+                    let shown = match key {
+                        _ if name.trim().is_empty() => "Key: auto".to_string(),
+                        Ok(key) => format!("Key: {key}"),
+                        Err(_) => "Key: —".to_string(),
+                    };
+                    bar.key_preview.set_text(&shown);
+                    break;
+                }
+            }
+            bar.asking_key.set(false);
+        });
     }
 
     fn handle_create_project(self: &Rc<Self>) {
-        let Some(bridge) = self.bridge_or_error() else {
-            return;
-        };
-        match bridge.create_project(&self.sidebar.name.text(), None) {
-            Ok(project) => {
-                self.sidebar.name.set_text("");
-                self.sidebar.new_project.popdown();
-                self.leave_task();
-                self.state.borrow_mut().selected_project_id = Some(project.id);
-                self.clear_error();
-                self.refresh();
-                let index = self.state.borrow().active_project_index();
-                if let Some(index) = index {
-                    let count = self.state.borrow().projects.len();
-                    let start = &self.sidebar.start;
-                    start.set(switcher::reveal(count, start.get(), index));
-                    self.render_sidebar();
-                }
+        let app = Rc::clone(self);
+        glib::spawn_future_local(async move {
+            let bar = &app.sidebar;
+            let form = (&bar.name, &bar.new_project, &bar.sign);
+            let create = |b: &Bridge, name: &str| b.create_project(name, None);
+            let Some((project, waited)) = app.create_named("New project", form, create).await
+            else {
+                return;
+            };
+            if !waited {
+                // The person has gone on with something else.
+                return app.refresh();
             }
-            Err(err) => self.show_bridge_error(&err),
-        }
+            app.leave_task();
+            app.watch.want_project(&project.id);
+            app.refreshed().await;
+            let (index, count) = {
+                let state = app.state.borrow();
+                (state.active_project_index(), state.projects.len())
+            };
+            if let Some(index) = index {
+                bar.start
+                    .set(switcher::reveal(count, bar.start.get(), index));
+                app.render_sidebar();
+            }
+        });
     }
 }

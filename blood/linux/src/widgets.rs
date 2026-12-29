@@ -118,6 +118,14 @@ pub fn paragraph(text: &str, class: &str) -> gtk::Label {
     label
 }
 
+/// A line that says what the window waits for. It is only there while it says something.
+pub fn sign() -> gtk::Label {
+    let sign = paragraph("", "bb-sign");
+    sign.set_max_width_chars(40);
+    sign.set_visible(false);
+    sign
+}
+
 /// Text that wraps to the width of the panel and never asks for more.
 pub fn wrapped(text: &str, class: &str) -> gtk::Label {
     let text = paragraph(text, class);

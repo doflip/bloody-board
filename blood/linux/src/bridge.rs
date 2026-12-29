@@ -1,11 +1,18 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::ffi::{CStr, CString, c_char};
 use std::fmt;
 use std::os::unix::fs::MetadataExt;
 use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const EXPECTED_ABI_VERSION: u32 = 1;
+
+/// What the person has to know when the core has stopped in the middle of something.
+pub const STOPPED: &str = "Bloody Board can't use the data file any more. What you typed is still in the \
+     window: copy it, start Bloody Board again, and check whether your last change was saved.";
 
 enum BloodStore {}
 
@@ -263,9 +270,22 @@ impl fmt::Display for BridgeError {
 
 impl std::error::Error for BridgeError {}
 
+/// The device and inode of a file.
+pub type FileId = (u64, u64);
+
+/// The file that `location` leads to now.
+pub fn file_at(location: &str) -> Option<FileId> {
+    let found = std::fs::metadata(location).ok()?;
+    Some((found.dev(), found.ino()))
+}
+
+/// One open core. It stays on the thread that opened it, because what the core says about a trap
+/// belongs to the thread of the call.
 pub struct Bridge {
     handle: *mut BloodStore,
     location: String,
+    lost: Cell<bool>,
+    stop: Arc<AtomicBool>,
 }
 
 impl Bridge {
@@ -301,13 +321,25 @@ impl Bridge {
         Ok(Self {
             handle,
             location: location.to_string(),
+            lost: Cell::new(false),
+            stop: Arc::default(),
         })
     }
 
-    /// The device and inode of the file that the location leads to now.
-    pub fn file(&self) -> Option<(u64, u64)> {
-        let found = std::fs::metadata(&self.location).ok()?;
-        Some((found.dev(), found.ino()))
+    /// The file that the location leads to now.
+    pub fn file(&self) -> Option<FileId> {
+        file_at(&self.location)
+    }
+
+    /// Once `stop` is set, further calls fail at once.
+    pub fn stop_with(&mut self, stop: Arc<AtomicBool>) {
+        self.stop = stop;
+    }
+
+    /// Whether a call ended without an answer. The core has given up the store then, and every later
+    /// call would fail.
+    pub fn is_lost(&self) -> bool {
+        self.lost.get()
     }
 
     pub fn call_raw(&self, method: &str, arguments: Option<&str>) -> Result<String, String> {
@@ -320,16 +352,16 @@ impl Bridge {
         let arguments_ptr = arguments
             .as_ref()
             .map_or(ptr::null(), |value| value.as_ptr());
-        let answer =
-            unsafe { bloody_board_core_call(self.handle, method.as_ptr(), arguments_ptr) };
+        let answer = unsafe { bloody_board_core_call(self.handle, method.as_ptr(), arguments_ptr) };
         if answer.is_null() {
+            self.lost.set(true);
             let trap = unsafe { blood_last_trap_code() };
             let message = if trap == 0 {
-                "The Blood core returned no response.".to_string()
+                "The Blood core returned no response".to_string()
             } else {
                 let detail = unsafe { blood_last_trap_msg() };
                 if detail.is_null() {
-                    format!("The Blood core trapped with code {trap}.")
+                    format!("The Blood core trapped with code {trap}")
                 } else {
                     format!(
                         "The Blood core trapped: {}",
@@ -355,9 +387,15 @@ impl Bridge {
         method: &str,
         arguments: Option<&A>,
     ) -> Result<R, BridgeError> {
+        if self.stop.load(Ordering::Relaxed) {
+            return Err(BridgeError::local("storage", "Bloody Board is closing."));
+        }
         let args_json = match arguments {
             Some(args) => Some(serde_json::to_string(args).map_err(|err| {
-                BridgeError::local("bad_call", format!("Failed to encode '{method}' args: {err}"))
+                BridgeError::local(
+                    "bad_call",
+                    format!("Failed to encode '{method}' args: {err}"),
+                )
             })?),
             None => None,
         };
@@ -366,6 +404,9 @@ impl Bridge {
             Err(text) => {
                 if let Some(envelope) = parse_error_envelope(&text) {
                     return Err(envelope);
+                }
+                if self.is_lost() {
+                    return Err(BridgeError::local("panic", format!("{text}. {STOPPED}")));
                 }
                 return Err(BridgeError::local("panic", text));
             }

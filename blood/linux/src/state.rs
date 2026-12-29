@@ -16,37 +16,52 @@ pub struct BoardState {
 }
 
 impl BoardState {
-    pub fn refresh_from(&mut self, bridge: &Bridge) -> Result<(), BridgeError> {
+    /// Reads a project's board, or the first project's if there is none with this id. Returns `None`
+    /// if other programs kept changing the data meanwhile.
+    pub fn read(bridge: &Bridge, project_id: Option<&str>) -> Result<Option<Self>, BridgeError> {
         // Every call reads for itself. When another program commits in between, the parts may not
         // fit together, and then they are read again.
         for _ in 0..3 {
             // Read first: if another program commits during the reads below, the next poll notices.
             let version = bridge.data_version()?;
-            let read = self.read(bridge, version);
+            let read = Self::read_once(bridge, project_id, version);
             let whole = match &read {
                 Ok(read) => read.is_coherent(),
                 Err(_) => false,
             };
             if whole || bridge.data_version()? == version {
-                // On an error everything stays as it is, also the message that is shown.
-                let read = read?;
-                *self = Self {
-                    error: self.error.take(),
-                    ..read
-                };
-                return Ok(());
+                return read.map(Some);
             }
         }
-        // Still changing. What is shown stays, with its old version, so the next poll tries again.
+        Ok(None)
+    }
+
+    /// Shows `read` from now on. The open task stays open if it is there.
+    pub fn show(&mut self, read: Self) {
+        let open = self.selected_task_id.take();
+        *self = Self {
+            selected_task_id: open.filter(|id| read.tasks.iter().any(|task| task.id == *id)),
+            error: self.error.take(),
+            ..read
+        };
+    }
+
+    #[cfg(test)]
+    pub fn refresh_from(&mut self, bridge: &Bridge) -> Result<(), BridgeError> {
+        if let Some(read) = Self::read(bridge, self.selected_project_id.as_deref())? {
+            self.show(read);
+        }
         Ok(())
     }
 
-    fn read(&self, bridge: &Bridge, data_version: u64) -> Result<Self, BridgeError> {
+    fn read_once(
+        bridge: &Bridge,
+        project_id: Option<&str>,
+        data_version: u64,
+    ) -> Result<Self, BridgeError> {
         let projects = bridge.projects(false)?;
-        let selected_project_id = match &self.selected_project_id {
-            Some(id) if projects.iter().any(|p| &p.id == id) => Some(id.clone()),
-            _ => projects.first().map(|p| p.id.clone()),
-        };
+        let wanted = projects.iter().find(|p| Some(p.id.as_str()) == project_id);
+        let selected_project_id = wanted.or(projects.first()).map(|p| p.id.clone());
 
         let (lanes, labels, modules, tasks) = match &selected_project_id {
             Some(id) => (
@@ -58,12 +73,6 @@ impl BoardState {
             None => Default::default(),
         };
 
-        let selected_task_id = self
-            .selected_task_id
-            .as_ref()
-            .filter(|id| tasks.iter().any(|t| &t.id == *id))
-            .cloned();
-
         Ok(Self {
             projects,
             selected_project_id,
@@ -71,7 +80,7 @@ impl BoardState {
             labels,
             modules,
             tasks,
-            selected_task_id,
+            selected_task_id: None,
             data_version,
             error: None,
         })
@@ -82,10 +91,17 @@ impl BoardState {
         self.tasks.iter().all(has_lane)
     }
 
-    /// Takes over a task that the core has just returned.
+    /// Takes over a task that the core has just stored. One that was moved went to the end of its
+    /// lane.
     pub fn adopt(&mut self, task: Task) {
-        if let Some(known) = self.tasks.iter_mut().find(|known| known.id == task.id) {
-            *known = task;
+        let Some(at) = self.tasks.iter().position(|known| known.id == task.id) else {
+            return;
+        };
+        if self.tasks[at].lane_id == task.lane_id {
+            self.tasks[at] = task;
+        } else {
+            self.tasks.remove(at);
+            self.tasks.push(task);
         }
     }
 
@@ -116,11 +132,7 @@ pub fn display_task_id(project_key: &str, number: i64) -> String {
     format!("{project_key}-{number}")
 }
 
-pub fn format_version_stamp(
-    app_version: &str,
-    abi_version: u32,
-    blood_build: &str,
-) -> String {
+pub fn format_version_stamp(app_version: &str, abi_version: u32, blood_build: &str) -> String {
     format!("bloody-board:{app_version} (abi {abi_version}) · blood:{blood_build}")
 }
 
@@ -154,9 +166,15 @@ pub enum Chip {
     /// The task has edits that are only in this window.
     Unsaved,
     Priority(Priority),
-    Label { name: String, color: String },
+    Label {
+        name: String,
+        color: String,
+    },
     Module(String),
-    Due { date: String, state: DueState },
+    Due {
+        date: String,
+        state: DueState,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

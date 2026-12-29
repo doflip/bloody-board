@@ -14,16 +14,21 @@ mod state;
 #[cfg(test)]
 mod store_tests;
 mod ui;
+mod waiting;
 mod widgets;
+mod worker;
 
+use std::cell::OnceCell;
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gtk::glib;
 use gtk::prelude::*;
 use gtk4 as gtk;
 
-use crate::bridge::{Bridge, BridgeError};
+use crate::bridge::BridgeError;
+use crate::worker::Core;
 
 /// The data file: `$BLOODY_BOARD_STORE` if it is set, else our own file in the user's data folder.
 /// Never empty, because the core takes an empty location to mean a store in memory.
@@ -33,7 +38,10 @@ fn store_location(chosen: Option<OsString>, data_dir: PathBuf) -> Result<String,
         _ => data_dir.join("bloody-board").join("store.db"),
     };
     path.into_os_string().into_string().map_err(|path| {
-        let message = format!("The data file path is not UTF-8: {}", path.to_string_lossy());
+        let message = format!(
+            "The data file path is not UTF-8: {}",
+            path.to_string_lossy()
+        );
         BridgeError::local("storage", message)
     })
 }
@@ -50,19 +58,24 @@ fn main() -> glib::ExitCode {
         .application_id("io.github.doflip.BloodyBoard.Skeleton")
         .build();
 
-    application.connect_activate(|application| {
+    // Only the process that shows the window opens the data file.
+    let core: Rc<OnceCell<Rc<Core>>> = Rc::default();
+    let opened = Rc::clone(&core);
+    application.connect_activate(move |application| {
         if let Some(window) = application.active_window() {
             window.present();
             return;
         }
-        let bridge = store_location(
-            std::env::var_os("BLOODY_BOARD_STORE"),
-            glib::user_data_dir(),
-        )
-        .and_then(|location| Bridge::open(&location));
-        let window = ui::build_window(application, bridge);
-        window.present();
+        let core = opened.get_or_init(|| {
+            let chosen = std::env::var_os("BLOODY_BOARD_STORE");
+            Rc::new(Core::start(store_location(chosen, glib::user_data_dir())))
+        });
+        ui::open_window(application, Rc::clone(core));
     });
 
-    application.run_with_args::<&str>(&[])
+    let code = application.run_with_args::<&str>(&[]);
+    if let Some(core) = core.get() {
+        core.finish();
+    }
+    code
 }

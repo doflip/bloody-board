@@ -494,14 +494,28 @@ separate follow-up interfaces. In particular, the GTK app does not claim tasks.
 
 - The Linux side checks `bloody_board_core_abi_version()` before making other calls. An
   unsupported version is reported rather than guessed at.
-- Calls are synchronous on the GTK main thread in the initial bridge. No GTK object crosses the
-  FFI boundary. A later asynchronous API requires an explicit thread-safety and cancellation
-  contract.
+- Calls are synchronous and may come from any thread. The app never makes one on the GTK main
+  thread, because a call can wait up to 5 seconds for another program's lock. Two worker threads
+  (`linux/src/worker.rs`) each open their own store handle, do their jobs in order and close it. One
+  only reads, the other one writes, so the board and the history can be read while a change waits.
+  A trap is reported by the thread that made the call, so the call and `blood_last_trap_msg` stay
+  together there.
+- The main thread hands over a job, which is a whole refresh or a whole save with its check, and
+  gets the answer as a future on its main loop. No GTK object crosses to a worker thread or the FFI
+  boundary.
+- A call can't be cancelled. When the app ends it waits for a write that has begun, and drops jobs
+  that have not. A write is never repeated by the app itself.
+- After a trap the store handle is unusable. The app does not open it again: it reports that the
+  last change may or may not be saved and asks for a restart. The lock of a transaction that trapped
+  stays held until the process ends.
 - After a successful mutation, Linux refreshes from core data. The core does not push widget updates:
   the app asks for `data_version` once a second and when its window becomes active, and reads again
   if the version moved. `data_version` does not notice that the file was moved away or replaced, so
   the app also compares the file's device and inode. A refresh waits while a menu or form is open or
   a click is under way.
+- Requests to refresh are merged: one runs and at most one waits. If a write was answered while the
+  board was being read, the read is thrown away and repeated, because it may be older than what the
+  window shows already.
 - Every read is its own transaction. The app asks for the version before the reads, and reads again
   if a commit came in between and the parts don't fit together.
 - The app saves a task with `update_task_checked`, with the values that the edit started from as

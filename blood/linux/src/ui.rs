@@ -2,27 +2,40 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
 
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 use gtk4 as gtk;
 
 use crate::board::Board;
-use crate::bridge::{Bridge, BridgeError, Project, TaskStatus};
+use crate::bridge::{Bridge, BridgeError, EXPECTED_ABI_VERSION, Project, TaskStatus};
 use crate::icons::{self, Icon};
 use crate::live::Watch;
 use crate::panel::Panel;
 use crate::sidebar::Sidebar;
 use crate::state::{BoardState, format_bridge_error, format_project_header, format_version_stamp};
+use crate::waiting::{Changes, SignAt};
 use crate::widgets::{self, hbox, label, spacer, vbox};
+use crate::worker::Core;
 
 const APP_CSS: &str = include_str!("style.css");
 
 /// Below this width an open task takes the place of the sidebar.
 const NARROW: i32 = 1100;
 
+/// The window appears after this time even if the board has not been read yet.
+const FIRST_LOOK: Duration = Duration::from_millis(100);
+
 pub struct App {
-    pub bridge: Result<Bridge, BridgeError>,
+    pub core: Rc<Core>,
+    /// Whether the data file could be opened. Not known at first.
+    pub usable: Cell<Option<bool>>,
+    pub changes: Changes,
+    /// Says what the window waits for when there is no better place for it.
+    pub header_sign: gtk::Label,
+    /// What is said there about a project that is being opened.
+    pub opening: RefCell<String>,
     pub state: RefCell<BoardState>,
     pub window: gtk::ApplicationWindow,
     pub sidebar: Sidebar,
@@ -32,7 +45,8 @@ pub struct App {
     page: gtk::Box,
     header: Header,
     error: ErrorBanner,
-    kept: KeptBanner,
+    kept: TextBanner,
+    unsent: TextBanner,
     /// Set while the question about unsaved text is open.
     pub closing: Cell<bool>,
     empty: gtk::Box,
@@ -54,6 +68,7 @@ struct Header {
     lane_name: gtk::Entry,
     lane_status: gtk::DropDown,
     create_lane: gtk::Button,
+    lane_sign: gtk::Label,
 }
 
 struct ErrorBanner {
@@ -63,7 +78,7 @@ struct ErrorBanner {
 }
 
 impl Header {
-    fn new() -> Self {
+    fn new(sign: &gtk::Label) -> Self {
         // The menu of the project, and in its place the form for a lane once that is chosen.
         let menu_page = vbox(0);
         let add_lane = gtk::Button::new();
@@ -76,7 +91,8 @@ impl Header {
         let about = vbox(2);
         about.add_css_class("bb-about");
         about.append(&label("Bloody Board", "bb-section"));
-        let abi = Bridge::abi_version();
+        // A core with another version is not opened.
+        let abi = EXPECTED_ABI_VERSION;
         let stamp = format_version_stamp(env!("BLOODY_BOARD_VERSION"), abi, env!("BLOOD_BUILD"));
         let data_version = widgets::paragraph("", "bb-version");
         for line in stamp.split(" · ") {
@@ -99,6 +115,8 @@ impl Header {
         foot.append(&lane_status);
         foot.append(&create_lane);
         lane_form.append(&foot);
+        let lane_sign = widgets::sign();
+        lane_form.append(&lane_sign);
 
         let menu_pages = gtk::Stack::new();
         menu_pages.set_vhomogeneous(false);
@@ -120,6 +138,7 @@ impl Header {
         page.append(&label("Work items", "bb-page-name"));
         root.append(&page);
         root.append(&spacer());
+        root.append(sign);
         root.append(&menu);
         Self {
             root,
@@ -134,6 +153,7 @@ impl Header {
             lane_name,
             lane_status,
             create_lane,
+            lane_sign,
         }
     }
 }
@@ -163,15 +183,16 @@ impl ErrorBanner {
     }
 }
 
-/// Says that text which was typed into a task has no card any more, and leads to it.
-struct KeptBanner {
+/// Says that something typed is in no place where the person would see it, and what to do about it.
+struct TextBanner {
     root: gtk::Box,
     text: gtk::Label,
-    show: gtk::Button,
+    act: gtk::Button,
+    discard: gtk::Button,
 }
 
-impl KeptBanner {
-    fn new() -> Self {
+impl TextBanner {
+    fn new(act: &str) -> Self {
         let root = hbox(10);
         root.set_visible(false);
         root.add_css_class("bb-kept");
@@ -181,16 +202,23 @@ impl KeptBanner {
         let text = widgets::paragraph("", "bb-kept-text");
         text.set_hexpand(true);
         root.append(&text);
-        let show = widgets::text_button("Show my text", "bb-secondary");
-        root.append(&show);
-        Self { root, text, show }
+        text.set_selectable(true);
+        text.set_focusable(false);
+        let act = widgets::text_button(act, "bb-secondary");
+        root.append(&act);
+        let discard = widgets::text_button("Discard", "bb-secondary");
+        root.append(&discard);
+        Self {
+            root,
+            text,
+            act,
+            discard,
+        }
     }
 }
 
-pub fn build_window(
-    application: &gtk::Application,
-    bridge: Result<Bridge, BridgeError>,
-) -> gtk::ApplicationWindow {
+/// Builds the window and shows it as soon as there is something in it, or after a moment.
+pub fn open_window(application: &gtk::Application, core: Rc<Core>) {
     install_css();
 
     let window = gtk::ApplicationWindow::builder()
@@ -201,18 +229,25 @@ pub fn build_window(
         .build();
     window.add_css_class("bb-window");
 
+    let header_sign = widgets::sign();
+    header_sign.set_wrap(false);
     let app = Rc::new(App {
-        watch: Watch::new(&bridge),
-        bridge,
+        watch: Watch::default(),
+        core,
+        usable: Cell::new(None),
+        changes: Changes::default(),
+        opening: RefCell::default(),
         state: RefCell::new(BoardState::default()),
         window: window.clone(),
         sidebar: Sidebar::new(),
         board: Board::new(),
         panel: Panel::new(),
         page: vbox(0),
-        header: Header::new(),
+        header: Header::new(&header_sign),
+        header_sign,
         error: ErrorBanner::new(),
-        kept: KeptBanner::new(),
+        kept: TextBanner::new("Show my text"),
+        unsent: TextBanner::new("Try again"),
         closing: Cell::new(false),
         empty: vbox(10),
         narrow: Cell::new(false),
@@ -223,9 +258,9 @@ pub fn build_window(
     app.page.append(&app.board.toolbar);
     app.page.append(&app.error.root);
     app.page.append(&app.kept.root);
+    app.page.append(&app.unsent.root);
     app.page.append(&app.board.scroll);
     app.page.append(&app.empty);
-    app.fill_empty_page();
 
     let root = hbox(0);
     root.append(&app.sidebar.root);
@@ -241,11 +276,25 @@ pub fn build_window(
     app.watch_store();
     app.ask_before_closing();
 
-    app.refresh();
-    window
+    app.render_header();
+    let early = Rc::clone(&app);
+    glib::timeout_add_local_once(FIRST_LOOK, move || early.appear());
+    glib::spawn_future_local(app.open_board());
 }
 
 impl App {
+    async fn open_board(self: Rc<Self>) {
+        self.read_board().await;
+        self.appear();
+    }
+
+    /// Only once, because the person may be in another window by the second time.
+    fn appear(&self) {
+        if !self.window.is_visible() {
+            self.window.present();
+        }
+    }
+
     fn connect_header(self: &Rc<Self>) {
         let header = &self.header;
         let app = Rc::clone(self);
@@ -255,8 +304,17 @@ impl App {
         });
         let app = Rc::clone(self);
         self.kept
-            .show
+            .act
             .connect_clicked(move |_| app.show_gone_edits());
+        self.kept.discard.set_visible(false);
+        let app = Rc::clone(self);
+        self.unsent.act.connect_clicked(move |_| {
+            app.retry_unsent();
+        });
+        let app = Rc::clone(self);
+        self.unsent
+            .discard
+            .connect_clicked(move |_| app.discard_unsent());
         let app = Rc::clone(self);
         header.add_lane.connect_clicked(move |_| {
             app.header.menu_pages.set_visible_child_name("lane");
@@ -331,7 +389,10 @@ impl App {
         if self.panel.is_open() {
             classes.push("bb-beside-panel");
         }
-        self.page.set_css_classes(&classes);
+        if self.page.css_classes() != classes {
+            // Otherwise GTK would restyle every card on the board.
+            self.page.set_css_classes(&classes);
+        }
     }
 
     // Errors
@@ -368,14 +429,6 @@ impl App {
         self.error.root.set_visible(false);
     }
 
-    /// The core, or an error message if the data file could not be opened.
-    pub fn bridge_or_error(&self) -> Option<&Bridge> {
-        self.bridge
-            .as_ref()
-            .inspect_err(|err| self.show_bridge_error(err))
-            .ok()
-    }
-
     // Showing
 
     pub fn render_header(&self) {
@@ -386,7 +439,8 @@ impl App {
         header.add_lane.set_sensitive(project.is_some());
         self.board.toolbar.set_visible(project.is_some());
         self.board.scroll.set_visible(project.is_some());
-        self.empty.set_visible(project.is_none());
+        self.empty
+            .set_visible(project.is_none() && self.usable.get().is_some());
         let summary = format_project_header(project);
         header.name.set_tooltip_text(Some(&summary));
         if header.marked.borrow().as_ref() != project {
@@ -396,19 +450,21 @@ impl App {
             }
             header.marked.replace(project.cloned());
         }
-        let name = project.map_or("No project", |project| &project.name);
-        header.name.set_text(name);
+        header.name.set_text(match project {
+            Some(project) => &project.name,
+            None if self.usable.get().is_none() => "",
+            None => "No project",
+        });
     }
 
     /// The page when there is no project: a way to the first one, or none if the file can't be
     /// used at all.
-    fn fill_empty_page(self: &Rc<Self>) {
+    pub fn fill_empty_page(self: &Rc<Self>, usable: bool) {
         let empty = &self.empty;
         empty.add_css_class("bb-empty");
         empty.set_valign(gtk::Align::Center);
         empty.set_vexpand(true);
         empty.append(&icons::mark(40));
-        let usable = self.bridge.is_ok();
         let (title, hint) = if usable {
             (
                 "No projects yet",
@@ -434,11 +490,9 @@ impl App {
 
     // Opening things
 
+    /// The project that is shown stays until the other one has been read.
     pub fn open_project(self: &Rc<Self>, id: &str) {
-        if self.state.borrow().selected_project_id.as_deref() != Some(id) {
-            self.leave_task();
-            self.state.borrow_mut().selected_project_id = Some(id.to_string());
-        }
+        self.watch.want_project(id);
         self.clear_error();
         self.refresh();
     }
@@ -475,7 +529,7 @@ impl App {
         let gone: Vec<String> = edits
             .iter()
             .filter(|kept| kept.is_gone() && open.as_deref() != Some(kept.task_id()))
-            .map(|kept| kept.task_name())
+            .map(|kept| kept.content.task_name())
             .collect();
         self.kept.root.set_visible(!gone.is_empty());
         let text = match gone.as_slice() {
@@ -493,17 +547,32 @@ impl App {
         let edits = self.unsaved_edits();
         let open = self.panel.parts().map(|parts| parts.task_id());
         let next = edits
-            .iter()
+            .into_iter()
             .find(|kept| kept.is_gone() && open.as_deref() != Some(kept.task_id()));
         if let Some(kept) = next {
-            self.open_gone_task(kept.task_id());
+            let app = Rc::clone(self);
+            glib::spawn_future_local(async move { app.open_gone_task(&kept).await });
         }
     }
 
-    fn handle_create_lane(self: &Rc<Self>) {
-        let Some(bridge) = self.bridge_or_error() else {
+    /// The titles of work items that could not be created and are not in their form any more.
+    pub fn show_unsent_notice(&self) {
+        let unsent = self.board.unsent.borrow();
+        self.unsent.root.set_visible(!unsent.is_empty());
+        let Some(first) = unsent.first() else {
             return;
         };
+        let mut text = format!(
+            "“{}” was not created in “{}”.",
+            first.title, first.lane_name
+        );
+        if unsent.len() > 1 {
+            text.push_str(&format!(" {} more were not created.", unsent.len() - 1));
+        }
+        self.unsent.text.set_text(&text);
+    }
+
+    fn handle_create_lane(self: &Rc<Self>) {
         let Some(project_id) = self.state.borrow().selected_project_id.clone() else {
             return;
         };
@@ -512,14 +581,51 @@ impl App {
             .get(header.lane_status.selected() as usize)
             .copied()
             .unwrap_or(TaskStatus::Todo);
-        match bridge.create_lane(&project_id, &header.lane_name.text(), status) {
-            Ok(_) => {
-                header.lane_name.set_text("");
-                header.menu.popdown();
-                self.clear_error();
-                self.refresh();
+        let app = Rc::clone(self);
+        glib::spawn_future_local(async move {
+            let header = &app.header;
+            let form = (&header.lane_name, &header.menu, &header.lane_sign);
+            let create = move |b: &Bridge, name: &str| b.create_lane(&project_id, name, status);
+            if app.create_named("New lane", form, create).await.is_some() {
+                app.refresh();
             }
-            Err(err) => self.show_bridge_error(&err),
+        });
+    }
+
+    /// Has `job` create something with the name in a form, unless that is under way. The name stays
+    /// in the form until it is stored. Returns also whether the form was still open then.
+    pub async fn create_named<T: Send + 'static>(
+        self: &Rc<Self>,
+        what: &str,
+        (entry, button, sign): (&gtk::Entry, &gtk::MenuButton, &gtk::Label),
+        job: impl FnOnce(&Bridge, &str) -> Result<T, BridgeError> + Send + 'static,
+    ) -> Option<(T, bool)> {
+        if self.is_changing_at(sign) {
+            return None;
+        }
+        let name = entry.text().to_string();
+        let item = (what.to_string(), name.clone());
+        let underway = self.underway(Some(item), SignAt::Label(sign.clone()));
+        let sent = name.clone();
+        let made = underway.write("Creating", move |b| job(b, &sent)).await;
+        let open = button.popover().is_some_and(|popover| popover.is_mapped());
+        match made {
+            Ok(made) => {
+                if entry.text() == name {
+                    entry.set_text("");
+                    button.popdown();
+                }
+                Some((made, open))
+            }
+            Err(err) if open => {
+                self.show_bridge_error(&err);
+                None
+            }
+            Err(err) => {
+                let why = format_bridge_error(&err);
+                self.set_error(format!("“{name}” was not created. {why}"));
+                None
+            }
         }
     }
 }

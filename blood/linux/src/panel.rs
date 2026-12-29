@@ -2,13 +2,16 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Instant;
 
 use gtk::prelude::*;
 use gtk::{accessible, gdk, glib};
 use gtk4 as gtk;
 
-use crate::bridge::{BridgeError, Change, Label, Lane, Module, Priority, Project, Task, TaskKind};
-use crate::draft::{self, Draft, Edit, Field, Gone, NotSaved, Settled};
+use crate::bridge::{
+    Bridge, BridgeError, Change, Label, Lane, Module, Priority, Project, Task, TaskKind,
+};
+use crate::draft::{self, Draft, Edit, Field, Gone, NotSaved, Settled, list_fields};
 use crate::history::{self, Now};
 use crate::history_tab::{HistoryList, date_and_time};
 use crate::icons::{self, Icon};
@@ -17,6 +20,7 @@ use crate::state::{
     BoardState, Chip, display_task_id, format_bridge_error, label_chips, module_chip,
 };
 use crate::ui::App;
+use crate::waiting::{NOTICEABLE, SignAt, Underway, Waiting};
 use crate::widgets::{self, hbox, label, spacer, vbox};
 
 pub struct Panel {
@@ -24,8 +28,46 @@ pub struct Panel {
     parts: RefCell<Option<Rc<Parts>>>,
     /// The unsaved edits of tasks that are not open.
     kept: RefCell<Vec<Kept>>,
-    /// What the next look at the core does to text that is not saved.
-    settled: RefCell<Settled>,
+    /// What the core is doing to tasks.
+    requests: RefCell<Vec<Rc<Request>>>,
+    /// A task that the last refresh did not find on the board, and why.
+    gone: RefCell<Option<(String, Gone)>>,
+}
+
+/// Something that the core was asked to do with a task and has not answered yet.
+struct Request {
+    task_id: String,
+    /// The task's name at that time, for messages.
+    name: String,
+    what: What,
+    /// What the fields held.
+    sent: RefCell<Draft>,
+    /// The save that was asked for meanwhile.
+    next: RefCell<Option<Save>>,
+    /// Where the keyboard focus was, and when.
+    focus: Option<gtk::Widget>,
+    asked: Instant,
+}
+
+#[derive(PartialEq)]
+enum What {
+    Save,
+    Archive,
+    /// Takes back this change.
+    Undo(String),
+}
+
+struct Save {
+    edit: Edit,
+    /// The person has seen the values that this replaces, and chose their own.
+    keep_mine: bool,
+}
+
+/// Where a task is, or was when it was last seen.
+pub struct Whereabouts {
+    pub task_id: String,
+    pub project_id: String,
+    pub project_name: String,
 }
 
 /// The unsaved edits of a task, while the app runs.
@@ -34,6 +76,8 @@ pub struct Kept {
     /// The task and its project when they were last seen.
     pub content: Content,
     pub edit: Edit,
+    /// Why the last attempt to save them failed.
+    failure: Option<String>,
     /// The task is no longer on its board, or that board is gone.
     task_gone: bool,
     project_gone: bool,
@@ -52,14 +96,12 @@ impl Kept {
         &self.content.project.id
     }
 
-    /// `OB-7 Fix the crash`.
-    pub fn task_name(&self) -> String {
-        let Content { project, task, .. } = &self.content;
-        format!(
-            "{} {}",
-            display_task_id(&project.key, task.number),
-            task.title
-        )
+    fn whereabouts(&self) -> Whereabouts {
+        self.content.whereabouts()
+    }
+
+    pub fn failure(&self) -> Option<&str> {
+        self.failure.as_deref()
     }
 }
 
@@ -69,12 +111,16 @@ pub struct Parts {
     /// For each field the stored value that the edit started from.
     base: RefCell<Draft>,
     gone: RefCell<Option<Gone>>,
-    /// A sentence in the notice that needs no decision.
-    note: RefCell<Option<String>>,
+    /// What the notice shows when there is no conflict.
+    note: RefCell<Option<View>>,
+    /// Why the last attempt to save failed.
+    failure: RefCell<Option<String>>,
     /// Why nothing was saved although it was asked for, while there is a conflict.
     refusal: Cell<Option<&'static str>>,
     /// The task's history and the version of the data it was read at.
     changes: RefCell<Option<(u64, Rc<Vec<Change>>)>>,
+    /// Set while the history is being read, with what the foot says about it.
+    reading: RefCell<Option<String>>,
     /// Set while the fields are filled, which is no typing.
     filling: Cell<bool>,
     /// The fields with edits when the window last looked.
@@ -155,6 +201,28 @@ impl Content {
         Some(content)
     }
 
+    /// `OB-7 Fix the crash`.
+    pub fn task_name(&self) -> String {
+        let Content { project, task, .. } = self;
+        let id = display_task_id(&project.key, task.number);
+        format!("{id} {}", task.title)
+    }
+
+    fn whereabouts(&self) -> Whereabouts {
+        Whereabouts {
+            task_id: self.task.id.clone(),
+            project_id: self.project.id.clone(),
+            project_name: self.project.name.clone(),
+        }
+    }
+
+    fn take_over(&mut self, stored: &Task) {
+        self.task = Task {
+            sort_order: 0,
+            ..stored.clone()
+        };
+    }
+
     pub fn now(&self) -> Now<'_> {
         Now {
             task: &self.task,
@@ -187,7 +255,8 @@ impl Panel {
             root,
             parts: RefCell::default(),
             kept: RefCell::default(),
-            settled: RefCell::default(),
+            requests: RefCell::default(),
+            gone: RefCell::default(),
         }
     }
 
@@ -199,8 +268,34 @@ impl Panel {
         self.parts.borrow().clone()
     }
 
-    pub fn settle(&self, settled: Settled) {
-        self.settled.replace(settled);
+    fn open(&self, task_id: &str) -> Option<Rc<Parts>> {
+        self.parts().filter(|parts| parts.task_id() == task_id)
+    }
+
+    pub fn note_gone(&self, gone: Option<(String, Gone)>) {
+        self.gone.replace(gone);
+    }
+
+    /// The task's values that are being saved.
+    fn being_saved(&self, task_id: &str) -> Option<Draft> {
+        let requests = self.requests.borrow();
+        let mut requests = requests.iter();
+        let save = requests.find(|each| each.what == What::Save && each.task_id == task_id)?;
+        Some(save.sent.borrow().clone())
+    }
+
+    /// Whether every edit is being saved as it is now.
+    pub fn is_saving(&self, kept: &Kept) -> bool {
+        self.being_saved(kept.task_id()).as_ref() == Some(&kept.edit.draft)
+    }
+
+    /// Brings an edit of the task in line with what is stored now.
+    fn follow(&self, edit: &mut Edit, stored: &Task) {
+        match self.being_saved(&stored.id) {
+            // It may be stored already, although the answer is not here yet.
+            Some(sent) => edit.follow_sent(stored, &sent, &Settled::Nothing),
+            None => edit.follow(stored, &Settled::Nothing),
+        }
     }
 }
 
@@ -211,6 +306,10 @@ impl Parts {
 
     pub fn is_gone(&self) -> bool {
         self.gone.borrow().is_some()
+    }
+
+    pub fn whereabouts(&self) -> Whereabouts {
+        self.content.borrow().whereabouts()
     }
 
     /// What the fields hold now.
@@ -295,6 +394,7 @@ impl Parts {
         Kept {
             content: self.content.borrow().clone(),
             edit: self.edit(),
+            failure: self.failure.borrow().clone(),
             task_gone: self.is_gone(),
             project_gone: false,
         }
@@ -498,7 +598,6 @@ impl App {
     /// Shows the open task, or hides the panel when there is none.
     pub fn render_panel(self: &Rc<Self>) {
         self.follow_kept();
-        let settled = self.panel.settled.take();
         let before = self.panel.parts();
         if let Some(parts) = &before {
             // Until the person leaves it, the task is open, also if it was away for a while.
@@ -511,25 +610,32 @@ impl App {
         let content = Content::of(&self.state.borrow());
         match (before, content) {
             (Some(parts), Some(content)) if parts.task_id() == content.task.id => {
-                self.follow_task(&parts, content, &settled);
+                self.follow_task(&parts, content);
             }
             (_, Some(content)) => {
                 let mut kept = self.panel.kept.borrow_mut();
                 let at = kept
                     .iter()
                     .position(|k| k.content.task.id == content.task.id);
-                let edit = match at {
-                    Some(at) => kept.remove(at).edit,
-                    None => Edit::of(&content.task),
+                let (edit, failure) = match at.map(|at| kept.remove(at)) {
+                    Some(kept) => (kept.edit, kept.failure),
+                    None => (Edit::of(&content.task), None),
                 };
                 drop(kept);
-                self.build_panel(content, edit);
+                self.build_panel(content, edit, failure);
             }
             (Some(parts), None) => {
                 if parts.edit().unsaved().is_empty() {
                     self.close_panel();
                 } else {
-                    self.find_out_what_happened(&parts);
+                    let gone = self.panel.gone.borrow();
+                    let gone = gone.as_ref().filter(|(id, _)| *id == parts.task_id());
+                    match gone {
+                        Some((_, gone)) => drop(parts.gone.replace(Some(gone.clone()))),
+                        // It was opened while the board was being read.
+                        None if !parts.is_gone() => self.refresh(),
+                        None => (),
+                    }
                 }
             }
             (None, None) => self.close_panel(),
@@ -547,9 +653,9 @@ impl App {
     }
 
     /// Brings the open panel in line with the stored task.
-    fn follow_task(&self, parts: &Parts, content: Content, settled: &Settled) {
+    fn follow_task(&self, parts: &Parts, content: Content) {
         parts.gone.replace(None);
-        if *parts.content.borrow() == content && *settled == Settled::Nothing {
+        if *parts.content.borrow() == content {
             return;
         }
         let mut edit = parts.edit();
@@ -560,11 +666,11 @@ impl App {
                 .draft
                 .shown(Field::Status, &parts.content.borrow().lanes);
             let now = Draft::of(&content.task).shown(Field::Status, &content.lanes);
-            parts.note.replace(Some(format!(
+            parts.note.replace(Some(View::Note(format!(
                 "The lane “{before}” that you chose is gone. Status is “{now}” again."
-            )));
+            ))));
         }
-        edit.follow(&content.task, settled);
+        self.panel.follow(&mut edit, &content.task);
         let head = |content: &Content| {
             let task = &content.task;
             let chips = (
@@ -582,31 +688,22 @@ impl App {
         self.note_unsaved(parts);
     }
 
-    /// Keeps the panel of a task that is no longer on the board, because it has unsaved edits.
-    fn find_out_what_happened(&self, parts: &Parts) {
-        let content = parts.content.borrow();
-        let Content { task, project, .. } = &*content;
-        if let Ok(bridge) = &self.bridge
-            && let Ok(gone) = Gone::find(bridge, &task.id, &project.id, &project.name)
-        {
-            // If it is there after all, the board has not been read again yet.
-            parts.gone.replace(Some(gone.unwrap_or(Gone::Deleted)));
-        }
+    /// The open task's project, if it was away and is on this board's list again.
+    pub fn project_to_go_back_to(&self, read: &BoardState) -> Option<String> {
+        let parts = self.panel.parts().filter(|parts| parts.is_gone())?;
+        let id = parts.whereabouts().project_id;
+        let back = read.selected_project_id.as_ref() != Some(&id)
+            && self.watch.wants_no_project()
+            && read.projects.iter().any(|project| project.id == id);
+        back.then_some(id)
     }
 
-    /// If the open task's project was away and is back, the board returns to it.
-    pub fn go_back_to_project(&self) -> bool {
-        let Some(parts) = self.panel.parts().filter(|parts| parts.is_gone()) else {
-            return false;
-        };
-        let id = parts.content.borrow().project.id.clone();
-        let mut state = self.state.borrow_mut();
-        let back = state.selected_project_id.as_ref() != Some(&id)
-            && state.projects.iter().any(|project| project.id == id);
-        if back {
-            state.selected_project_id = Some(id);
+    /// Call it before the board of another project is shown.
+    pub fn leave_task_of_another_project(&self, read: &BoardState) {
+        let open = self.panel.parts().map(|parts| parts.whereabouts());
+        if open.is_some_and(|open| Some(&open.project_id) != read.selected_project_id.as_ref()) {
+            self.leave_task();
         }
-        back
     }
 
     // Edits of tasks that are not open
@@ -638,7 +735,7 @@ impl App {
             let stored = state.tasks.iter().find(|task| task.id == *id);
             (kept.task_gone, kept.project_gone) = (stored.is_none(), false);
             if let Some(stored) = stored {
-                kept.edit.follow(stored, &Settled::Nothing);
+                self.panel.follow(&mut kept.edit, stored);
             }
             !kept.edit.unsaved().is_empty()
         });
@@ -665,31 +762,43 @@ impl App {
             .collect()
     }
 
-    pub fn forget_edits(&self, task_id: &str) {
-        let mut kept = self.panel.kept.borrow_mut();
-        kept.retain(|kept| kept.content.task.id != task_id);
-    }
-
     /// Opens a task that is no longer on the board, to show what was typed into it.
-    pub fn open_gone_task(self: &Rc<Self>, task_id: &str) {
-        self.leave_task();
+    pub async fn open_gone_task(self: &Rc<Self>, kept: &Kept) {
+        let Whereabouts {
+            task_id,
+            project_id,
+            project_name,
+        } = kept.whereabouts();
+        let find = {
+            let task_id = task_id.clone();
+            move |bridge: &Bridge| Gone::find(bridge, &task_id, &project_id, &project_name)
+        };
+        let found = self.core.read(find).await;
         let mut kept = self.panel.kept.borrow_mut();
-        let Some(at) = kept.iter().position(|k| k.content.task.id == task_id) else {
+        let Some(at) = kept.iter().position(|k| k.task_id() == task_id) else {
             return;
         };
-        let Kept { content, edit, .. } = kept.remove(at);
+        let Kept {
+            content,
+            edit,
+            failure,
+            ..
+        } = kept.remove(at);
         drop(kept);
-        self.build_panel(content, edit);
+        self.leave_task();
+        self.build_panel(content, edit, failure);
         if let Some(parts) = self.panel.parts() {
-            parts.gone.replace(Some(Gone::Deleted));
+            // If it is there after all, the refresh opens it on its board.
+            let gone = found.ok().flatten().unwrap_or(Gone::Deleted);
+            parts.gone.replace(Some(gone));
         }
-        // This finds out what really happened to it.
+        self.render();
         self.refresh();
     }
 
     // The panel's widgets
 
-    fn build_panel(self: &Rc<Self>, content: Content, mut edit: Edit) {
+    fn build_panel(self: &Rc<Self>, content: Content, mut edit: Edit, failure: Option<String>) {
         let panel = &self.panel;
         widgets::clear(&panel.root);
         panel.root.set_visible(true);
@@ -779,8 +888,7 @@ impl App {
         let archive = widgets::text_button("Archive", "bb-secondary");
         archive.set_tooltip_text(Some("Take it off the board. It stays in the data file."));
         let app = Rc::clone(self);
-        let task_id = content.task.id.clone();
-        archive.connect_clicked(move |_| app.archive_task(&task_id));
+        archive.connect_clicked(move |_| app.archive_task());
         let unsaved_note = widgets::paragraph("", "bb-unsaved");
         unsaved_note.set_max_width_chars(1);
         unsaved_note.set_hexpand(true);
@@ -795,16 +903,16 @@ impl App {
         let app = Rc::clone(self);
         keys.connect_key_pressed(move |_, key, _, _| {
             if matches!(key, gdk::Key::Return | gdk::Key::KP_Enter) {
-                app.save_and_focus();
+                app.save_task();
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
         });
         title.add_controller(keys);
         let app = Rc::clone(self);
-        due.connect_activate(move |_| app.save_and_focus());
+        due.connect_activate(move |_| app.save_task());
         let app = Rc::clone(self);
-        save.connect_clicked(move |_| app.save_and_focus());
+        save.connect_clicked(move |_| app.save_task());
         let app = Rc::clone(self);
         pages.connect_visible_child_notify(move |_| app.show_tab());
 
@@ -833,15 +941,19 @@ impl App {
         let lost_lane = edit.drop_lost_lane(&content.lanes, &content.task);
         let note = lost_lane.then(|| {
             let now = stored.shown(Field::Status, &content.lanes);
-            format!("The lane that you chose is gone. Status is “{now}” again.")
+            View::Note(format!(
+                "The lane that you chose is gone. Status is “{now}” again."
+            ))
         });
-        edit.follow(&content.task, &Settled::Nothing);
+        self.panel.follow(&mut edit, &content.task);
         let parts = Rc::new(Parts {
             base: RefCell::new(stored),
             gone: RefCell::new(None),
-            note: RefCell::new(note),
+            note: RefCell::new(note.or(failure.clone().map(View::NotSaved))),
+            failure: RefCell::new(failure),
             refusal: Cell::new(None),
             changes: RefCell::new(None),
+            reading: RefCell::new(None),
             filling: Cell::new(false),
             unsaved: RefCell::new(edit.unsaved()),
             history,
@@ -888,23 +1000,36 @@ impl App {
         title.set_editable(!on_history);
         title.set_can_focus(!on_history);
         title.set_can_target(!on_history);
-        let (unsaved, gone) = (parts.unsaved(), parts.is_gone());
         parts.archive.set_visible(!on_history);
-        parts
-            .foot
-            .set_visible(!gone && (!on_history || !unsaved.is_empty()));
-        let names: Vec<String> = unsaved
-            .iter()
-            .map(|name| history::field_name(name))
-            .collect();
-        parts.unsaved_note.set_text(&if on_history {
-            format!("Not saved yet: {}", names.join(", "))
-        } else {
-            String::new()
-        });
+        self.show_signs();
         if on_history {
             self.update_history(&parts);
         }
+    }
+
+    /// The foot of the panel. `sign` is what it says about a change that takes long.
+    pub fn show_foot(&self, sign: &str) {
+        let Some(parts) = self.panel.parts() else {
+            return;
+        };
+        let (on_history, unsaved) = (parts.on_history(), parts.unsaved());
+        let reading = parts.reading.borrow();
+        let sign = match reading.as_deref() {
+            Some(reading) if sign.is_empty() && on_history => reading,
+            _ => sign,
+        };
+        let names = unsaved.iter().map(|name| history::field_name(name));
+        let names = names.collect::<Vec<_>>().join(", ");
+        parts.unsaved_note.set_text(&if !sign.is_empty() {
+            sign.to_string()
+        } else if on_history && !names.is_empty() {
+            format!("Not saved yet: {names}")
+        } else {
+            String::new()
+        });
+        parts.save.set_visible(!on_history || !names.is_empty());
+        let shown = !on_history || !names.is_empty() || !sign.is_empty();
+        parts.foot.set_visible(shown && !parts.is_gone());
     }
 
     // Editing
@@ -928,7 +1053,7 @@ impl App {
     }
 
     /// Shows a conflict as soon as there is one, and takes it away when the values are equal.
-    fn show_notice(&self) {
+    fn show_notice(self: &Rc<Self>) {
         let Some(parts) = self.panel.parts() else {
             return;
         };
@@ -942,7 +1067,7 @@ impl App {
         }
     }
 
-    fn notice_view(&self, parts: &Parts) -> Option<View> {
+    fn notice_view(self: &Rc<Self>, parts: &Rc<Parts>) -> Option<View> {
         if let Some(gone) = &*parts.gone.borrow() {
             return Some(View::Gone(gone.sentence()));
         }
@@ -950,10 +1075,10 @@ impl App {
         let conflicts = edit.conflicts(&content.task);
         if conflicts.is_empty() {
             parts.refusal.set(None);
-            return parts.note.borrow().clone().map(View::Note);
+            return parts.note.borrow().clone();
         }
-        // Without the history the names are missing, but not the values.
-        let changes = self.task_changes(parts).unwrap_or_default();
+        // Until the history has been read the names are missing, but not the values.
+        let changes = self.task_changes(parts).unwrap_or_default().0;
         let to_save = edit.over(&content.task).unsaved();
         let clashes = draft::clashes(&edit, &content.task, &content.lanes, &changes);
         Some(View::Conflict {
@@ -964,22 +1089,55 @@ impl App {
         })
     }
 
-    /// The history of the open task, read once for each version of the data.
-    pub fn task_changes(&self, parts: &Parts) -> Result<Rc<Vec<Change>>, BridgeError> {
+    /// The history of the open task as it was read last, and whether that was at the version that is
+    /// shown. If not, it is read now, and the panel changes again when it is there.
+    pub fn task_changes(self: &Rc<Self>, parts: &Rc<Parts>) -> Option<(Rc<Vec<Change>>, bool)> {
         let version = self.state.borrow().data_version;
-        if let Some((read_at, changes)) = &*parts.changes.borrow()
-            && *read_at == version
-        {
-            return Ok(Rc::clone(changes));
+        let changes = parts.changes.borrow().clone();
+        let current = matches!(&changes, Some((read_at, _)) if *read_at == version);
+        if !current && parts.reading.borrow().is_none() && self.usable.get() == Some(true) {
+            parts.reading.replace(Some(String::new()));
+            let (app, parts) = (Rc::clone(self), Rc::clone(parts));
+            glib::spawn_future_local(async move { app.read_history(&parts, version).await });
         }
-        let bridge = self.bridge.as_ref().map_err(Clone::clone)?;
-        let changes = Rc::new(bridge.task_history(&parts.task_id())?);
-        parts.changes.replace(Some((version, Rc::clone(&changes))));
-        Ok(changes)
+        changes.map(|(_, changes)| (changes, current))
+    }
+
+    async fn read_history(self: &Rc<Self>, parts: &Rc<Parts>, version: u64) {
+        let waiting = {
+            let (app, parts) = (Rc::clone(self), Rc::clone(parts));
+            Waiting::new("Reading the history", move |words| {
+                parts.reading.replace(Some(words.to_string()));
+                app.show_signs();
+            })
+        };
+        let id = parts.task_id();
+        let changes = self.core.read(move |bridge| bridge.task_history(&id)).await;
+        drop(waiting);
+        let failure = changes.as_ref().err().cloned();
+        // A failure counts as read too, or it would be tried again at once.
+        let changes = changes.map(Rc::new).unwrap_or_else(|_| {
+            let before = parts.changes.borrow().clone();
+            before.map(|(_, changes)| changes).unwrap_or_default()
+        });
+        parts.history.failed.set(failure.is_some());
+        parts.changes.replace(Some((version, changes)));
+        parts.reading.replace(None);
+        if self
+            .panel
+            .parts()
+            .is_some_and(|open| Rc::ptr_eq(&open, parts))
+        {
+            if let Some(err) = failure.filter(|_| parts.on_history()) {
+                self.show_bridge_error(&err);
+            }
+            self.show_tab();
+            self.show_notice();
+        }
     }
 
     /// Says in the notice why nothing was saved.
-    fn refuse(&self, parts: &Parts, why: &'static str) {
+    fn refuse(self: &Rc<Self>, parts: &Parts, why: &'static str) {
         parts.refusal.set(Some(why));
         self.show_notice();
         self.announce(why);
@@ -990,7 +1148,7 @@ impl App {
             .announce(text, gtk::AccessibleAnnouncementPriority::Medium);
     }
 
-    fn dismiss_note(&self) {
+    fn dismiss_note(self: &Rc<Self>) {
         if let Some(parts) = self.panel.parts() {
             parts.note.replace(None);
             self.show_notice();
@@ -1009,74 +1167,17 @@ impl App {
         }
     }
 
-    fn save_and_focus(self: &Rc<Self>) {
-        if self.save_task() {
-            self.focus_foot();
-        }
-    }
-
-    /// Saves the open task. Returns false if something is still unsaved, and shows why.
-    pub fn save_task(self: &Rc<Self>) -> bool {
-        let Some(parts) = self.panel.parts() else {
-            return true;
+    /// Saves the open task, or shows why that is not possible.
+    pub fn save_task(self: &Rc<Self>) {
+        let Some(parts) = self.panel.parts().filter(|parts| !parts.is_gone()) else {
+            return;
         };
-        if parts.is_gone() {
-            return false;
-        }
         let edit = parts.edit();
-        let conflicts = edit.conflicts(&parts.content.borrow().task);
-        if !conflicts.is_empty() {
-            self.refuse(
-                &parts,
-                "Nothing was saved. Choose “Keep mine” or “Use theirs” first.",
-            );
-            return false;
+        if !edit.conflicts(&parts.content.borrow().task).is_empty() {
+            let why = "Nothing was saved. Choose “Keep mine” or “Use theirs” first.";
+            return self.refuse(&parts, why);
         }
-        self.save_edit(&parts, &edit)
-    }
-
-    fn save_edit(self: &Rc<Self>, parts: &Parts, edit: &Edit) -> bool {
-        let Some(bridge) = self.bridge_or_error() else {
-            return false;
-        };
-        let refused = match draft::save(bridge, &parts.task_id(), edit) {
-            Ok(saved) => {
-                self.clear_error();
-                parts.note.replace(None);
-                self.state.borrow_mut().adopt(saved);
-                // Show the values as they were stored, even if nothing changed.
-                self.panel.settle(Settled::Everything);
-                self.refresh();
-                return true;
-            }
-            Err(refused) => refused,
-        };
-        // The panel stays as it is, so that the input can be corrected, or shows the conflict.
-        match refused {
-            NotSaved::Changed(now) => {
-                self.clear_error();
-                self.state.borrow_mut().adopt(*now);
-                self.refresh();
-                let Some(parts) = self.panel.parts().filter(|parts| !parts.is_gone()) else {
-                    return false;
-                };
-                if parts
-                    .edit()
-                    .conflicts(&parts.content.borrow().task)
-                    .is_empty()
-                {
-                    self.set_error("The task changed at the same moment. Save again.");
-                } else {
-                    self.refuse(&parts, "Nothing was saved.");
-                }
-            }
-            NotSaved::Failed(err) => {
-                let message = format_bridge_error(&err);
-                self.refresh();
-                self.set_error(message);
-            }
-        }
-        false
+        self.save(&parts.keep(), false);
     }
 
     /// Saves all edits of the open task over the stored values in the notice, but not over later
@@ -1087,13 +1188,237 @@ impl App {
         };
         if !parts.notice.was_seen() {
             let why = "Nothing was saved: the stored value has just changed again.";
-            self.refuse(&parts, why);
+            return self.refuse(&parts, why);
+        }
+        let mut mine = parts.keep();
+        mine.edit = mine.edit.over(&parts.content.borrow().task);
+        self.save(&mine, true);
+    }
+
+    /// Saves the edits of a task, also of one that is not open. While that is under way, a second
+    /// save of the same edits does nothing, and one of later edits waits for the first.
+    pub fn save(self: &Rc<Self>, kept: &Kept, keep_mine: bool) {
+        let edit = kept.edit.clone();
+        let requests = self.panel.requests.borrow();
+        let mut saves = requests.iter().filter(|each| each.what == What::Save);
+        if let Some(request) = saves.find(|each| each.task_id == kept.task_id()) {
+            let again = keep_mine || *request.sent.borrow() != edit.draft;
+            request
+                .next
+                .replace(again.then_some(Save { edit, keep_mine }));
             return;
         }
-        let edit = parts.edit().over(&parts.content.borrow().task);
-        if self.save_edit(&parts, &edit) {
-            self.focus_foot();
+        drop(requests);
+        if let Some(parts) = self.panel.open(kept.task_id())
+            && matches!(&*parts.note.borrow(), Some(View::NotSaved(_)))
+        {
+            parts.note.replace(None);
+            self.show_notice();
         }
+        let sent = edit.draft.clone();
+        let Some(request) = self.request(&kept.content, What::Save, sent) else {
+            return;
+        };
+        // Before anything else can run, so that closing the window waits for it.
+        let underway = self.underway(None, SignAt::Task(request.task_id.clone()));
+        let app = Rc::clone(self);
+        glib::spawn_future_local(async move {
+            let answer = app.save_until_done(&request, &underway, edit).await;
+            app.finish_save(&request, answer).await;
+        });
+    }
+
+    /// Registers a request, unless the same one is under way.
+    fn request(&self, content: &Content, what: What, sent: Draft) -> Option<Rc<Request>> {
+        let mut requests = self.panel.requests.borrow_mut();
+        let same = |each: &Rc<Request>| each.task_id == content.task.id && each.what == what;
+        if requests.iter().any(same) {
+            return None;
+        }
+        let request = Rc::new(Request {
+            task_id: content.task.id.clone(),
+            name: content.task_name(),
+            what,
+            sent: RefCell::new(sent),
+            next: RefCell::new(None),
+            focus: GtkWindowExt::focus(&self.window),
+            asked: Instant::now(),
+        });
+        requests.push(Rc::clone(&request));
+        Some(request)
+    }
+
+    fn request_over(&self, request: &Rc<Request>) {
+        let mut requests = self.panel.requests.borrow_mut();
+        requests.retain(|each| !Rc::ptr_eq(each, request));
+    }
+
+    /// Saves `edit`, and then what was asked to be saved meanwhile. Returns the last answer.
+    async fn save_until_done(
+        self: &Rc<Self>,
+        request: &Rc<Request>,
+        underway: &Underway,
+        mut edit: Edit,
+    ) -> Result<(), NotSaved> {
+        loop {
+            let sent = edit.draft.clone();
+            request.sent.replace(sent.clone());
+            let id = request.task_id.clone();
+            let job = move |bridge: &Bridge| draft::save(bridge, &id, &edit);
+            let answer = underway.write("Saving", job).await;
+            let next = request.next.take();
+            let (stored, settled) = match &answer {
+                Ok(stored) => (stored, Settled::Everything),
+                Err(NotSaved::Changed(stored)) => (&**stored, Settled::Nothing),
+                Err(NotSaved::Failed(_)) => {
+                    self.request_over(request);
+                    return answer.map(drop);
+                }
+            };
+            let next = next.and_then(|mut next| {
+                if next.keep_mine {
+                    return Some(next.edit);
+                }
+                next.edit.follow_sent(stored, &sent, &settled);
+                (answer.is_ok() && !next.edit.unsaved().is_empty()).then_some(next.edit)
+            });
+            if next.is_none() {
+                self.request_over(request);
+            }
+            self.take_over(request, stored, &sent, &settled);
+            match next {
+                Some(next) => edit = next,
+                None => return answer.map(drop),
+            }
+        }
+    }
+
+    /// Shows a task as the core has just returned it. `sent` is what its fields held when the core
+    /// was asked.
+    fn take_over(
+        self: &Rc<Self>,
+        request: &Request,
+        stored: &Task,
+        sent: &Draft,
+        settled: &Settled,
+    ) {
+        if stored.archived_at.is_some() {
+            // The next refresh shows it.
+            return;
+        }
+        let open = self.panel.open(&stored.id);
+        // The focus goes on only if the person has waited for this. After a while they may be about
+        // to type into the same field again.
+        let focus = GtkWindowExt::focus(&self.window);
+        let in_text = focus
+            .as_ref()
+            .is_some_and(|at| at.is::<gtk::Text>() || at.is::<gtk::TextView>());
+        let waited = open
+            .as_ref()
+            .is_some_and(|parts| parts.edit().draft == *sent)
+            && focus == request.focus
+            && (!in_text || request.asked.elapsed() < NOTICEABLE);
+        self.state.borrow_mut().adopt(stored.clone());
+        if let Some(parts) = &open {
+            let mut edit = parts.edit();
+            edit.follow_sent(stored, sent, settled);
+            let lanes = parts.content.borrow().lanes.clone();
+            parts.fill(edit, &lanes);
+            parts.content.borrow_mut().take_over(stored);
+            if *settled == Settled::Everything {
+                parts.note.replace(None);
+                parts.failure.replace(None);
+            }
+            self.note_unsaved(parts);
+        }
+        self.panel.kept.borrow_mut().retain_mut(|kept| {
+            if kept.task_id() == stored.id {
+                kept.edit.follow_sent(stored, sent, settled);
+                kept.content.take_over(stored);
+            }
+            !kept.edit.unsaved().is_empty()
+        });
+        self.render();
+        if waited {
+            match settled {
+                Settled::Nothing => (),
+                Settled::Field(_) => {
+                    // The new entry is at the top of the list, right below.
+                    if let Some(parts) = open {
+                        parts.focus_tab();
+                    }
+                }
+                Settled::Everything => self.focus_foot(),
+            }
+        }
+    }
+
+    async fn finish_save(self: &Rc<Self>, request: &Request, answer: Result<(), NotSaved>) {
+        match answer {
+            Ok(()) => self.refresh(),
+            Err(NotSaved::Failed(err)) => {
+                self.refresh();
+                self.not_done(request, "saved", &format_bridge_error(&err));
+            }
+            Err(NotSaved::Changed(_)) => {
+                // It may have been archived.
+                self.refreshed().await;
+                self.show_conflict(request);
+            }
+        }
+    }
+
+    /// Says why nothing was saved after another program has changed the task.
+    fn show_conflict(self: &Rc<Self>, request: &Request) {
+        if let Some(parts) = self.panel.open(&request.task_id) {
+            let conflicts = parts.edit().conflicts(&parts.content.borrow().task);
+            if parts.is_gone() {
+                // The notice says it.
+            } else if conflicts.is_empty() {
+                self.set_error("The task changed at the same moment. Save again.");
+            } else {
+                self.refuse(&parts, "Nothing was saved.");
+            }
+            return;
+        }
+        let kept = self.panel.kept.borrow();
+        let Some(kept) = kept.iter().find(|k| k.task_id() == request.task_id) else {
+            // It has no edits any more.
+            return;
+        };
+        if kept.is_gone() {
+            // The banner says it.
+            return;
+        }
+        let fields = kept.edit.conflicts(&kept.content.task);
+        let why = if fields.is_empty() {
+            "It changed at the same moment. Open it and save again.".to_string()
+        } else {
+            let fields = list_fields(&fields);
+            format!("Its {fields} changed elsewhere meanwhile. Open it to choose what to keep.")
+        };
+        let message = format!("{} was not saved. {why}", request.name);
+        self.set_error(message);
+    }
+
+    /// Shows an error, with the task's name if it is not open any more, and keeps it with the edits.
+    fn not_done(&self, request: &Request, done: &str, why: &str) {
+        let save = request.what == What::Save;
+        if let Some(parts) = self.panel.open(&request.task_id) {
+            if save {
+                parts.failure.replace(Some(why.to_string()));
+            }
+            self.set_error(why);
+            return;
+        }
+        if save {
+            for kept in self.panel.kept.borrow_mut().iter_mut() {
+                if kept.task_id() == request.task_id {
+                    kept.failure = Some(why.to_string());
+                }
+            }
+        }
+        self.set_error(format!("{} was not {done}. {why}", request.name));
     }
 
     fn use_theirs(self: &Rc<Self>) {
@@ -1125,18 +1450,68 @@ impl App {
         self.refresh();
     }
 
-    fn archive_task(self: &Rc<Self>, task_id: &str) {
-        let Some(bridge) = self.bridge_or_error() else {
+    fn archive_task(self: &Rc<Self>) {
+        let Some(parts) = self.panel.parts() else {
             return;
         };
-        match bridge.archive_task(task_id) {
-            Ok(_) => {
-                self.clear_error();
+        let sent = parts.edit().draft;
+        let request = self.request(&parts.content.borrow(), What::Archive, sent);
+        let Some(request) = request else {
+            return;
+        };
+        let item = (request.name.clone(), "Archive".to_string());
+        let underway = self.underway(Some(item), SignAt::Task(request.task_id.clone()));
+        let app = Rc::clone(self);
+        glib::spawn_future_local(async move {
+            let id = request.task_id.clone();
+            let archive = move |bridge: &Bridge| bridge.archive_task(&id);
+            let answer = underway.write("Archiving", archive).await;
+            app.request_over(&request);
+            match answer {
                 // Unsaved edits stay open.
-                self.refresh();
+                Ok(_) => app.refreshed().await,
+                Err(err) => app.not_done(&request, "archived", &format_bridge_error(&err)),
             }
-            Err(err) => self.show_bridge_error(&err),
-        }
+        });
+    }
+
+    /// Takes back a change from the open task's history.
+    pub fn restore_value(self: &Rc<Self>, change: &str, field: &str) {
+        let Some(parts) = self.panel.parts() else {
+            return;
+        };
+        let (change, field) = (change.to_string(), field.to_string());
+        let (what, sent) = (What::Undo(change.clone()), parts.edit().draft);
+        let request = self.request(&parts.content.borrow(), what, sent.clone());
+        let Some(request) = request else {
+            return;
+        };
+        let item = format!("Restore {}", history::field_name(&field));
+        let item = (request.name.clone(), item);
+        let underway = self.underway(Some(item), SignAt::Task(request.task_id.clone()));
+        let app = Rc::clone(self);
+        glib::spawn_future_local(async move {
+            let id = request.task_id.clone();
+            let undo = move |bridge: &Bridge| {
+                bridge.undo_change(&change)?;
+                // It is restored, whether it can be read or not.
+                Ok(bridge.task(&id).ok().flatten())
+            };
+            let answer: Result<_, BridgeError> = underway.write("Restoring", undo).await;
+            app.request_over(&request);
+            match answer {
+                Ok(stored) => {
+                    if let Some(stored) = stored {
+                        app.take_over(&request, &stored, &sent, &Settled::Field(field.clone()));
+                    }
+                    app.refreshed().await;
+                    if let Some(parts) = app.panel.open(&request.task_id) {
+                        app.announce(&parts.content.borrow().now().sentence(&field));
+                    }
+                }
+                Err(err) => app.not_done(&request, "restored", &format_bridge_error(&err)),
+            }
+        });
     }
 }
 
@@ -1150,7 +1525,6 @@ fn read_only(chips: &[crate::state::Chip]) -> gtk::Box {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bridge::Bridge;
 
     #[test]
     fn a_card_added_above_leaves_the_open_task_as_it_is() {

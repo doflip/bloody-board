@@ -201,6 +201,8 @@ button.bb-new-task:focus-visible { outline-offset: 0; }
   margin: 4px; padding: 10px; background-color: @card; border: 1px solid @edge; border-radius: 2px;
 }
 .bb-composer-note { font-size: 9pt; color: @warn; }
+/* What the window waits for */
+.bb-sign { font-size: 9pt; color: @dim; }
 
 /* Cards. The ring sits in the 4 px around the face. */
 button.bb-card { padding: 4px; border-radius: 2px; }

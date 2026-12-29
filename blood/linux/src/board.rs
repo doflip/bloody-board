@@ -8,10 +8,11 @@ use gtk::prelude::*;
 use gtk::{accessible, gdk, glib};
 use gtk4 as gtk;
 
-use crate::bridge::{Lane, Task, TaskStatus};
+use crate::bridge::{Bridge, Lane, Task, TaskStatus};
 use crate::icons::{self, Icon};
 use crate::state::{BoardState, CardView};
 use crate::ui::App;
+use crate::waiting::SignAt;
 use crate::widgets::{self, Anchor, hbox, label, spacer, vbox};
 
 const LANE_WIDTH: i32 = 303;
@@ -31,6 +32,8 @@ pub struct Board {
     /// The cards by the id of their task.
     cards: RefCell<HashMap<String, Card>>,
     composer: Composer,
+    /// Work items that could not be created and whose titles are in no form any more.
+    pub unsent: RefCell<Vec<NewTask>>,
     /// Set while a refresh gives the keyboard focus back, which must not scroll anything.
     keep_place: Cell<bool>,
 }
@@ -63,12 +66,23 @@ struct Card {
     view: RefCell<Option<CardView>>,
 }
 
+#[derive(Clone)]
+pub struct NewTask {
+    pub title: String,
+    lane_id: String,
+    pub lane_name: String,
+    at_top: bool,
+    /// Whether it comes from the toolbar's form, and not from the one inside a lane.
+    from_form: bool,
+}
+
 /// The form behind the toolbar's button, for a work item in any lane.
 struct TaskForm {
     button: gtk::MenuButton,
     title: gtk::Entry,
     lane: gtk::DropDown,
     create: gtk::Button,
+    sign: gtk::Label,
     /// The lanes to choose from, by id and name.
     lanes: RefCell<Vec<(String, String)>>,
     /// The lane that was chosen in a project that is not shown now.
@@ -82,6 +96,7 @@ struct Composer {
     /// Why it is in another lane than the one it was opened in.
     note: gtk::Label,
     title: gtk::Entry,
+    sign: gtk::Label,
     create: gtk::Button,
     cancel: gtk::Button,
     place: RefCell<Option<Place>>,
@@ -127,6 +142,7 @@ impl Board {
             columns: RefCell::new(Vec::new()),
             cards: RefCell::new(HashMap::new()),
             composer: Composer::new(),
+            unsent: RefCell::default(),
             keep_place: Cell::new(false),
         }
     }
@@ -144,11 +160,14 @@ impl TaskForm {
         foot.append(&lane);
         foot.append(&create);
         content.append(&foot);
+        let sign = widgets::sign();
+        content.append(&sign);
         Self {
             button: widgets::primary_popover_button("Add work item", &content),
             title,
             lane,
             create,
+            sign,
             lanes: RefCell::default(),
             chosen: RefCell::default(),
         }
@@ -168,12 +187,15 @@ impl Composer {
         let note = widgets::paragraph("", "bb-composer-note");
         note.set_visible(false);
         root.append(&note);
+        let sign = widgets::sign();
         root.append(&title);
         root.append(&foot);
+        root.append(&sign);
         Self {
             root,
             note,
             title,
+            sign,
             create,
             cancel,
             place: RefCell::new(None),
@@ -695,20 +717,21 @@ impl App {
         }
     }
 
-    fn submit_task_form(self: &Rc<Self>) {
-        if let Some(task) = self.create_from_form() {
-            self.board.form.button.popdown();
-            // The popover gives the focus back first.
-            let app = Rc::clone(self);
-            glib::idle_add_local_once(move || app.focus_card(&task.id));
-        }
-    }
-
-    pub fn create_from_form(self: &Rc<Self>) -> Option<Task> {
+    pub fn submit_task_form(self: &Rc<Self>) {
         let form = &self.board.form;
         let lane = form.lane.selected() as usize;
-        let lane_id = form.lanes.borrow().get(lane)?.0.clone();
-        self.handle_create_task(&lane_id, &form.title, false)
+        let Some((lane_id, lane_name)) = form.lanes.borrow().get(lane).cloned() else {
+            return;
+        };
+        let title = form.title.text().to_string();
+        form.title.set_text("");
+        self.create_task(NewTask {
+            title,
+            lane_id,
+            lane_name,
+            at_top: false,
+            from_form: true,
+        });
     }
 
     /// What is typed for new work items: in the form of the toolbar and in the one inside a lane.
@@ -721,6 +744,12 @@ impl App {
             String::new()
         };
         [form.title.text().trim().to_string(), composed]
+    }
+
+    /// The titles of work items that could not be created and are in no form any more.
+    pub fn unsent_titles(&self) -> Vec<String> {
+        let unsent = self.board.unsent.borrow();
+        unsent.iter().map(|new| new.title.clone()).collect()
     }
 
     fn open_composer(&self, lane_id: &str, at_top: bool) {
@@ -829,42 +858,127 @@ impl App {
         }
     }
 
-    fn submit_composer(self: &Rc<Self>) {
-        if self.create_from_composer().is_some() {
-            // Ready for the next one.
-            self.board.composer.title.grab_focus();
-        }
-    }
-
-    pub fn create_from_composer(self: &Rc<Self>) -> Option<Task> {
+    pub fn submit_composer(self: &Rc<Self>) {
         let composer = &self.board.composer;
-        let place = composer.place.borrow().clone()?;
-        let created = self.handle_create_task(&place.lane_id, &composer.title, place.at_top);
-        if created.is_some() {
-            composer.note.set_visible(false);
-        }
-        created
+        let Some(place) = composer.place.borrow().clone() else {
+            return;
+        };
+        let title = composer.title.text().to_string();
+        composer.title.set_text("");
+        self.create_task(NewTask {
+            title,
+            lane_id: place.lane_id,
+            lane_name: place.lane_name,
+            at_top: place.at_top,
+            from_form: false,
+        });
+        // Ready for the next one.
+        composer.title.grab_focus();
     }
 
-    fn handle_create_task(
-        self: &Rc<Self>,
-        lane_id: &str,
-        entry: &gtk::Entry,
-        at_top: bool,
-    ) -> Option<Task> {
-        let bridge = self.bridge_or_error()?;
-        match bridge.create_task(lane_id, &entry.text(), at_top) {
-            Ok(task) => {
-                entry.set_text("");
-                self.clear_error();
-                self.refresh();
-                Some(task)
-            }
-            Err(err) => {
-                self.show_bridge_error(&err);
-                None
-            }
+    fn entry_of(&self, new: &NewTask) -> (&gtk::Entry, &gtk::Label) {
+        let (form, composer) = (&self.board.form, &self.board.composer);
+        match new.from_form {
+            true => (&form.title, &form.sign),
+            false => (&composer.title, &composer.sign),
         }
+    }
+
+    /// Whether the form of a new work item is still there for the same lane.
+    fn is_in_place(&self, new: &NewTask) -> bool {
+        let (form, composer) = (&self.board.form, &self.board.composer);
+        if new.from_form {
+            let lanes = form.lanes.borrow();
+            let lane = lanes.get(form.lane.selected() as usize);
+            lane.is_some_and(|(id, _)| *id == new.lane_id)
+        } else {
+            let place = composer.place.borrow();
+            place.as_ref().is_some_and(|p| p.lane_id == new.lane_id)
+        }
+    }
+
+    /// Creates a work item. Its form has been emptied, so that the next title can be typed and a
+    /// second Return creates nothing. If it fails, the title comes back.
+    fn create_task(self: &Rc<Self>, new: NewTask) {
+        let (_, sign) = self.entry_of(&new);
+        if new.title.trim().is_empty() && self.is_changing_at(sign) {
+            return;
+        }
+        let item = ("New work item".to_string(), new.title.trim().to_string());
+        let underway = self.underway(Some(item), SignAt::Label(sign.clone()));
+        let app = Rc::clone(self);
+        glib::spawn_future_local(async move {
+            let (lane, title, at_top) = (new.lane_id.clone(), new.title.clone(), new.at_top);
+            let create = move |bridge: &Bridge| bridge.create_task(&lane, &title, at_top);
+            let doing = format!("Creating “{}”", new.title.trim());
+            match underway.write(&doing, create).await {
+                Ok(task) => app.task_created(&new, &task).await,
+                Err(err) => {
+                    app.take_title_back(new);
+                    app.show_bridge_error(&err);
+                }
+            }
+        });
+    }
+
+    async fn task_created(self: &Rc<Self>, new: &NewTask, task: &Task) {
+        let (form, composer) = (&self.board.form, &self.board.composer);
+        if !new.from_form {
+            if self.is_in_place(new) {
+                composer.note.set_visible(false);
+            }
+            return self.refreshed().await;
+        }
+        let popover = form.button.popover();
+        let waited = form.title.text().is_empty() && popover.is_some_and(|p| p.is_mapped());
+        if waited {
+            form.button.popdown();
+        }
+        self.refreshed().await;
+        // The popover has given the focus back to its button.
+        if waited
+            && form
+                .button
+                .focus_child()
+                .is_some_and(|child| child.has_focus())
+        {
+            self.focus_card(&task.id);
+        }
+    }
+
+    /// Puts the title of a work item that was not created back into its form, or into a banner if
+    /// something else is there by now.
+    fn take_title_back(&self, new: NewTask) {
+        let (entry, _) = self.entry_of(&new);
+        if entry.text().is_empty() && self.is_in_place(&new) {
+            entry.set_text(&new.title);
+            entry.set_position(-1);
+        } else if !new.title.trim().is_empty() {
+            self.board.unsent.borrow_mut().push(new);
+            self.show_unsent_notice();
+        }
+    }
+
+    fn take_unsent(&self) -> Option<NewTask> {
+        let mut unsent = self.board.unsent.borrow_mut();
+        let first = (!unsent.is_empty()).then(|| unsent.remove(0));
+        drop(unsent);
+        self.show_unsent_notice();
+        first
+    }
+
+    /// Returns false when there is none.
+    pub fn retry_unsent(self: &Rc<Self>) -> bool {
+        let unsent = self.take_unsent();
+        let found = unsent.is_some();
+        if let Some(new) = unsent {
+            self.create_task(new);
+        }
+        found
+    }
+
+    pub fn discard_unsent(&self) {
+        self.take_unsent();
     }
 }
 

@@ -1,31 +1,43 @@
 //! The question about unsaved text when the window is closed.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gtk::prelude::*;
 use gtk::{accessible, gdk, glib};
 use gtk4 as gtk;
 
-use crate::draft::{self, NotSaved, list_fields};
+use crate::draft::list_fields;
 use crate::icons::{self, Icon};
 use crate::panel::Kept;
-use crate::state::format_bridge_error;
 use crate::ui::App;
+use crate::waiting::{NOTICEABLE, Waiting, show_sign};
 use crate::widgets::{self, hbox, label, spacer, vbox};
 
 impl App {
     pub fn ask_before_closing(self: &Rc<Self>) {
         let app = Rc::clone(self);
         self.window.connect_close_request(move |_| {
-            let unsaved = app.unsaved_items();
-            if unsaved.is_empty() {
+            if app.unsaved_items().is_empty() && !app.is_changing() {
                 return glib::Propagation::Proceed;
             }
             if !app.closing.replace(true) {
-                app.show_question(&unsaved);
+                let app = Rc::clone(&app);
+                glib::spawn_future_local(async move { app.close_or_ask().await });
             }
             glib::Propagation::Stop
         });
+    }
+
+    async fn close_or_ask(self: &Rc<Self>) {
+        // What was saved a moment before is no reason for a question.
+        let _ = glib::future_with_timeout(NOTICEABLE, self.changes_over()).await;
+        let unsaved = self.unsaved_items();
+        if unsaved.is_empty() && !self.is_changing() {
+            self.window.destroy();
+        } else {
+            self.show_question(&unsaved);
+        }
     }
 
     /// What would be lost, one line each.
@@ -33,12 +45,23 @@ impl App {
         let edits = self.unsaved_edits();
         let edits = edits
             .iter()
-            .map(|kept| (kept.task_name(), list_fields(&kept.edit.unsaved())));
+            .map(|kept| (kept.content.task_name(), list_fields(&kept.edit.unsaved())));
         let titles = self.typed_titles().into_iter();
         let titles = titles.filter(|title| !title.is_empty());
+        let titles = titles.chain(self.unsent_titles());
         edits
             .chain(titles.map(|title| ("New work item".to_string(), title)))
+            .chain(self.changing_items())
             .collect()
+    }
+
+    /// Whether everything that would be lost is being saved right now.
+    fn is_saving_everything(&self) -> bool {
+        let edits = self.unsaved_edits();
+        self.is_changing()
+            && self.typed_titles().iter().all(String::is_empty)
+            && self.unsent_titles().is_empty()
+            && edits.iter().all(|kept| self.panel.is_saving(kept))
     }
 
     fn show_question(self: &Rc<Self>, unsaved: &[(String, String)]) {
@@ -82,6 +105,8 @@ impl App {
         foot.append(&cancel);
         foot.append(&save);
         content.append(&foot);
+        let sign = widgets::sign();
+        content.append(&sign);
         dialog.set_child(Some(&content));
 
         let names: Vec<&str> = unsaved.iter().map(|(name, _)| name.as_str()).collect();
@@ -114,12 +139,11 @@ impl App {
             app.window.destroy();
         });
         let (app, window) = (Rc::clone(self), dialog.downgrade());
+        let started = Cell::new(false);
         save.connect_clicked(move |_| {
-            if let Some(window) = window.upgrade() {
-                window.close();
-            }
-            if app.save_everything() {
-                app.window.destroy();
+            if let Some(window) = window.upgrade().filter(|_| !started.replace(true)) {
+                let (app, sign) = (Rc::clone(&app), sign.clone());
+                glib::spawn_future_local(async move { app.save_and_close(&window, sign).await });
             }
         });
         let app = Rc::clone(self);
@@ -129,71 +153,87 @@ impl App {
         });
         dialog.present();
         save.grab_focus();
+        if self.is_saving_everything() {
+            // That is what the person wants, so there is nothing to ask but to wait.
+            save.emit_clicked();
+        }
     }
 
-    /// Returns false if something could not be saved. Then the first such thing is open, with the
-    /// reason.
-    fn save_everything(self: &Rc<Self>) -> bool {
-        let [form, composer] = self.typed_titles();
-        let form_failed = !form.is_empty() && self.create_from_form().is_none();
-        let mut refusal = form_failed.then(|| self.state.borrow().error.clone());
-        if !composer.is_empty() && self.create_from_composer().is_none() && refusal.is_none() {
-            refusal = Some(self.state.borrow().error.clone());
+    async fn save_and_close(self: &Rc<Self>, question: &gtk::Window, sign: gtk::Label) {
+        let app = Rc::clone(self);
+        let waiting = Waiting::new("Saving", move |words| {
+            show_sign(&sign, words);
+            if !words.is_empty() {
+                app.announce(words);
+            }
+        });
+        self.save_everything();
+        self.changes_over().await;
+        drop(waiting);
+        if !question.is_visible() {
+            // Cancelled. What could not be saved has been reported.
+            return;
         }
+        question.close();
+        if self.unsaved_items().is_empty() && !self.is_changing() {
+            self.window.destroy();
+        } else {
+            self.show_first_unsaved().await;
+        }
+    }
 
+    fn save_everything(self: &Rc<Self>) {
+        let [form, composer] = self.typed_titles();
+        if !form.is_empty() {
+            self.submit_task_form();
+        }
+        if !composer.is_empty() {
+            self.submit_composer();
+        }
+        while self.retry_unsent() {}
         let open = self.panel.parts().map(|parts| parts.task_id());
-        let mut failed = false;
         for kept in self.unsaved_edits() {
-            let id = kept.task_id();
-            if open.as_deref() == Some(id) {
-                failed |= !self.save_task();
-                continue;
-            }
-            if kept.is_gone() {
+            if open.as_deref() == Some(kept.task_id()) {
+                self.save_task();
+            } else if !kept.is_gone() {
                 // The core would still save to a task in an archived project, out of sight.
-                if !failed {
-                    failed = true;
-                    self.open_kept(&kept);
-                }
-                continue;
-            }
-            let Some(bridge) = self.bridge_or_error() else {
-                return false;
-            };
-            match draft::save(bridge, id, &kept.edit) {
-                Ok(_) => self.forget_edits(id),
-                Err(refused) if !failed => {
-                    failed = true;
-                    self.open_kept(&kept);
-                    if let NotSaved::Failed(err) = refused {
-                        self.set_error(format_bridge_error(&err));
-                    }
-                }
-                Err(_) => (),
+                self.save(&kept, false);
             }
         }
-        if !failed && refusal.is_none() {
-            return true;
+    }
+
+    /// Opens the first thing that could not be saved, with the reason.
+    async fn show_first_unsaved(self: &Rc<Self>) {
+        let error = self.state.borrow().error.clone();
+        if let Some(kept) = self.unsaved_edits().first() {
+            if self
+                .panel
+                .parts()
+                .is_none_or(|open| open.task_id() != kept.task_id())
+            {
+                self.open_kept(kept).await;
+            }
+            if let Some(failure) = kept.failure() {
+                self.set_error(failure);
+            }
         }
-        // The cards of what was saved.
-        self.refresh();
-        if let Some(refusal) = refusal {
-            if form_failed {
+        if self.typed_titles().iter().any(|title| !title.is_empty()) {
+            if !self.typed_titles()[0].is_empty() {
                 self.open_task_form();
             }
-            if let Some(message) = refusal {
-                self.set_error(message);
+            if let Some(error) = error {
+                self.set_error(error);
             }
         }
-        false
     }
 
     /// Opens the task that these edits belong to, on its board or without one.
-    fn open_kept(self: &Rc<Self>, kept: &Kept) {
+    async fn open_kept(self: &Rc<Self>, kept: &Kept) {
         self.open_project(kept.project_id());
+        self.refreshed().await;
         let gone = |now: &Kept| now.task_id() == kept.task_id() && now.is_gone();
         if self.unsaved_edits().iter().any(gone) {
-            self.open_gone_task(kept.task_id());
+            self.open_gone_task(kept).await;
         } else {
             self.open_task(kept.task_id());
         }

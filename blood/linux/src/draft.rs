@@ -154,6 +154,16 @@ pub enum Settled {
     Everything,
 }
 
+impl Settled {
+    fn covers(&self, field: Field) -> bool {
+        match self {
+            Settled::Nothing => false,
+            Settled::Field(name) => name == field.name(),
+            Settled::Everything => true,
+        }
+    }
+}
+
 /// What a task's fields hold, and for each of them the stored value that the edit started from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Edit {
@@ -198,12 +208,7 @@ impl Edit {
     pub fn follow(&mut self, stored: &Task, settled: &Settled) {
         let stored = Draft::of(stored);
         for field in Field::ALL {
-            let settled = match settled {
-                Settled::Nothing => false,
-                Settled::Field(name) => name == field.name(),
-                Settled::Everything => true,
-            };
-            if settled || !self.touched(field) {
+            if settled.covers(field) || !self.touched(field) {
                 self.draft.take(field, &stored);
                 self.base.take(field, &stored);
             } else if self.draft.same(&stored, field) {
@@ -211,6 +216,23 @@ impl Edit {
                 self.base.take(field, &stored);
             }
         }
+    }
+
+    /// Like `follow`, when `sent` was handed to the core a while ago. What was typed since then is an
+    /// edit to the values that were sent, and it stays.
+    pub fn follow_sent(&mut self, stored: &Task, sent: &Draft, settled: &Settled) {
+        let now = Draft::of(stored);
+        for field in Field::ALL {
+            let typed_since = !self.draft.identical(sent, field);
+            if sent.same(&now, field) {
+                self.base.take(field, &now);
+            }
+            if settled.covers(field) && !typed_since {
+                self.draft.take(field, &now);
+                self.base.take(field, &now);
+            }
+        }
+        self.follow(stored, &Settled::Nothing);
     }
 
     /// The same edits, made to the values in `shown`. Saving them replaces those values, but still
@@ -766,6 +788,61 @@ mod tests {
         assert_eq!(edit.unsaved(), [Field::Notes]);
         edit.follow(&now, &Settled::Everything);
         assert_eq!(edit, Edit::of(&now));
+    }
+
+    #[test]
+    fn what_is_typed_while_a_save_waits_stays_and_is_no_conflict() {
+        let two = Two::new("meanwhile");
+        let start = Edit::of(&two.task);
+        let mut sent = start.clone();
+        sent.draft.title = " Mine ".to_string();
+        sent.draft.notes = "First".to_string();
+        let mut now = sent.clone();
+        now.draft.notes = "First and more".to_string();
+        now.draft.priority = Priority::High;
+        let saved = two.save(&sent).unwrap();
+
+        // The new values may be read before the answer to the save is there.
+        let mut early = now.clone();
+        early.follow_sent(&saved, &sent.draft, &Settled::Nothing);
+        assert!(early.conflicts(&saved).is_empty());
+        assert_eq!(early.unsaved(), [Field::Priority, Field::Notes]);
+        assert_eq!(early.draft.title, " Mine ");
+
+        for mut edit in [now.clone(), early] {
+            edit.follow_sent(&saved, &sent.draft, &Settled::Everything);
+            // As it was stored, because nobody types there.
+            assert_eq!(edit.draft.title, "Mine");
+            assert_eq!(edit.draft.notes, "First and more");
+            assert_eq!(edit.unsaved(), [Field::Priority, Field::Notes]);
+            let saved = two.save(&edit).unwrap();
+            assert_eq!(saved.notes, "First and more");
+            two.elsewhere(|task| task.notes = "First".to_string());
+            two.elsewhere(|task| task.priority = Priority::NoPriority);
+        }
+
+        // Another program was faster in a field that was typed into after the save.
+        let now_stored = two.elsewhere(|task| task.priority = Priority::Low);
+        now.follow_sent(&now_stored, &sent.draft, &Settled::Everything);
+        assert_eq!(now.conflicts(&now_stored), [Field::Priority]);
+        assert_eq!(now.unsaved(), [Field::Priority, Field::Notes]);
+    }
+
+    #[test]
+    fn a_restore_leaves_what_was_typed_after_it() {
+        let two = Two::new("restore-typed");
+        let sent = Edit::of(&two.task);
+        let mut typed = sent.clone();
+        typed.draft.title = "Typed since".to_string();
+        let restored = two.elsewhere(|task| task.title = "Older".to_string());
+        let title = Settled::Field("title".to_string());
+        typed.follow_sent(&restored, &sent.draft, &title);
+        assert_eq!(typed.draft.title, "Typed since");
+        assert_eq!(typed.conflicts(&restored), [Field::Title]);
+
+        let mut untouched = sent.clone();
+        untouched.follow_sent(&restored, &sent.draft, &title);
+        assert_eq!(untouched, Edit::of(&restored));
     }
 
     #[test]
