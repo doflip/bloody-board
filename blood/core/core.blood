@@ -10,7 +10,7 @@ priv extern service Text {
     fn release(text: std.ffi.CStr) = "free";
 }
 
-/// An opaque, generation-checked handle to one in-memory core. The hot token is never dereferenced.
+/// An opaque, generation-checked handle to one open core. The hot token is never dereferenced.
 @derive(Copy)
 @repr(transparent)
 pub struct BloodStore {
@@ -26,16 +26,44 @@ priv fn bridge_bad(message: str) -> Error {
 }
 
 priv fn bridge_unsupported(operation: str) -> Error {
-    bridge_error(.Unsupported, "${operation} is not supported by the in-memory MVP store.")
+    bridge_error(.Unsupported, "${operation} is not supported by this version of Bloody Board.")
 }
 
 priv fn empty_memory_state() -> MemoryState {
     MemoryState { snapshot: Snapshot.empty() }
 }
 
-/// The C handle owns a Shared reference in std.hot. Each call temporarily takes that reference,
-/// provides it to the existing domain operations, and puts it back. The small adapter layer is
-/// needed because Storage.Memory's provide scope itself is intentionally short-lived.
+/// What a C handle owns: the state behind one Storage adapter. The location given to open decides
+/// which. std.hot holds it between calls; each call takes it, provides the adapter to the domain
+/// operations, and puts it back.
+priv linear enum CoreStore {
+    Memory(std.sync.Shared<std.sync.Mutex<MemoryState>>),
+    File(std.sync.Shared<std.sync.Mutex<FileState>>),
+}
+
+/// An empty location means a store in memory. Any other is the path of a data file, which is created
+/// if it is missing.
+priv fn open_core_store(location: str) -> CoreStore needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    if location.is_empty() { return CoreStore.Memory(std.sync.Shared.new_mutex(empty_memory_state())) }
+    CoreStore.File(open_file_store(location)?)
+}
+
+priv fn close_core_store(move store: CoreStore) needs { std.sys.Fs } {
+    match move store {
+        .Memory(state) => std.sync.Shared.release_mutex<MemoryState>(move state),
+        .File(state) => close_file_store(move state),
+    }
+}
+
+priv fn call_core_store(store: CoreStore, method: str, args: CallArgs) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    match store {
+        .Memory(state) => provide { Storage.Bridge(state) } { dispatch(method, args)? },
+        .File(state) => provide { FileStorage(state) } { dispatch(method, args)? },
+    }
+}
+
+/// Storage.Memory for a state that outlives one provide scope.
 priv layer Storage.Bridge(state: std.sync.Shared<std.sync.Mutex<MemoryState>>): Storage {
     fn open(_location: str) -> StorageHandle fails { Error } {
         state.with_mutex { mut current =>
@@ -848,7 +876,7 @@ priv fn c_text(value: Option<std.ffi.CStr>) -> Result<Option<str>, Error> {
 
 @export("bloody_board_core_open")
 pub fn core_open(location: Option<std.ffi.CStr>, error: Option<std.ffi.MutPtr<std.ffi.CStr>>) -> Option<BloodStore> {
-    provide { std.mem.Arena, Text, std.Unsafe } {
+    provide { std.mem.Arena, Text, std.Unsafe, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         let location_text = match c_text(location) {
             .Ok(.Some(text)) => text,
             .Ok(.None) => {
@@ -860,28 +888,16 @@ pub fn core_open(location: Option<std.ffi.CStr>, error: Option<std.ffi.MutPtr<st
                 return .None
             },
         }
-        let state: std.sync.Shared<std.sync.Mutex<MemoryState>> =
-            std.sync.Shared.new_mutex(empty_memory_state())
-        let opened: Result<(), Error> = provide { Storage.Bridge(state) } {
-            match try Storage.open(location_text) {
-                .Ok(handle) => {
-                    Storage.close(move handle)
-                    .Ok(())
-                },
-                .Err(e) => .Err(e),
-            }
-        }
-        match opened {
+        match move (try open_core_store(location_text)) {
             .Err(e) => {
-                std.sync.Shared.release_mutex<MemoryState>(move state)
                 set_open_error(error, e.message)
                 .None
             },
-            .Ok(_) => match std.hot.try_box_new_shared(move state) {
+            .Ok(opened) => match move std.hot.try_box_new_shared(move opened) {
                 .Ok(raw) => .Some(BloodStore { raw }),
                 .Err(returned) => {
-                    std.sync.Shared.release_mutex<MemoryState>(move returned)
-                    set_open_error(error, "The in-memory store could not be allocated.")
+                    close_core_store(move returned)
+                    set_open_error(error, "The store could not be allocated.")
                     .None
                 },
             },
@@ -895,7 +911,7 @@ pub fn core_call(
     method: Option<std.ffi.CStr>,
     arguments_json: Option<std.ffi.CStr>,
 ) -> Option<std.ffi.CStr> {
-    provide { std.mem.Arena, Text } {
+    provide { std.mem.Arena, Text, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         let .Some(current) = store else { return call_bad("The store is not open.") }
         let method_text = match c_text(method) {
             .Ok(.Some(text)) => text,
@@ -911,18 +927,16 @@ pub fn core_call(
             .Ok(value) => value,
             .Err(e) => return call_error_value(e),
         }
-        let taken = std.hot.try_box_take<std.sync.Shared<std.sync.Mutex<MemoryState>>>(current.raw)
-        let .Some(state) = taken else { return call_bad("The store handle is invalid or closed.") }
-        let answer = provide { Storage.Bridge(state), std.sys.Clock.Live } {
-            match try dispatch(method_text, args) {
-                .Ok(value) => success_json(value),
-                .Err(e) => error_json(e),
-            }
+        let taken = std.hot.try_box_take<CoreStore>(current.raw)
+        let .Some(opened) = move taken else { return call_bad("The store handle is invalid or closed.") }
+        let answer = match try call_core_store(opened, method_text, args) {
+            .Ok(value) => success_json(value),
+            .Err(e) => error_json(e),
         }
-        match std.hot.try_box_put(current.raw, move state) {
+        match move std.hot.try_box_put(current.raw, move opened) {
             .None => owned_text(answer),
             .Some(returned) => {
-                std.sync.Shared.release_mutex<MemoryState>(move returned)
+                close_core_store(move returned)
                 call_bad("The store handle changed during the call.")
             },
         }
@@ -932,9 +946,8 @@ pub fn core_call(
 @export("bloody_board_core_close")
 pub fn core_close(store: Option<BloodStore>) {
     if store is .Some(current) {
-        let taken = std.hot.try_box_into_inner<std.sync.Shared<std.sync.Mutex<MemoryState>>>(current.raw)
-        match taken {
-            .Some(state) => std.sync.Shared.release_mutex<MemoryState>(move state),
+        match move std.hot.try_box_into_inner<CoreStore>(current.raw) {
+            .Some(opened) => provide { std.sys.SystemFs } { close_core_store(move opened) },
             .None => (),
         }
     }

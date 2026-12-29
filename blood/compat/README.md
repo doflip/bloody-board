@@ -31,7 +31,7 @@ store implementation.
 ## Domain-store compatibility coverage (BB-21)
 
 Core domain-store compatibility tests now live in `blood/core/compat_store_tests.blood` and run
-against isolated in-memory `Storage.Memory` layers via `import_json_at`/`import_json`,
+against isolated stores, in memory and in a data file, via `import_json_at`/`import_json`,
 `export_json_at`/`export_json`, and `export_project_json_at`/`export_project_json` (without
 selecting a production storage format and without changing the GTK FFI in `blood/core/core.blood`):
 
@@ -57,6 +57,6 @@ phases land (see `../docs/openboard-json-policy.md` Section 4 for details):
 - **BB-9 (history)**: storing/replacing `history` entries with store-local `seq` and filtering
   `history` on single-project export.
 - **BB-12 (links)**: storing/filtering `links` and `outside_links` on import and single-project export.
-- **Later cycle/pin/attachment/bundle phases**: storing `cycles`, `pins`, and `attachments` in
-  `Snapshot` (including store-only cycle resolution on merge, drop/clash/MIME-fill rules, and
-  portable bundle directory handling).
+- **Later cycle/pin/attachment/bundle phases**: exporting `cycles` (`Snapshot` stores them, without
+  operations), storing `pins` and `attachments`, drop/clash/MIME-fill rules, and portable bundle
+  directory handling.

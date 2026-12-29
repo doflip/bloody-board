@@ -1,11 +1,11 @@
 namespace bloody_board_core
 
-// BB-4's adapter is deliberately memory-only. The location passed to open is ignored: no file,
-// database, JSONL, or other persistent representation is opened or selected here.
+// The core operations, the Storage service they go through, and the memory adapter. The adapter in
+// this file ignores the location passed to open; sqlite_store.blood has the one that uses a file.
 //
-// Later-phase capabilities (persistence, history/restoration, claims, search, links/evidence,
-// cycles/pins/attachments, Git, and import/export) are not implemented by this file. The
-// unsupported operation below gives the bridge an explicit error instead of a false success.
+// Later-phase capabilities (history/restoration, claims, search, links/evidence,
+// cycles/pins/attachments and Git) are not implemented by this file. The unsupported operation below
+// gives the bridge an explicit error instead of a false success.
 
 @derive(Eq, Show)
 pub struct TaskSequence {
@@ -22,6 +22,7 @@ pub struct Snapshot {
     pub tasks: Vec<Task> = []
     pub labels: Vec<Label> = []
     pub modules: Vec<Module> = []
+    pub cycles: Vec<Cycle> = []
     pub sequences: Vec<TaskSequence> = []
     pub next_project_id: u64 = 1
     pub next_lane_id: u64 = 1
@@ -38,6 +39,7 @@ pub fn Snapshot.empty() -> Snapshot {
         tasks: [],
         labels: [],
         modules: [],
+        cycles: [],
         sequences: [],
         next_project_id: 1,
         next_lane_id: 1,
@@ -97,7 +99,7 @@ priv fn store_not_found(entity: str, id: str) -> Error {
 }
 
 priv fn store_unsupported(operation: str) -> Error {
-    store_error(.Unsupported, "${operation} is not supported by the in-memory MVP store.")
+    store_error(.Unsupported, "${operation} is not supported by this version of Bloody Board.")
 }
 
 /// Reports a later-phase capability without pretending that it succeeded.
@@ -737,8 +739,10 @@ priv fn find_task(snapshot: Snapshot, id: str) -> Option<Task> {
 }
 
 pub fn data_version() -> u64 needs { Storage } fails { Error } {
-    let snapshot = storage_snapshot()?
-    snapshot.data_version
+    let handle = Storage.open("")?
+    let version = try Storage.data_version(handle)
+    Storage.close(move handle)
+    version?
 }
 
 pub fn projects(include_archived: bool) -> Vec<Project> needs { Storage } fails { Error } {

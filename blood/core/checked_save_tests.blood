@@ -77,19 +77,19 @@ priv fn refused_kind(base: Task, edited: Task) -> ErrorKind needs { Storage } fa
 
 test "checked save refuses a same-field edit of every editable field" {
     for field in CHECKED_FIELDS {
-        provide { Storage.Memory, std.sys.Clock.Fixed } {
+        for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Fixed, TestHost } {
             let fixture = checked_fixture()?
             let base = fixture.task.clone()
             let _theirs = update_task(with_field(fixture, base, field, 1))?
             let conflict = refused_save(base, with_field(fixture, base, field, 0))?
             assert conflict.fields.len() == 1
             assert conflict.fields[0] == field
-        }
+        } }
     }
 }
 
 test "checked save lists every conflicting field in wire order" {
-    provide { Storage.Memory, std.sys.Clock.Fixed } {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Fixed, TestHost } {
         let fixture = checked_fixture()?
         let base = fixture.task.clone()
         let theirs = base.clone()
@@ -102,11 +102,11 @@ test "checked save lists every conflicting field in wire order" {
         let conflict = refused_save(base, mine)?
         assert conflict.fields.len() == CHECKED_FIELDS.len()
         for i in 0..CHECKED_FIELDS.len() { assert conflict.fields[i] == CHECKED_FIELDS[i] }
-    }
+    } }
 }
 
 test "checked save writes none of a batch that contains a conflict" {
-    provide { Storage.Memory, std.sys.Clock.Fixed } {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Fixed, TestHost } {
         let fixture = checked_fixture()?
         let base = fixture.task.clone()
         let _ = update_task(Task { title: "Theirs", ..base.clone() })?
@@ -116,11 +116,11 @@ test "checked save writes none of a batch that contains a conflict" {
         assert conflict.fields[0] == "title"
         assert stored_task(base.id)?.notes == ""
         assert data_version()? == version
-    }
+    } }
 }
 
 test "checked save merges unrelated edits and accepts convergence" {
-    provide { Storage.Memory, std.sys.Clock.Fixed } {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Fixed, TestHost } {
         let fixture = checked_fixture()?
         let base = fixture.task.clone()
         let theirs = update_task(Task { notes: "Theirs", ..base.clone() })?
@@ -137,11 +137,11 @@ test "checked save merges unrelated edits and accepts convergence" {
             assert converged == stored_task(base.id)?
             assert data_version()? == version
         }
-    }
+    } }
 }
 
 test "checked save compares titles and labels as stored" {
-    provide { Storage.Memory, std.sys.Clock.Fixed } {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Fixed, TestHost } {
         let fixture = checked_fixture()?
         let first = fixture.labels[0].clone()
         let second = fixture.labels[1].clone()
@@ -167,11 +167,11 @@ test "checked save compares titles and labels as stored" {
         assert kept.title == "Same"
         assert kept.label_ids == [second.clone()]
         assert kept.notes == "Mine"
-    }
+    } }
 }
 
 test "checked save ignores label order" {
-    provide { Storage.Memory, std.sys.Clock.Fixed } {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Fixed, TestHost } {
         let fixture = checked_fixture()?
         let first = fixture.labels[0].clone()
         let second = fixture.labels[1].clone()
@@ -189,12 +189,12 @@ test "checked save ignores label order" {
         let _ = update_task(Task { label_ids: [first.clone()], ..start.clone() })?
         let kept = update_task_checked(start, Task { label_ids: backward.clone(), ..start.clone() })?
         assert kept.label_ids == [first.clone()]
-    }
+    } }
 }
 
 test "checked save clears notes due date and module and detects clearing conflicts" {
     for field in ["notes", "due_date", "module_id"] {
-        provide { Storage.Memory, std.sys.Clock.Fixed } {
+        for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Fixed, TestHost } {
             let fixture = checked_fixture()?
             let base = update_task(with_field(fixture, fixture.task, field, 0))?
             let empty = Task {
@@ -226,12 +226,12 @@ test "checked save clears notes due date and module and detects clearing conflic
             let reverse = refused_save(base, with_field(fixture, base, field, 1))?
             assert reverse.fields.len() == 1
             assert reverse.fields[0] == field
-        }
+        } }
     }
 }
 
 test "keep mine rebases on the reported task and still checks it" {
-    provide { Storage.Memory, std.sys.Clock.Fixed } {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Fixed, TestHost } {
         let fixture = checked_fixture()?
         let base = fixture.task.clone()
         let _ = update_task(Task { title: "Theirs", notes: "Their notes", ..base.clone() })?
@@ -248,11 +248,11 @@ test "keep mine rebases on the reported task and still checks it" {
         let saved = update_task_checked(latest, Task { title: "Mine", ..latest.clone() })?
         assert saved.title == "Mine"
         assert saved.notes == "Their notes"
-    }
+    } }
 }
 
 test "checked save reports rule violations as themselves even beside a concurrent edit" {
-    provide { Storage.Memory, std.sys.Clock.Fixed } {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Fixed, TestHost } {
         let fixture = checked_fixture()?
         let base = fixture.task.clone()
         let theirs = base.clone()
@@ -267,11 +267,11 @@ test "checked save reports rule violations as themselves even beside a concurren
         assert refused_kind(base, Task { agent: "other", ..base.clone() })? == .Unsupported
         assert refused_kind(Task { id: "other", ..base.clone() }, base)? == .InvalidInput
         assert refused_kind(base, Task { id: "missing", ..base.clone() })? == .NotFound
-    }
+    } }
 }
 
 test "checked save keeps a concurrent move and archive like update_task_from" {
-    provide { Storage.Memory, std.sys.Clock.Fixed } {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Fixed, TestHost } {
         let fixture = checked_fixture()?
         let base = fixture.task.clone()
         let _ = move_task(base.id, fixture.done, 0)?
@@ -280,16 +280,16 @@ test "checked save keeps a concurrent move and archive like update_task_from" {
         let saved = update_task_checked(base, mine)?
         assert saved == Task { title: "Mine", ..archived.clone() }
         assert update_task_from(base, mine)? == saved
-    }
+    } }
 }
 
 test "update_task_from still overwrites a concurrent same-field edit" {
-    provide { Storage.Memory, std.sys.Clock.Fixed } {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Fixed, TestHost } {
         let fixture = checked_fixture()?
         let base = fixture.task.clone()
         let _ = update_task(Task { title: "Theirs", ..base.clone() })?
         assert update_task_from(base, Task { title: "Mine", ..base.clone() })?.title == "Mine"
-    }
+    } }
 }
 
 /// Drives a competing writer into the window between a transaction's begin and its commit.

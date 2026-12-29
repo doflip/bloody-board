@@ -440,11 +440,6 @@ priv fn parse_label(value: std.json.Value) -> Label fails { Error } {
     }
 }
 
-priv struct CycleRef {
-    priv id: str
-    priv project_id: str
-}
-
 priv fn date_after(a: str, b: str) -> bool {
     for i in 0..a.len() {
         if a.byte(i) != b.byte(i) { return a.byte(i) > b.byte(i) }
@@ -452,21 +447,21 @@ priv fn date_after(a: str, b: str) -> bool {
     false
 }
 
-/// Cycles are opaque, but their name, dates and project reference are validated like OpenBoard.
-priv fn parse_cycle(value: std.json.Value) -> CycleRef fails { Error } {
+/// Cycles have no operations yet, but their name, dates and project are validated like OpenBoard.
+priv fn parse_cycle(value: std.json.Value) -> Cycle fails { Error } {
     ensure_unique_keys(value, "OpenBoard cycle")?
     let id = required_string(value, "id")?
     let project_id = required_string(value, "project_id")?
-    let _ = import_unwrap(try required_text(required_string(value, "name")?, "Cycle name"))?
+    let name = import_unwrap(try required_text(required_string(value, "name")?, "Cycle name"))?
     let start = required_string(value, "start_date")?
     let end = required_string(value, "end_date")?
-    let _ = required_i64(value, "sort_order")?
+    let sort_order = required_i64(value, "sort_order")?
     let _ = import_unwrap(try validate_calendar_date(start))?
     let _ = import_unwrap(try validate_calendar_date(end))?
     if date_after(start, end) {
         fail import_error("A cycle must end on or after the day it starts.")
     }
-    CycleRef { id, project_id }
+    Cycle { id, project_id, name, start_date: start, end_date: end, sort_order }
 }
 
 priv fn is_lower_hex(c: u8) -> bool {
@@ -858,7 +853,7 @@ priv fn filter_task_labels(project_id: str, label_ids: Vec<str>, labels: Vec<Lab
 }
 
 /// The cycle id survives only if a cycle of the same project carries it.
-priv fn filter_task_cycle(project_id: str, cycle_id: Option<str>, cycles: Vec<CycleRef>) -> Option<str> {
+priv fn filter_task_cycle(project_id: str, cycle_id: Option<str>, cycles: Vec<Cycle>) -> Option<str> {
     let .Some(id) = cycle_id else { return Option.None }
     let result: Option<str> = Option.None
     for cycle in cycles {
@@ -965,6 +960,7 @@ priv fn apply_openboard_document(
         snapshot.tasks = []
         snapshot.labels = []
         snapshot.modules = []
+        snapshot.cycles = []
         snapshot.sequences = []
         snapshot.next_project_id = 1
         snapshot.next_lane_id = 1
@@ -1040,7 +1036,6 @@ priv fn apply_openboard_document(
         }
     }
 
-    let cycles: Vec<CycleRef> = []
     for i in 0..cycles_json.len() {
         let .Some(record) = cycles_json.at_view(i) else {
             fail import_error("OpenBoard cycle is missing.")
@@ -1049,7 +1044,14 @@ priv fn apply_openboard_document(
         if transfer_find_project(snapshot.projects, cycle.project_id) is .None {
             fail import_error("A cycle belongs to a project that is not in the file or the store.")
         }
-        cycles.push(cycle)
+        let existing: Option<u64> = Option.None
+        for at in 0..snapshot.cycles.len() {
+            if snapshot.cycles[at].id == cycle.id { existing = Option.Some(at) }
+        }
+        match existing {
+            .Some(at) => snapshot.cycles[at] = cycle,
+            .None => snapshot.cycles.push(cycle),
+        }
     }
 
     let file_tasks: Vec<Task> = []
@@ -1136,7 +1138,7 @@ priv fn apply_openboard_document(
             .None => Option.None,
         }
         let label_ids = filter_task_labels(task.project_id, task.label_ids, snapshot.labels)
-        let cycle_id = filter_task_cycle(task.project_id, task.cycle_id, cycles)
+        let cycle_id = filter_task_cycle(task.project_id, task.cycle_id, snapshot.cycles)
         let candidate = Task {
             lane_id: lane.id.clone(),
             number,

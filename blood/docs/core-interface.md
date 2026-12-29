@@ -14,7 +14,8 @@ CLI, MCP server, proof system, and JSONL data store are not part of this contrac
 
 The storage format is deliberately undecided. JSON is used below for bridge messages and
 OpenBoard interchange only; it is not a decision to persist Blood data as JSON. Likewise, the
-contract does not choose SQLite, JSONL, or any other physical representation.
+service contract does not depend on SQLite, JSONL, or any other physical representation; section 5.2
+describes the adapter that BB-8 chose.
 
 ## 2. References and guiding rules
 
@@ -327,13 +328,38 @@ Every adapter must provide:
 2. A lock or optimistic-version check preventing two writers from losing each other's changes.
 3. A consistent snapshot and monotonic local version for Linux refresh.
 4. Stable ids, ordering, history, and claim state across reopen when persistence is enabled.
-5. Adapter-owned crash recovery and migration behavior. These are BB-8 work, not a format
-   decision made here.
+5. Adapter-owned crash recovery and migration behavior.
 
-The MVP in-memory adapter (BB-4) implements the same contract without disk I/O. A later
-persistent adapter (BB-8) must pass the same domain and compatibility tests. Selecting the
-persistent format, its location/configuration, migration policy, and crash-safety mechanism
-remains an open decision.
+The in-memory adapter (BB-4) and the data file adapter (BB-8) run the same domain and compatibility
+tests.
+
+### 5.2 The data file (BB-8)
+
+`blood/core/sqlite_store.blood` keeps the board in one SQLite file, through Blood's `bsqlite`
+package. An empty location opens a store in memory; any other is the path of the data file, created
+with its folder if missing and readable only by its owner.
+
+- **Format.** The file has OpenBoard's schema 24, so OpenBoard can open and edit it. Its `pin_by_item`
+  index is replaced by three partial indexes with the same effect, because `bsqlite` cannot write to a
+  database with an index on an expression. The table `bloody_board_store` marks the file as ours. Its
+  one row holds the format number (1), the data version, the id counters and the latest commit
+  tokens. A later format is a step inside one transaction at open.
+- **Refused, and left unchanged:** OpenBoard's own files (move the data with a JSON import), other
+  databases, files that are not databases or are damaged, a newer format, and any `user_version` other
+  than 24. The last also holds while the file is open: a newer OpenBoard that opens our file upgrades
+  it, and Bloody Board then refuses it until it supports that schema.
+- **Writing.** `begin` takes SQLite's write lock and holds it to the end of the transaction. A lock
+  held elsewhere is waited for up to 5 seconds, then reported as a `Storage` error. `commit` writes
+  only the rows that differ, by primary key, so columns and tables that `Snapshot` has no field for
+  keep their data. The order of a task's labels is not kept as such: a new order alone is no change.
+- **Crash safety.** A write-ahead log, synced at every commit. When COMMIT fails, the adapter reopens
+  the file and looks for the commit's token. It reports the change as saved, as not saved, or, if the
+  file cannot be read, as unconfirmed. It never repeats a write.
+- **`data_version`** rises with every commit to the file by any program. The number belongs to the
+  open store: compare it only with earlier values from the same handle.
+
+`Snapshot.cycles` holds imported cycles only so that a task's `cycle_id` has a row to refer to. There
+are no cycle operations, and a store export still has no cycles.
 
 ## 6. Linux bridge contract
 
@@ -363,8 +389,9 @@ rules. In particular:
 - No Blood slice return is allowed. Strings/buffers crossing the boundary have explicit ownership
   and a matching free operation; returned strings are freed once with
   `bloody_board_core_string_free`.
-- `location` is opaque adapter configuration, not a promised SQLite path or JSONL filename. The
-  core does not choose a default location.
+- `location` is empty for a store in memory, or the path of a data file (section 5.2). The core does
+  not choose a default location. The GTK app opens `$BLOODY_BOARD_STORE`, or else
+  `bloody-board/store.db` in the user's data folder (`$XDG_DATA_HOME`, `~/.local/share`).
 - `open` returns null on failure and, when `error` is non-null, supplies an owned error string.
   `call` always returns an owned JSON string, including for errors. Null close is a no-op; a live
   handle must be closed once.
@@ -469,7 +496,7 @@ extension, and scoped sanitization policy lives in
   Compare imported/exported domain snapshots and behavior, not physical storage bytes.
 
 JSON compatibility is independent of the selected storage adapter. The same compatibility suite
-must run against the in-memory adapter and, later, the persistent adapter.
+must run against the in-memory and the data file adapter.
 
 ### 7.3 Rattleboard reference only
 
@@ -489,8 +516,7 @@ replacing them, changing their behavior, or adding a competing packaging system.
 
 For this document and the initial MVP, the following are non-goals:
 
-- Choosing or implementing a persistent storage format, SQLite schema, JSONL layout, migration,
-  locking, or crash-recovery implementation (BB-8).
+- Opening OpenBoard's own data file in place. JSON import covers moving the data.
 - Implementing the domain model, in-memory store, JSON compatibility suite, or Linux connection
   in this document (BB-3, BB-4, BB-5, and BB-6 respectively).
 - Porting Rattleboard's CLI, MCP server, proof system, or JSONL storage, or making Rattleboard a
@@ -521,8 +547,7 @@ Subsequent implementation must add tests for:
 5. Atomic ordering/status changes, history restoration, archive/restore, and claim ownership when
    those features are implemented.
 
-Open decisions for the supervisor and follow-up tasks are the persistent adapter and its
-configuration (BB-8) and whether a separate agent/CLI bridge is needed for claims and other
-non-GTK operations. The OpenBoard JSON version and extension policy is defined in
+An open decision for the supervisor and follow-up tasks is whether a separate agent/CLI bridge is
+needed for claims and other non-GTK operations. The OpenBoard JSON version and extension policy is defined in
 [`openboard-json-policy.md`](openboard-json-policy.md), with remaining implementation deltas
 tracked for BB-45 and BB-21. They do not block this interface document.

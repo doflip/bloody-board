@@ -132,6 +132,18 @@ pub struct Module {
     pub archived: bool = false
 }
 
+/// An imported cycle, kept so that a task's `cycle_id` keeps naming something. There are no cycle
+/// operations yet.
+@derive(Eq, Show)
+pub struct Cycle {
+    pub id: str
+    pub project_id: str
+    pub name: str
+    pub start_date: str
+    pub end_date: str
+    pub sort_order: i64
+}
+
 @derive(Eq, Show)
 pub struct Task {
     pub id: str

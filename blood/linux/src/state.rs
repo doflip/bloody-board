@@ -13,6 +13,8 @@ pub struct BoardState {
 
 impl BoardState {
     pub fn refresh_from(&mut self, bridge: &Bridge) -> Result<(), BridgeError> {
+        // Read first: if another program commits during the reads below, the next poll notices.
+        let data_version = bridge.data_version()?;
         let projects = bridge.projects(false)?;
         let selected_project_id = match &self.selected_project_id {
             Some(id) if projects.iter().any(|p| &p.id == id) => Some(id.clone()),
@@ -29,8 +31,6 @@ impl BoardState {
             .as_ref()
             .filter(|id| tasks.iter().any(|t| &t.id == *id))
             .cloned();
-
-        let data_version = bridge.data_version()?;
 
         self.projects = projects;
         self.selected_project_id = selected_project_id;

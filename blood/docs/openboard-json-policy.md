@@ -2,7 +2,7 @@
 
 Status: normative policy for BB-40. Behavioral oracle: `core/src/transfer.rs` (with supporting rules in `core/src/model.rs`, `core/src/db.rs`, and `core/src/attachments.rs`).
 
-This policy governs OpenBoard JSON interchange only. **BB-40 selects no production storage format** (SQLite, JSONL, and JSON persistence remain undecided under BB-8). The converter deltas for BB-45 and the domain-store `Replace`/`Merge`/export integration for BB-21 are reconciled in Section 4; later-phase domain features (history in BB-9, links in BB-12, and cycles/pins/attachments/bundles) remain deferred to their respective phases.
+This policy governs OpenBoard JSON interchange only. **BB-40 selects no production storage format** (BB-8 chose SQLite; see `core-interface.md` section 5.2). The converter deltas for BB-45 and the domain-store `Replace`/`Merge`/export integration for BB-21 are reconciled in Section 4; later-phase domain features (history in BB-9, links in BB-12, and cycles/pins/attachments/bundles) remain deferred to their respective phases.
 
 ## 1. Envelope and version policy
 
@@ -136,4 +136,4 @@ Status: core domain-store execution, `Replace`/`Merge` semantics, `export_json`/
 5. **Opaque collection filtering**: **Deferred** — `cycles`, `pins`, `history`, `links`, `outside_links`, and `attachments` remain validated/preserved opaquely in `transfer.blood` (`import_openboard_at`/`export_openboard`); domain drop/clash/MIME-fill rules (`transfer.rs:483-542`) belong to **BB-9**, **BB-12**, and the later pin/cycle/attachment domain phases.
 6. **Bundles and ID allocation**: PARTIALLY IMPLEMENTED — safe `next_*_id` counter advancement strictly above `"<prefix>-<n>"` IDs and collection lengths is **implemented and tested** for both `Replace`/`Merge` store imports and standalone `import_openboard`/`import_snapshot` (preventing post-import `create_*` collisions). **Deferred**: portable bundle directories (`write_bundle`, `read_and_validate_bundle`, `stage_bundle_attachments`, `transfer.rs:173-334`) belong to the later attachments/bundles phase.
 
-**Non-goal reminder**: neither this document, BB-45, nor BB-21 selects a persistent storage format; BB-8 remains open.
+**Non-goal reminder**: neither this document, BB-45, nor BB-21 selects a persistent storage format; BB-8 does.

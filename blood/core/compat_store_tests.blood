@@ -2,7 +2,7 @@ namespace bloody_board_core
 
 // BB-21 domain-store OpenBoard JSON compatibility tests.
 //
-// Each test runs against an isolated in-memory Storage.Memory layer and verifies real store
+// Each test runs against isolated stores, in memory and in a data file, and verifies real store
 // import/export semantics (Replace, Merge, export_json_at, export_project_json_at, rollback
 // atomicity, legacy normalization, claim/commit/sequence preservation, ID collision safety,
 // and core ErrorKind contracts). These tests do NOT select a production storage format.
@@ -146,7 +146,7 @@ priv fn seed_task_claim(task_id: str, agent: str, session: AgentSession) needs {
 }
 
 test "sample-data imports into real store with reference counts ordering and post-import CRUD" {
-    provide { Storage.Memory, std.sys.Clock.Test, std.sys.SystemFs } {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
         let json = sample_json()?
         let summary = import_json_at(json, .Replace, 1795042800000)?
         assert summary == ImportSummary { projects: 5, tasks: 56 }
@@ -205,7 +205,7 @@ test "sample-data imports into real store with reference counts ordering and pos
         assert created_project.id != app.id
         assert created_project.key == "FB"
         assert projects(true)?.len() == 6
-    }
+    } }
 }
 
 test "export and single-project export round trip into isolated stores with exact equality" {
@@ -224,7 +224,7 @@ test "export and single-project export round trip into isolated stores with exac
     let source_web_archived: Vec<Task> = []
     let source_book_tasks: Vec<Task> = []
 
-    provide { Storage.Memory, std.sys.Clock.Fixed } {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Fixed, TestHost } {
         let all = seed_rich_store()?
         web_id = all[0].id.clone()
         book_id = all[1].id.clone()
@@ -254,10 +254,10 @@ test "export and single-project export round trip into isolated stores with exac
         assert parsed.get("links")?.len() == 0
         assert parsed.get("outside_links")?.len() == 0
         assert parsed.get("attachments")?.len() == 0
-    }
+    } }
 
     // Re-import full export (Replace) into a second isolated store.
-    provide { Storage.Memory, std.sys.Clock.Test } {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
         let _ = create_project(NewProject { name: "Will be replaced" })?
         let summary = import_json_at(exported_all, .Replace, 1795042800000)?
         assert summary == ImportSummary { projects: 2, tasks: 3 }
@@ -265,10 +265,10 @@ test "export and single-project export round trip into isolated stores with exac
         assert target_all == source_all
         // Re-exporting produces byte-identical canonical JSON.
         assert export_json_at(1795042800000)? == exported_all
-    }
+    } }
 
     // Re-import single-project export (active project with archived task & module) into isolated store.
-    provide { Storage.Memory, std.sys.Clock.Test } {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
         let summary = import_json_at(exported_web, .Replace, 1795042800000)?
         assert summary == ImportSummary { projects: 1, tasks: 2 }
         assert projects(true)?.len() == 1
@@ -279,10 +279,10 @@ test "export and single-project export round trip into isolated stores with exac
         assert tasks(web_id)? == source_web_tasks
         assert archived_tasks(web_id)? == source_web_archived
         assert project(book_id)? is .None
-    }
+    } }
 
     // Re-import single-project export of an archived project using Clock-backed import_json.
-    provide { Storage.Memory, std.sys.Clock.Test } {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
         let summary = import_json(exported_book, .Replace)?
         assert summary == ImportSummary { projects: 1, tasks: 1 }
         assert projects(false)?.len() == 0
@@ -290,7 +290,7 @@ test "export and single-project export round trip into isolated stores with exac
         assert projects(true)?[0].id == book_id
         assert projects(true)?[0].archived
         assert tasks(book_id)? == source_book_tasks
-    }
+    } }
 }
 
 test "sample-data export and replace re-import preserves all modeled domain fields and sequences" {
@@ -302,12 +302,12 @@ test "sample-data export and replace re-import preserves all modeled domain fiel
     let store_b_view = DomainView {
         projects: [], lanes: [], labels: [], modules: [], tasks: [], archived_tasks: [], sequences: [],
     }
-    provide { Storage.Memory, std.sys.SystemFs } {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Fixed, TestHost } {
         let _ = import_json_at(sample_json()?, .Replace, 1795042800000)?
         source_view = compat_domain_view()?
         exported_a = export_json_at(1795042800000)?
-    }
-    provide { Storage.Memory } {
+    } }
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Fixed, TestHost } {
         let summary = import_json_at(exported_a, .Replace, 1795042800000)?
         assert summary == ImportSummary { projects: 5, tasks: 56 }
         store_b_view = compat_domain_view()?
@@ -318,22 +318,22 @@ test "sample-data export and replace re-import preserves all modeled domain fiel
         assert store_b_view.sequences == source_view.sequences
         assert store_b_view.tasks.len() == source_view.tasks.len()
         assert store_b_view.archived_tasks.len() == source_view.archived_tasks.len()
-        // Cycles are not yet stored in Snapshot, so store export emits cycles: [] and re-import
+        // Store export does not write cycles yet: it emits cycles: [], and re-import
         // clears task.cycle_id; every modeled domain task field matches identically.
         for i in 0..source_view.tasks.len() {
             let expected = Task { cycle_id: Option.None, ..source_view.tasks[i].clone() }
             assert store_b_view.tasks[i] == expected
         }
         exported_b = export_json_at(1795042800000)?
-    }
-    provide { Storage.Memory } {
+    } }
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Fixed, TestHost } {
         let _ = import_json_at(exported_b, .Replace, 1795042800000)?
         assert compat_domain_view()? == store_b_view
-    }
+    } }
 }
 
 test "legacy v1 and v0 normalization through real store import enables valid subsequent operations" {
-    provide { Storage.Memory, std.sys.Clock.Test } {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
         let summary = import_json_at(LEGACY_V1, .Replace, 500)?
         assert summary == ImportSummary { projects: 1, tasks: 2 }
 
@@ -391,11 +391,11 @@ test "legacy v1 and v0 normalization through real store import enables valid sub
         let v8 = LEGACY_V1.replace("\"version\":1", "\"version\":8")
         let _ = import_json_at(v8, .Replace, 500)?
         assert projects(true)?[0].icon == ""
-    }
+    } }
 }
 
 test "replace mode advances prefixed id counters strictly above imported ids" {
-    provide { Storage.Memory, std.sys.Clock.Test } {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
         let doc = q("{'format':'openboard','version':15,'exported_at':1,'projects':[{'id':'project-10','name':'Alpha','key':'ALP','sort_order':0,'created_at':1}],'lanes':[{'id':'lane-20','project_id':'project-10','name':'Backlog','status':'backlog','sort_order':0},{'id':'lane-21','project_id':'project-10','name':'To Do','status':'todo','sort_order':1}],'labels':[{'id':'label-30','project_id':'project-10','name':'Bug','color':'red','sort_order':0}],'modules':[{'id':'module-40','project_id':'project-10','name':'Core','sort_order':0}],'tasks':[{'id':'task-50','project_id':'project-10','lane_id':'lane-21','number':7,'title':'Existing','status':'todo','priority':'none','sort_order':0,'created_at':1}]}")
         let summary = import_json_at(doc, .Replace, 10)?
         assert summary == ImportSummary { projects: 1, tasks: 1 }
@@ -411,11 +411,11 @@ test "replace mode advances prefixed id counters strictly above imported ids" {
         let t = create_task("lane-21", "Next", false)?
         assert t.id == "task-51"
         assert t.number == 8
-    }
+    } }
 }
 
 test "replace mode atomicity rolls back every error class leaving prior state and data_version untouched" {
-    provide { Storage.Memory, std.sys.Clock.Fixed } {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Fixed, TestHost } {
         let _ = seed_rich_store()?
         let before = compat_read_snapshot()?
         let before_version = data_version()?
@@ -466,11 +466,11 @@ test "replace mode atomicity rolls back every error class leaving prior state an
         assert empty_summary == ImportSummary { projects: 0, tasks: 0 }
         assert projects(true)?.len() == 0
         assert data_version()? == before_version + 1
-    }
+    } }
 }
 
 test "merge upserts matching ids retains unmentioned records deduplicates keys and resolves store-only projects" {
-    provide { Storage.Memory, std.sys.Clock.Test } {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
         let local = create_project(NewProject { name: "Local Only", key: "LOC" })?
         let shared = create_project(NewProject { name: "Shared", key: "SHR" })?
         let shared_todo = compat_lane(shared.id, .Todo)?
@@ -530,11 +530,11 @@ test "merge upserts matching ids retains unmentioned records deduplicates keys a
         assert next_proj.id == "project-100"
         let next_task = create_task(shared_todo.id, "After Merge Task", false)?
         assert next_task.id == "task-100"
-    }
+    } }
 }
 
 test "merge preserves live claims downgrades stale claims preserves v8 agents and clears sessions on done-retyped lane" {
-    provide { Storage.Memory, std.sys.Clock.Test } {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
         let p = create_project(NewProject { name: "Claims" })?
         let todo = compat_lane(p.id, .Todo)?
         let doing = compat_lane(p.id, .Doing)?
@@ -606,11 +606,11 @@ test "merge preserves live claims downgrades stale claims preserves v8 agents an
             assert t.agent == "claude"
             assert t.agent_session == .Absent
         } else { assert false }
-    }
+    } }
 }
 
 test "merge preserves commit metadata on v9 updates keeps validated v9 new commits and updates on v10+" {
-    provide { Storage.Memory, std.sys.Clock.Test } {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
         let p = create_project(NewProject { name: "Git" })?
         let todo = compat_lane(p.id, .Todo)?
 
@@ -648,11 +648,11 @@ test "merge preserves commit metadata on v9 updates keeps validated v9 new commi
             assert t.commit_id is .None
             assert t.commit_date is .None
         } else { assert false }
-    }
+    } }
 }
 
 test "merge preserves task-number high-water marks across merges" {
-    provide { Storage.Memory, std.sys.Clock.Test } {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
         let p = create_project(NewProject { name: "Numbers" })?
         let todo = compat_lane(p.id, .Todo)?
         let _ = create_task(todo.id, "One", false)?
@@ -676,11 +676,11 @@ test "merge preserves task-number high-water marks across merges" {
 
         let next = create_task(todo.id, "Fifteen", false)?
         assert next.number == 15
-    }
+    } }
 }
 
 test "failed merge rolls back completely with zero partial writes and unchanged data_version" {
-    provide { Storage.Memory, std.sys.Clock.Fixed } {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Fixed, TestHost } {
         let p = create_project(NewProject { name: "Existing", key: "EX" })?
         let todo = compat_lane(p.id, .Todo)?
         let _ = create_task(todo.id, "Original", false)?
@@ -704,11 +704,11 @@ test "failed merge rolls back completely with zero partial writes and unchanged 
         compat_assert_import_err(try import_json_at(dup_proj, .Merge, 10))
         assert compat_read_snapshot()? == before
         assert data_version()? == before_version
-    }
+    } }
 }
 
 test "opaque collections are validated on store import and preserved losslessly by transfer converter" {
-    provide { Storage.Memory } {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Fixed, TestHost } {
         let key = "0123456789abcdef0123456789abcdef"
         let doc = q("{'format':'openboard','version':15,'exported_at':10,'projects':[{'id':'p1','name':'Alpha','key':'ALP','sort_order':0,'created_at':10}],'lanes':[{'id':'l1','project_id':'p1','name':'To Do','status':'todo','sort_order':0}],'cycles':[{'id':'cy1','project_id':'p1','name':'Sprint 1','start_date':'2026-01-01','end_date':'2026-01-14','sort_order':0}],'tasks':[{'id':'t1','project_id':'p1','lane_id':'l1','number':1,'title':'Ship','status':'todo','priority':'none','sort_order':0,'created_at':10,'cycle_id':'cy1'}],'pins':[{'id':'pin1','project_id':'p1','kind':'task','item_id':'t1','sort_order':0}],'history':[{'id':'h1','task_id':'t1','at':10,'field':'created','old_value':'','new_value':'To Do','seq':4,'device':'dev-local'}],'links':[{'id':'lnk1','source_item':'t1','kind':'evidence','target_ref':'https://example.com'}],'outside_links':[{'id':'out1','task_id':'t1','connector':'github','outside_id':'42'}],'attachments':[{'id':'att1','task_id':'t1','filename':'spec.pdf','storage_key':'${key}.pdf','mime_type':'application/pdf','size_bytes':12,'created_at':10,'data':'strip-me'}]}")
 
@@ -742,11 +742,11 @@ test "opaque collections are validated on store import and preserved losslessly 
         assert dom.get("outside_links")?.len() == 1
         assert dom.get("attachments")?.len() == 1
         assert dom.get("attachments")?.at(0)?.get_view("data") is .None
-    }
+    } }
 }
 
 test "merge resolves cross-project or missing lane fallback on store-only projects and deduplicates colliding key updates" {
-    provide { Storage.Memory, std.sys.Clock.Test } {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
         let p1 = create_project(NewProject { name: "Alpha", key: "ALP" })?
         let p2 = create_project(NewProject { name: "Beta", key: "BET" })?
         let p1_todo = compat_lane(p1.id, .Todo)?
@@ -779,6 +779,6 @@ test "merge resolves cross-project or missing lane fallback on store-only projec
             assert t.status == .Done
             assert t.completed_at == Option.Some(999)
         } else { assert false }
-    }
+    } }
 }
 
