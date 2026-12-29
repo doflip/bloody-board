@@ -46,7 +46,7 @@ priv fn stored_task(id: str) -> Task needs { Storage } fails { Error } {
 }
 
 /// Asserts a field conflict that wrote nothing, and returns its context.
-priv fn refused_save(base: Task, edited: Task) -> TaskConflict needs { Storage } fails { Error } {
+priv fn refused_save(base: Task, edited: Task) -> TaskConflict needs { Storage, std.sys.Clock } fails { Error } {
     let before = storage_snapshot()?
     match try update_task_checked(base, edited) {
         .Ok(_) => fail store_error(.Storage, "The checked save did not conflict."),
@@ -63,7 +63,7 @@ priv fn refused_save(base: Task, edited: Task) -> TaskConflict needs { Storage }
     }
 }
 
-priv fn refused_kind(base: Task, edited: Task) -> ErrorKind needs { Storage } fails { Error } {
+priv fn refused_kind(base: Task, edited: Task) -> ErrorKind needs { Storage, std.sys.Clock } fails { Error } {
     let before = storage_snapshot()?
     match try update_task_checked(base, edited) {
         .Ok(_) => fail store_error(.Storage, "The checked save succeeded."),
@@ -305,6 +305,10 @@ priv layer Storage.Racing(race: std.sync.Shared<std.sync.Mutex<Race>>): Storage 
 
     fn read(handle: StorageHandle) -> Snapshot fails { Error } { Storage.read(handle)? }
 
+    fn history(handle: StorageHandle, query: HistoryQuery) -> StoredHistory fails { Error } { Storage.history(handle, query)? }
+
+    fn set_actor(handle: StorageHandle, actor: str) fails { Error } { Storage.set_actor(handle, actor)? }
+
     fn begin(handle: StorageHandle) -> StorageTransaction fails { Error } {
         let transaction = Storage.begin(handle)?
         let (task_id, field, number, compete) = race.with_mutex { mut current =>
@@ -342,7 +346,7 @@ priv struct Raced {
 }
 
 /// Saves `edited` while `rivals` consecutive transactions each lose to a write of `field`.
-priv fn raced_save(base: Task, edited: Task, field: str, rivals: u64, checked: bool) -> Raced needs { Storage } {
+priv fn raced_save(base: Task, edited: Task, field: str, rivals: u64, checked: bool) -> Raced needs { Storage, std.sys.Clock } {
     let race: std.sync.Shared<std.sync.Mutex<Race>> = std.sync.Shared.new_mutex(Race {
         task_id: base.id.clone(),
         field: field.clone(),

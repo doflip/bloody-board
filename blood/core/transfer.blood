@@ -1421,6 +1421,17 @@ priv fn label_json(label: Label) -> std.json.Value {
     out.finish()
 }
 
+priv fn cycle_json(cycle: Cycle) -> std.json.Value {
+    let out = std.json.object()
+    out.push("id", json_string(cycle.id))
+    out.push("project_id", json_string(cycle.project_id))
+    out.push("name", json_string(cycle.name))
+    out.push("start_date", json_string(cycle.start_date))
+    out.push("end_date", json_string(cycle.end_date))
+    out.push("sort_order", json_i64(cycle.sort_order))
+    out.finish()
+}
+
 priv fn module_json(module: Module) -> std.json.Value {
     let out = std.json.object()
     out.push("id", json_string(module.id))
@@ -1565,8 +1576,12 @@ priv fn ordered_export_snapshot(snapshot: Snapshot, only_project: Option<str>) -
 pub fn import_json_at(text: str, mode: ImportMode, now_ms: i64) -> ImportSummary needs { Storage } fails { Error } {
     let document = parse_document(text)?
     validate_envelope(document)?
-    storage_mutate { mut snapshot =>
-        try apply_openboard_document(mut snapshot, document, mode, now_ms)
+    let history = parse_history(document)?
+    storage_transact { mut transaction =>
+        let before = transaction.snapshot.clone()
+        let result = try apply_openboard_document(mut transaction.snapshot, document, mode, now_ms)
+        if result is .Ok(_) { record_import(mut transaction, before, document, history, mode, now_ms) }
+        result
     }?
 }
 
@@ -1576,11 +1591,16 @@ pub fn import_json(text: str, mode: ImportMode) -> ImportSummary needs { Storage
     import_json_at(text, mode, now_ms)?
 }
 
+priv fn export_stored(only_project: Option<str>, exported_at: i64) -> str needs { Storage } fails { Error } {
+    let stored = storage_history(HistoryQuery.AllTasks)?
+    let snapshot = ordered_export_snapshot(stored.snapshot, only_project)?
+    let history = json_member("history", history_json(snapshot, stored.entries))
+    replace_fields(openboard_from_snapshot(snapshot, exported_at), [history]).encode()
+}
+
 /// Export the current store snapshot as OpenBoard v15 JSON with the supplied timestamp.
 pub fn export_json_at(exported_at: i64) -> str needs { Storage } fails { Error } {
-    let snapshot = storage_snapshot()?
-    let ordered = ordered_export_snapshot(snapshot, Option.None)?
-    export_snapshot(ordered, exported_at)
+    export_stored(Option.None, exported_at)?
 }
 
 /// Export the current store snapshot as OpenBoard v15 JSON using the wall clock.
@@ -1592,9 +1612,7 @@ pub fn export_json() -> str needs { Storage, std.sys.Clock } fails { Error } {
 /// Export a single project's records as OpenBoard v15 JSON with the supplied timestamp.
 /// Fails with ErrorKind::NotFound if `project_id` does not exist in the store.
 pub fn export_project_json_at(project_id: str, exported_at: i64) -> str needs { Storage } fails { Error } {
-    let snapshot = storage_snapshot()?
-    let filtered = ordered_export_snapshot(snapshot, Option.Some(project_id.clone()))?
-    export_snapshot(filtered, exported_at)
+    export_stored(Option.Some(project_id.clone()), exported_at)?
 }
 
 /// Export a single project's records as OpenBoard v15 JSON using the wall clock.

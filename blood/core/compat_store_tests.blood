@@ -131,7 +131,7 @@ priv fn seed_rich_store() -> Vec<Project> needs { Storage, std.sys.Clock } fails
 
 /// Seed a live claim (Working or Blocked) directly through the neutral Storage transaction API,
 /// since task-claim mutations are a later-phase store capability.
-priv fn seed_task_claim(task_id: str, agent: str, session: AgentSession) needs { Storage } fails { Error } {
+priv fn seed_task_claim(task_id: str, agent: str, session: AgentSession) needs { Storage, std.sys.Clock } fails { Error } {
     storage_mutate { mut snapshot =>
         let result: Result<(), Error> = match task_index(snapshot, task_id) {
             .Some(at) => {
@@ -250,7 +250,6 @@ test "export and single-project export round trip into isolated stores with exac
         assert parsed.get("format")?.as_str() == .Some("openboard")
         assert parsed.get("version")?.as_u64() == .Some(15)
         assert parsed.get("exported_at")?.as_i64() == .Some(1795042800000)
-        assert parsed.get("history")?.len() == 0
         assert parsed.get("links")?.len() == 0
         assert parsed.get("outside_links")?.len() == 0
         assert parsed.get("attachments")?.len() == 0
@@ -719,12 +718,12 @@ test "opaque collections are validated on store import and preserved losslessly 
             assert t.cycle_id == Option.Some("cy1")
         } else { assert false }
 
-        // Domain-only store export emits clean v15 empty arrays for unmodeled collections.
+        // The store exports the history it imported, and empty arrays for unmodeled collections.
         let store_exported = export_json_at(20)?
         let store_dom = std.json.Value.parse(store_exported)?
         assert store_dom.get("cycles")?.len() == 0
         assert store_dom.get("pins")?.len() == 0
-        assert store_dom.get("history")?.len() == 0
+        assert store_dom.get("history")?.encode() == q("[{'task_id':'t1','at':10,'field':'created','old_value':'','new_value':'To Do','actor':'','outcome':''}]")
         assert store_dom.get("links")?.len() == 0
         assert store_dom.get("outside_links")?.len() == 0
         assert store_dom.get("attachments")?.len() == 0

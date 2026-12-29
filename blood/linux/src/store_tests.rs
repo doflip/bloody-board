@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::bridge::Bridge;
+use crate::bridge::{Bridge, Task};
 use crate::store_location;
 
 struct TempFolder(PathBuf);
@@ -96,6 +96,24 @@ fn child_process() {
                     .id,
             );
         },
+        // Four transactions, each a change with its history entry.
+        "change-tasks" => {
+            let project = bridge.projects(false).expect("projects")[0].id.clone();
+            let lanes = bridge.lanes(&project).expect("lanes");
+            loop {
+                let task = bridge
+                    .create_task(&lanes[1].id, "New", false)
+                    .expect("create task");
+                let mut edited = task.clone();
+                edited.title = "Edited".to_string();
+                bridge.update_task_from(&task, &edited).expect("edit task");
+                bridge
+                    .move_task(&task.id, &lanes[2].id, 0)
+                    .expect("move task");
+                bridge.archive_task(&task.id).expect("archive task");
+                report(&task.id);
+            }
+        }
         other => panic!("unknown job {other}"),
     }
 }
@@ -291,4 +309,76 @@ fn killed_processes_leave_whole_transactions() {
         saved.len(),
         started.elapsed()
     );
+}
+
+#[test]
+fn a_killed_process_never_leaves_a_change_without_its_history_or_the_reverse() {
+    #[derive(serde::Deserialize)]
+    struct Archived {
+        ok: Vec<Task>,
+    }
+    let folder = TempFolder::new("killed-history");
+    let project = {
+        let bridge = Bridge::open(&folder.store()).expect("create store");
+        bridge.create_project("Killed", None).expect("project").id
+    };
+    let mut partial = 0;
+    for round in 1..=30u64 {
+        let mut child = spawn_child("change-tasks", &folder.store());
+        let mut lines = BufReader::new(child.stdout.take().expect("stdout")).lines();
+        while !lines
+            .next()
+            .expect("child ended early")
+            .expect("read child")
+            .contains("saved ")
+        {}
+        std::thread::sleep(Duration::from_micros(round * 977 % 9000));
+        child.kill().expect("kill child");
+        let status = child.wait().expect("wait for child");
+        assert_eq!(status.signal(), Some(9), "round {round}: {status}");
+
+        let bridge = Bridge::open(&folder.store()).expect("open after kill");
+        let lanes = bridge.lanes(&project).expect("lanes");
+        let archived = bridge
+            .call_raw(
+                "archived_tasks",
+                Some(&format!(r#"{{"project_id":"{project}"}}"#)),
+            )
+            .expect("archived tasks");
+        let mut tasks = bridge.tasks(&project).expect("tasks");
+        partial += tasks.len();
+        // Finish what the kill cut short, so that the next round finds only its own leftovers.
+        let left: Vec<String> = tasks.iter().map(|task| task.id.clone()).collect();
+        tasks.extend(
+            serde_json::from_str::<Archived>(&archived)
+                .expect("list")
+                .ok,
+        );
+        for task in &tasks {
+            let history = bridge.task_history(&task.id).expect("history");
+            let count = |field: &str| history.iter().filter(|entry| entry.field == field).count();
+            assert_eq!(count("created"), 1, "round {round}");
+            assert_eq!(
+                count("title"),
+                usize::from(task.title == "Edited"),
+                "round {round}"
+            );
+            assert_eq!(
+                count("status"),
+                usize::from(task.lane_id == lanes[2].id),
+                "round {round}"
+            );
+            assert_eq!(
+                count("archived"),
+                usize::from(task.archived_at.is_some()),
+                "round {round}"
+            );
+        }
+        for id in left {
+            bridge.archive_task(&id).expect("archive leftover");
+        }
+        drop(bridge);
+        check_with_sqlite(&folder.store());
+    }
+    eprintln!("30 kills, {partial} of them between a task's four changes");
 }

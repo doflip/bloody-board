@@ -3,9 +3,9 @@ namespace bloody_board_core
 // The core operations, the Storage service they go through, and the memory adapter. The adapter in
 // this file ignores the location passed to open; sqlite_store.blood has the one that uses a file.
 //
-// Later-phase capabilities (history/restoration, claims, search, links/evidence,
-// cycles/pins/attachments and Git) are not implemented by this file. The unsupported operation below
-// gives the bridge an explicit error instead of a false success.
+// Later-phase capabilities (claims, search, links/evidence, cycles/pins/attachments and Git) are not
+// implemented by this file. The unsupported operation below gives the bridge an explicit error
+// instead of a false success. history.blood records what the operations here change.
 
 @derive(Eq, Show)
 pub struct TaskSequence {
@@ -56,11 +56,14 @@ pub struct StorageHandle {
     priv raw: u64
 }
 
-/// A mutable neutral snapshot and the version on which it was based.
+/// A mutable neutral snapshot, the version on which it was based, and what to add to history.
 /// Commit consumes the transaction; rollback consumes and discards it.
 @derive(Eq, Show)
 pub struct StorageTransaction {
     pub snapshot: Snapshot
+    pub history: Vec<HistoryStep> = []
+    /// Who makes the change; see `set_actor`.
+    pub actor: str
     priv handle: StorageHandle
     priv base_version: u64
 }
@@ -69,7 +72,12 @@ pub struct StorageTransaction {
 pub service Storage {
     fn open(location: str) -> StorageHandle fails { Error }
     fn read(handle: StorageHandle) -> Snapshot fails { Error }
+    /// Works inside this session's transaction too, where it doesn't see the uncommitted changes.
+    fn history(handle: StorageHandle, query: HistoryQuery) -> StoredHistory fails { Error }
+    /// Applies to the transactions that begin later in this session.
+    fn set_actor(handle: StorageHandle, actor: str) fails { Error }
     fn begin(handle: StorageHandle) -> StorageTransaction fails { Error }
+    /// Saves the snapshot and the history steps together, or neither.
     fn commit(move transaction: StorageTransaction) -> u64 fails { Error }
     fn rollback(move transaction: StorageTransaction)
     fn data_version(handle: StorageHandle) -> u64 fails { Error }
@@ -78,6 +86,12 @@ pub service Storage {
 
 priv struct MemoryState {
     snapshot: Snapshot
+    /// In the order of their numbers.
+    task_history: Vec<HistoryEntry> = []
+    item_history: Vec<HistoryEntry> = []
+    next_task_change: i64 = 1
+    next_item_change: i64 = 1
+    actor: str = ""
     handles: Vec<u64> = []
     next_handle: u64 = 1
 }
@@ -138,6 +152,13 @@ priv fn label_index(snapshot: Snapshot, id: str) -> Option<u64> {
 priv fn module_index(snapshot: Snapshot, id: str) -> Option<u64> {
     for i in 0..snapshot.modules.len() {
         if snapshot.modules[i].id == id { return Option.Some(i) }
+    }
+    Option.None
+}
+
+priv fn cycle_index(snapshot: Snapshot, id: str) -> Option<u64> {
+    for i in 0..snapshot.cycles.len() {
+        if snapshot.cycles[i].id == id { return Option.Some(i) }
     }
     Option.None
 }
@@ -603,6 +624,106 @@ priv fn require_handle(state: MemoryState, handle: StorageHandle) fails { Error 
     }
 }
 
+priv fn begin_memory(state: MemoryState, handle: StorageHandle) -> StorageTransaction fails { Error } {
+    require_handle(state, handle)?
+    StorageTransaction {
+        snapshot: state.snapshot.clone(),
+        actor: state.actor.clone(),
+        handle,
+        base_version: state.snapshot.data_version,
+    }
+}
+
+priv fn commit_memory(mut state: MemoryState, move transaction: StorageTransaction) -> u64 fails { Error } {
+    let StorageTransaction { snapshot, history, handle, base_version, .. } = move transaction
+    require_handle(state, handle)?
+    if base_version != state.snapshot.data_version {
+        fail store_error(.Conflict, "The in-memory snapshot changed before commit.")
+    }
+    let next = snapshot
+    let changed = next != state.snapshot
+    if changed {
+        // A task takes its history with it.
+        state.task_history.retain({ entry => task_index(state.snapshot, entry.item_id) is .None || task_index(next, entry.item_id) is .Some })
+        state.snapshot = move next
+    }
+    let written = write_memory_history(mut state, history)
+    if changed || written { state.snapshot.data_version = base_version + 1 }
+    state.snapshot.data_version
+}
+
+/// Whether anything was written.
+priv fn write_memory_history(mut state: MemoryState, steps: Vec<HistoryStep>) -> bool {
+    let written = false
+    for step in steps {
+        let count = state.task_history.len()
+        match step {
+            .Add(entry) => {
+                add_memory_entry(mut state, entry)
+                written = true
+            },
+            .AddText(entry) => {
+                let latest: Option<HistoryEntry> = Option.None
+                for item in state.task_history {
+                    if item.item_id == entry.item_id { latest = Option.Some(item.clone()) }
+                }
+                match merge_text(latest, entry) {
+                    .Insert => add_memory_entry(mut state, entry),
+                    .Undo(seq) => state.task_history.retain({ item => item.seq != seq }),
+                    .Extend(seq) => for item in mut state.task_history {
+                        if item.seq == seq {
+                            item.new_value = entry.new_value.clone()
+                            item.at = entry.at
+                        }
+                    },
+                }
+                written = true
+            },
+            .ClearTask(id) => state.task_history.retain({ item => item.item_id != id }),
+            .ClearAllTasks => state.task_history.clear(),
+        }
+        if state.task_history.len() != count { written = true }
+    }
+    written
+}
+
+priv fn add_memory_entry(mut state: MemoryState, entry: HistoryEntry) {
+    match entry.log {
+        .Task => {
+            state.task_history.push(HistoryEntry { seq: state.next_task_change, ..entry.clone() })
+            state.next_task_change += 1
+        },
+        .Item => {
+            state.item_history.push(HistoryEntry { seq: state.next_item_change, ..entry.clone() })
+            state.next_item_change += 1
+        },
+    }
+}
+
+priv fn read_memory_history(state: MemoryState, handle: StorageHandle, query: HistoryQuery) -> StoredHistory fails { Error } {
+    require_handle(state, handle)?
+    let entries: Vec<HistoryEntry> = []
+    let log: HistoryLog = match query {
+        .Task(_) | .AllTasks => .Task,
+        .Project(_) => .Item,
+        .One(found, _) => found,
+    }
+    for entry in (if log == .Task { state.task_history.clone() } else { state.item_history.clone() }) {
+        let wanted = match query {
+            .Task(id) => entry.item_id == id,
+            .Project(id) => entry.project_id == id,
+            .One(_, seq) => entry.seq == seq,
+            .AllTasks => true,
+        }
+        if wanted { entries.push(entry.clone()) }
+    }
+    entries.sort_by { a, b =>
+        if a.at != b.at && log == .Task { a.at.cmp(b.at) } else { a.seq.cmp(b.seq) }
+    }
+    if !(query is .AllTasks) { entries.reverse() }
+    StoredHistory { snapshot: state.snapshot.clone(), entries }
+}
+
 /// An in-memory Storage layer. Each provided layer owns one snapshot; handles and transactions
 /// share it through a mutex. Optimistic base versions prevent two writers from losing changes.
 pub layer Storage.Memory: Storage {
@@ -625,32 +746,23 @@ pub layer Storage.Memory: Storage {
         }
     }
 
-    fn begin(handle: StorageHandle) -> StorageTransaction fails { Error } {
+    fn history(handle: StorageHandle, query: HistoryQuery) -> StoredHistory fails { Error } {
+        state.with_mutex { mut current => read_memory_history(current, handle, query)? }
+    }
+
+    fn set_actor(handle: StorageHandle, actor: str) fails { Error } {
         state.with_mutex { mut current =>
             require_handle(current, handle)?
-            let snapshot = current.snapshot.clone()
-            StorageTransaction {
-                snapshot: snapshot.clone(),
-                handle,
-                base_version: snapshot.data_version,
-            }
+            current.actor = actor.clone()
         }
     }
 
+    fn begin(handle: StorageHandle) -> StorageTransaction fails { Error } {
+        state.with_mutex { mut current => begin_memory(current, handle)? }
+    }
+
     fn commit(move transaction: StorageTransaction) -> u64 fails { Error } {
-        let StorageTransaction { snapshot, handle, base_version } = move transaction
-        state.with_mutex { mut current =>
-            require_handle(current, handle)?
-            if base_version != current.snapshot.data_version {
-                fail store_error(.Conflict, "The in-memory snapshot changed before commit.")
-            }
-            let next = snapshot
-            if next != current.snapshot {
-                next.data_version = current.snapshot.data_version + 1
-                current.snapshot = move next
-            }
-            current.snapshot.data_version
-        }
+        state.with_mutex { mut current => commit_memory(mut current, move transaction)? }
     }
 
     fn rollback(move _transaction: StorageTransaction) {
@@ -689,10 +801,23 @@ priv fn storage_snapshot() -> Snapshot needs { Storage } fails { Error } {
     snapshot
 }
 
-/// Runs one core mutation through the neutral begin/commit/rollback boundary. A callback failure
-/// rolls back its private snapshot; a commit conflict leaves the winning snapshot untouched.
+/// Runs one core mutation and records in history what it changed.
 priv fn storage_mutate<R>(
     f: (mut Snapshot) -> Result<R, Error> from { f },
+) -> R needs { Storage, std.sys.Clock } fails { Error } {
+    storage_transact { mut transaction =>
+        let at = std.time.wall_ns() / 1000000
+        let before = transaction.snapshot.clone()
+        let result = f(mut transaction.snapshot)
+        if result is .Ok(_) { record_edits(mut transaction, before, at) }
+        result
+    }?
+}
+
+/// Runs one change through the neutral begin/commit/rollback boundary. A callback failure rolls
+/// back its private transaction; a commit conflict leaves the winning snapshot untouched.
+priv fn storage_transact<R>(
+    f: (mut StorageTransaction) -> Result<R, Error> from { f },
 ) -> R needs { Storage } fails { Error } {
     let handle = Storage.open("")?
     let transaction = try {
@@ -703,7 +828,7 @@ priv fn storage_mutate<R>(
             fail e
         }
     }
-    match f(mut transaction.snapshot) {
+    match f(mut transaction) {
         .Err(e) => {
             Storage.rollback(move transaction)
             Storage.close(move handle)
@@ -766,19 +891,19 @@ pub fn create_project(draft: NewProject) -> Project needs { Storage, std.sys.Clo
     storage_mutate { mut snapshot => try create_project_snapshot(mut snapshot, draft, at) }?
 }
 
-pub fn update_project(edited: Project) -> Project needs { Storage } fails { Error } {
+pub fn update_project(edited: Project) -> Project needs { Storage, std.sys.Clock } fails { Error } {
     storage_mutate { mut snapshot => try update_project_snapshot(mut snapshot, edited) }?
 }
 
-pub fn rename_project(id: str, name: str) -> Project needs { Storage } fails { Error } {
+pub fn rename_project(id: str, name: str) -> Project needs { Storage, std.sys.Clock } fails { Error } {
     storage_mutate { mut snapshot => try rename_project_snapshot(mut snapshot, id, name) }?
 }
 
-pub fn move_project(id: str, index: u32) -> Vec<Project> needs { Storage } fails { Error } {
+pub fn move_project(id: str, index: u32) -> Vec<Project> needs { Storage, std.sys.Clock } fails { Error } {
     storage_mutate { mut snapshot => try move_project_snapshot(mut snapshot, id, index) }?
 }
 
-pub fn set_project_archived(id: str, archived: bool) -> Project needs { Storage } fails { Error } {
+pub fn set_project_archived(id: str, archived: bool) -> Project needs { Storage, std.sys.Clock } fails { Error } {
     storage_mutate { mut snapshot => try set_project_archived_snapshot(mut snapshot, id, archived) }?
 }
 
@@ -787,11 +912,11 @@ pub fn lanes(project_id: str) -> Vec<Lane> needs { Storage } fails { Error } {
     lanes_from_snapshot(snapshot, project_id)
 }
 
-pub fn create_lane(project_id: str, name: str, status: TaskStatus) -> Lane needs { Storage } fails { Error } {
+pub fn create_lane(project_id: str, name: str, status: TaskStatus) -> Lane needs { Storage, std.sys.Clock } fails { Error } {
     storage_mutate { mut snapshot => try create_lane_snapshot(mut snapshot, project_id, name, status) }?
 }
 
-pub fn rename_lane(id: str, name: str) -> Lane needs { Storage } fails { Error } {
+pub fn rename_lane(id: str, name: str) -> Lane needs { Storage, std.sys.Clock } fails { Error } {
     storage_mutate { mut snapshot => try rename_lane_snapshot(mut snapshot, id, name) }?
 }
 
@@ -800,7 +925,7 @@ pub fn set_lane_status(id: str, status: TaskStatus) -> Lane needs { Storage, std
     storage_mutate { mut snapshot => try set_lane_status_snapshot(mut snapshot, id, status, at) }?
 }
 
-pub fn move_lane(id: str, index: u32) -> Vec<Lane> needs { Storage } fails { Error } {
+pub fn move_lane(id: str, index: u32) -> Vec<Lane> needs { Storage, std.sys.Clock } fails { Error } {
     storage_mutate { mut snapshot => try move_lane_snapshot(mut snapshot, id, index) }?
 }
 
@@ -1184,11 +1309,11 @@ pub fn create_task(lane_id: str, title: str, at_top: bool) -> Task needs { Stora
     storage_mutate { mut snapshot => try create_task_snapshot(mut snapshot, lane_id, title, at_top, at) }?
 }
 
-pub fn update_task(edited: Task) -> Task needs { Storage } fails { Error } {
+pub fn update_task(edited: Task) -> Task needs { Storage, std.sys.Clock } fails { Error } {
     storage_mutate { mut snapshot => try update_task_snapshot(mut snapshot, edited) }?
 }
 
-pub fn update_task_from(base: Task, edited: Task) -> Task needs { Storage } fails { Error } {
+pub fn update_task_from(base: Task, edited: Task) -> Task needs { Storage, std.sys.Clock } fails { Error } {
     storage_mutate { mut snapshot => try update_task_from_snapshot(mut snapshot, base, edited) }?
 }
 
@@ -1197,7 +1322,7 @@ priv const CHECKED_SAVE_ATTEMPTS: u32 = 3
 /// Like `update_task_from`, but fails with `.Conflict` and `Error.conflict` instead of overwriting
 /// another writer's edit to a field the caller also changed. A lost commit race is checked again
 /// on a fresh snapshot; a `.Conflict` without `Error.conflict` means the attempts ran out.
-pub fn update_task_checked(base: Task, edited: Task) -> Task needs { Storage } fails { Error } {
+pub fn update_task_checked(base: Task, edited: Task) -> Task needs { Storage, std.sys.Clock } fails { Error } {
     loop (attempt: u32 = 1) {
         let result = try storage_mutate { mut snapshot => try update_task_checked_snapshot(mut snapshot, base, edited) }
         match result {
@@ -1222,7 +1347,7 @@ pub fn set_task_status(id: str, status: TaskStatus) -> Task needs { Storage, std
     storage_mutate { mut snapshot => try set_task_status_snapshot(mut snapshot, id, status, at) }?
 }
 
-pub fn set_task_labels(id: str, label_ids: Vec<str>) -> Task needs { Storage } fails { Error } {
+pub fn set_task_labels(id: str, label_ids: Vec<str>) -> Task needs { Storage, std.sys.Clock } fails { Error } {
     storage_mutate { mut snapshot => try set_task_labels_snapshot(mut snapshot, id, label_ids) }?
 }
 
@@ -1231,7 +1356,7 @@ pub fn archive_task(id: str) -> Task needs { Storage, std.sys.Clock } fails { Er
     storage_mutate { mut snapshot => try archive_task_snapshot(mut snapshot, id, at) }?
 }
 
-pub fn restore_task(id: str) -> Task needs { Storage } fails { Error } {
+pub fn restore_task(id: str) -> Task needs { Storage, std.sys.Clock } fails { Error } {
     storage_mutate { mut snapshot => try restore_task_snapshot(mut snapshot, id) }?
 }
 
@@ -1240,15 +1365,15 @@ pub fn labels(project_id: str) -> Vec<Label> needs { Storage } fails { Error } {
     labels_from_snapshot(snapshot, project_id)
 }
 
-pub fn create_label(project_id: str, name: str, color: str) -> Label needs { Storage } fails { Error } {
+pub fn create_label(project_id: str, name: str, color: str) -> Label needs { Storage, std.sys.Clock } fails { Error } {
     storage_mutate { mut snapshot => try create_label_snapshot(mut snapshot, project_id, name, color) }?
 }
 
-pub fn update_label(edited: Label) -> Label needs { Storage } fails { Error } {
+pub fn update_label(edited: Label) -> Label needs { Storage, std.sys.Clock } fails { Error } {
     storage_mutate { mut snapshot => try update_label_snapshot(mut snapshot, edited) }?
 }
 
-pub fn delete_label(id: str) -> () needs { Storage } fails { Error } {
+pub fn delete_label(id: str) -> () needs { Storage, std.sys.Clock } fails { Error } {
     storage_mutate { mut snapshot => try delete_label_snapshot(mut snapshot, id) }?
 }
 
@@ -1257,18 +1382,18 @@ pub fn modules(project_id: str) -> Vec<Module> needs { Storage } fails { Error }
     modules_from_snapshot(snapshot, project_id)
 }
 
-pub fn create_module(project_id: str, name: str, description: str) -> Module needs { Storage } fails { Error } {
+pub fn create_module(project_id: str, name: str, description: str) -> Module needs { Storage, std.sys.Clock } fails { Error } {
     storage_mutate { mut snapshot => try create_module_snapshot(mut snapshot, project_id, name, description) }?
 }
 
-pub fn update_module(edited: Module) -> Module needs { Storage } fails { Error } {
+pub fn update_module(edited: Module) -> Module needs { Storage, std.sys.Clock } fails { Error } {
     storage_mutate { mut snapshot => try update_module_snapshot(mut snapshot, edited) }?
 }
 
-pub fn set_module_archived(id: str, archived: bool) -> Module needs { Storage } fails { Error } {
+pub fn set_module_archived(id: str, archived: bool) -> Module needs { Storage, std.sys.Clock } fails { Error } {
     storage_mutate { mut snapshot => try set_module_archived_snapshot(mut snapshot, id, archived) }?
 }
 
-pub fn delete_module(id: str) -> () needs { Storage } fails { Error } {
+pub fn delete_module(id: str) -> () needs { Storage, std.sys.Clock } fails { Error } {
     storage_mutate { mut snapshot => try delete_module_snapshot(mut snapshot, id) }?
 }

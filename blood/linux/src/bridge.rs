@@ -196,6 +196,26 @@ pub struct Task {
     pub agent_session: String,
 }
 
+/// One history entry of a task, project, lane, label or module.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub struct Change {
+    /// The argument of `restore_change`.
+    pub change: String,
+    pub item: String,
+    pub item_id: String,
+    pub at: i64,
+    pub field: String,
+    pub old_value: String,
+    pub new_value: String,
+    /// Empty for the person using this app.
+    pub actor: String,
+    pub outcome: String,
+    pub reason: String,
+    /// Whether `restore_change` would succeed now.
+    pub restorable: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BridgeError {
     pub kind: String,
@@ -457,6 +477,46 @@ impl Bridge {
         }
         self.call_typed("archive_task", Some(&Args { id }))
     }
+
+    /// Records `actor` on every later change through this bridge. Empty for the person using it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn set_actor(&self, actor: &str) -> Result<(), BridgeError> {
+        #[derive(Serialize)]
+        struct Args<'a> {
+            actor: &'a str,
+        }
+        self.call_typed("set_actor", Some(&Args { actor }))
+    }
+
+    /// Newest first.
+    #[cfg_attr(not(test), allow(dead_code))] // The redesigned UI shows history.
+    pub fn task_history(&self, task_id: &str) -> Result<Vec<Change>, BridgeError> {
+        #[derive(Serialize)]
+        struct Args<'a> {
+            task_id: &'a str,
+        }
+        self.call_typed("task_history", Some(&Args { task_id }))
+    }
+
+    /// The changes to a project, its lanes, labels and modules, newest first.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn project_history(&self, project_id: &str) -> Result<Vec<Change>, BridgeError> {
+        #[derive(Serialize)]
+        struct Args<'a> {
+            project_id: &'a str,
+        }
+        self.call_typed("project_history", Some(&Args { project_id }))
+    }
+
+    /// Makes the value that `change` set the value again, as a new edit.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn restore_change(&self, change: &str) -> Result<(), BridgeError> {
+        #[derive(Serialize)]
+        struct Args<'a> {
+            change: &'a str,
+        }
+        self.call_typed("restore_change", Some(&Args { change }))
+    }
 }
 
 impl Drop for Bridge {
@@ -552,7 +612,7 @@ mod tests {
         let malformed = bridge.call_raw("projects", Some("{not json")).unwrap_err();
         assert!(malformed.contains("bad_call"), "{malformed}");
         let unsupported = bridge
-            .call_raw("task_history", Some(r#"{"task_id":"task-1"}"#))
+            .call_raw("claim_task", Some(r#"{"id":"task-1"}"#))
             .unwrap_err();
         assert!(unsupported.contains("unsupported"), "{unsupported}");
     }
@@ -835,5 +895,68 @@ mod tests {
         let merged = bridge.update_task_from(&base, &title_edit).unwrap();
         assert_eq!(merged.title, "Renamed");
         assert_eq!(merged.notes, "Saved concurrently");
+    }
+
+    #[test]
+    fn history_names_the_actor_and_restores_a_change() {
+        let bridge = Bridge::open("").expect("open in-memory core");
+        let project = bridge.create_project("History", None).unwrap();
+        let lanes = bridge.lanes(&project.id).unwrap();
+        let task = bridge.create_task(&lanes[1].id, "Ship", false).unwrap();
+        bridge.set_actor("claude").unwrap();
+        bridge.move_task(&task.id, &lanes[2].id, 0).unwrap();
+        bridge.set_actor("").unwrap();
+        bridge.move_task(&task.id, &lanes[3].id, 0).unwrap();
+
+        let history = bridge.task_history(&task.id).unwrap();
+        let shown: Vec<_> = history
+            .iter()
+            .map(|entry| {
+                (
+                    entry.change.as_str(),
+                    entry.field.as_str(),
+                    entry.old_value.as_str(),
+                    entry.new_value.as_str(),
+                    entry.actor.as_str(),
+                    entry.restorable,
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            vec![
+                ("t3", "status", "In Progress", "Done", "", true),
+                ("t2", "status", "To Do", "In Progress", "claude", true),
+                ("t1", "created", "", "To Do", "", false),
+            ]
+        );
+        assert_eq!(
+            (history[0].item.as_str(), &history[0].item_id),
+            ("task", &task.id)
+        );
+
+        bridge.restore_change("t2").unwrap();
+        assert_eq!(
+            bridge.tasks(&project.id).unwrap()[0].status,
+            TaskStatus::Doing
+        );
+        let after = bridge.task_history(&task.id).unwrap();
+        assert_eq!(after.len(), 4);
+        assert_eq!(after[1..], history[..]);
+
+        let version = bridge.data_version().unwrap();
+        assert_eq!(
+            bridge.restore_change("t1").unwrap_err().kind,
+            "invalid_input"
+        );
+        assert_eq!(bridge.restore_change("t99").unwrap_err().kind, "not_found");
+        assert_eq!(bridge.data_version().unwrap(), version);
+
+        let changes = bridge.project_history(&project.id).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(
+            (changes[0].change.as_str(), changes[0].item.as_str()),
+            ("e1", "project")
+        );
     }
 }

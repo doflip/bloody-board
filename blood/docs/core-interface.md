@@ -188,28 +188,39 @@ the authorized agent-facing claim operation described in section 4.4.
 
 #### History and change records
 
-History is append-only. A task change contains:
+History records what changed, who changed it, and when. Every core mutation adds entries for what
+it changed, indirect changes included (a deleted lane moving its tasks). A changed position is not
+recorded. Entries are not part of `Snapshot`; they are read by query (section 4.4). A `Change` is:
 
 | Field | Type | Contract |
 | --- | --- | --- |
-| `task_id` | `TaskId` | Task affected by the change. |
+| `change` | `ChangeId` | `t<seq>` for a task's entry, `e<seq>` for any other; `seq` is store-local. The argument of `restore_change`. |
+| `item` | `str` | `task`, `project`, `lane`, `label`, `module`, or `cycle`; OpenBoard also writes other kinds. |
+| `item_id` | `str` | Id of that item. |
 | `at` | `Timestamp` | Change time. |
-| `field` | `str` | Stable field/event name, such as `created`, `title`, `status`, `labels`, `module`, `archived`, or `restored`. |
+| `field` | `str` | Stable field/event name (below). |
 | `old_value`, `new_value` | `str` | Human-readable before/after values, retained even if a named entity is later renamed. |
-| `actor` | `str` | Actor identity; empty for a local UI edit when appropriate. |
-| `outcome` | `str` | Optional `applied`, `older`, `refused`, or `renumbered` for imported/remote changes. |
-| `seq` | `i64` | Store-local sequence used to form `t<seq>`; omitted from portable exports. |
+| `actor` | `str` | Who made the change (`set_actor`); empty for the person using the app. |
+| `outcome` | `str` | Empty, or `applied`, `older`, `refused`, or `renumbered` for imported/remote changes. |
+| `reason` | `str` | Empty for every entry this core writes; kept as stored otherwise. |
+| `restorable` | `bool` | Whether `restore_change` would succeed now. |
 
-Raw before/after values may be retained internally for reliable restoration after renames, but
-they are not a substitute for the display values and are not required in OpenBoard JSON. Project
-and other entity history uses the same principles with an entity kind/id and `e<seq>` change ids.
-History queries return newest first for a UI; export order is chronological where the reference
-requires it.
+A task's fields are `created` (`new_value` is the lane name), `title`, `notes`, `type`,
+`priority`, `due date`, `module`, `labels`, `status`, `archived`, and `restored`. `status` shows
+lane names, `type` and `priority` show display names (such as `No priority`), and `labels` shows
+the sorted label names joined with `, `. Deleting a label or module adds no entry to its tasks.
 
-Restoration is a new change, never a rewrite of history. It must be possible to restore a deleted
-or replaced value when the referenced entity still exists, and to recover a deleted entity where
-the compatibility contract requires it. History and undo behavior is implemented and tested in
-BB-9, not by this document.
+Projects, lanes, labels, and modules record `created` and `deleted` (the name is the new or old
+value), `archived` and `restored`, and one entry per edited field under its export name, such as
+`name` or `color`. What is created or goes together with its project has no entry of its own. A
+deleted item's entry keeps a copy of the record. Unlike this core, OpenBoard's local edits record
+only the deletions of these items; it can read and restore the other entries.
+
+A `title` or `notes` edit extends the task's latest entry, instead of adding one, when that entry
+has the same field and actor, no outcome, and is less than 60 seconds old; an edit back to where
+that entry began removes it. Otherwise entries are only added, except that a task takes its
+history with it when it is removed and an import replaces history (section 7.2). Raw before/after
+values are kept for restoring after renames; they are not in `Change` or in OpenBoard JSON.
 
 ## 4. Core operations
 
@@ -281,12 +292,30 @@ opaque ids.
 
 | Operation | Contract |
 | --- | --- |
-| `task_history(task_id) -> Vec<Change>` | Task history, newest first; archived tasks retain it. |
-| `project_history(project_id) -> Vec<Change>` | Project/lane/label/module history when those entity changes are implemented. |
-| `restore_change(change: ChangeId)` | Restore the prior value or entity as a new edit; invalid/missing changes fail without writing. |
+| `set_actor(actor)` | Record this trimmed name on later changes made through the same open store; empty is the local user. |
+| `task_history(task_id) -> Vec<Change>` | Task history, newest first; archived tasks retain it. An unknown id has none. |
+| `project_history(project_id) -> Vec<Change>` | History of the project and its lanes, labels, modules, and cycles (and removed tasks), newest first. |
+| `restore_change(change: ChangeId)` | Make the value the entry set the value again, or bring back what it deleted, as a new edit; a failure writes nothing. |
 | `claim_task(id, agent, claim?, force?) -> ClaimResult` | Atomically check ownership, move to the first In Progress lane when needed, and return a session-specific claim credential. |
 | `release_task(id, agent?, claim?) -> Task` | Release only the matching session when credentials are supplied; leave the task in its lane and make it idle. |
 | `set_agent_session(id, session, agent?, claim?) -> Task` | Change a held task between working and blocked only for the matching owner. |
+
+Restoring sets the entry's `new_value`; to undo a change, restore the earlier entry that set the
+value wanted. The old entries stay and the edit gets its own: a restored `title` or `notes` never
+extends or removes the latest entry, as it can in OpenBoard. It passes the usual validation. In
+addition:
+
+- A value that is already current succeeds and records nothing. A `status` restore puts the task
+  at the top of that lane, even if it is in it already.
+- Lanes and modules are found by id, or by name for entries without raw values (imported ones).
+  A `labels` restore sets those of the entry's labels that still exist.
+- A `deleted` entry brings back a lane, label, module, or cycle, but not the assignments tasks had
+  to it. A lane keeps its old `sort_order`; a tie with another lane is broken by id (OpenBoard
+  leaves it open). A project or task that is gone cannot come back.
+- Errors: a `change` that is not `t<seq>` or `e<seq>` is `invalid_input`, and one with no entry is
+  `not_found`. A target that is gone (or, for `deleted`, already here) and an entry with nothing to
+  restore, such as `created`, are `invalid_input`. A task's `cycle` and `commit ID` entries, other
+  kinds of item, and moving a task an agent holds are `unsupported`.
 
 Claims are part of the eventual core contract (BB-10), but are not GTK operations. A claim is
 refused for archived or Done tasks and while another agent session holds the task, unless an
@@ -310,9 +339,11 @@ implementation work):
 | Adapter operation | Required semantics |
 | --- | --- |
 | `open(location)` | Open an adapter-specific location and return an opaque handle. Core does not interpret the location. |
-| `read(handle)` | Return one consistent, format-neutral snapshot of the domain records, history, and local metadata. |
-| `begin(handle)` | Start a transaction in which a core mutation can read and write neutral records. |
-| `commit(move transaction)` | Atomically commit all changes and return the new local `data_version`; failure rolls back the whole mutation. |
+| `read(handle)` | Return one consistent, format-neutral snapshot of the domain records and local metadata. |
+| `history(handle, query)` | Return the queried history entries and the snapshot of the same moment. Inside this session's transaction it does not see uncommitted changes. |
+| `set_actor(handle, actor)` | Set the actor of the transactions that begin later in this session. |
+| `begin(handle)` | Start a transaction in which a core mutation can read and write neutral records; it carries the actor and the history steps to apply. |
+| `commit(move transaction)` | Atomically commit all changes, history included, and return the new local `data_version`; failure rolls back the whole mutation. |
 | `rollback(move transaction)` | Discard an uncommitted transaction without changing the visible snapshot. |
 | `data_version(handle)` | Return the current local version for change detection. |
 | `close(move handle)` | Release the handle exactly once; pending work is finished or rolled back according to adapter rules. |
@@ -352,6 +383,10 @@ with its folder if missing and readable only by its owner.
   held elsewhere is waited for up to 5 seconds, then reported as a `Storage` error. `commit` writes
   only the rows that differ, by primary key, so columns and tables that `Snapshot` has no field for
   keep their data. The order of a task's labels is not kept as such: a new order alone is no change.
+- **History.** Entries are written in the same transaction and commit as the change they describe:
+  task entries in `task_change`, all others in `entity_change`. Their `device`, `clock`, and `origin`
+  columns are left empty. The tables `change_feed` and `field_clock` are not written, and `device`
+  only gets its id when the file is created.
 - **Crash safety.** A write-ahead log, synced at every commit. When COMMIT fails, the adapter reopens
   the file and looks for the commit's token. It reports the change as saved, as not saved, or, if the
   file cannot be read, as unconfirmed. It never repeats a write.
@@ -424,6 +459,18 @@ are `bad_call`; they must not silently fall back to another implementation. Doma
 the field names and lowercase enum values above. Optional arguments may be omitted or null where
 the operation documentation permits it.
 
+The history methods are:
+
+| Method | Arguments | `ok` value | Errors |
+| --- | --- | --- | --- |
+| `set_actor` | `{"actor": str}` | `null` | |
+| `task_history` | `{"task_id": str}` | array of `Change`, newest first | |
+| `project_history` | `{"project_id": str}` | array of `Change`, newest first | |
+| `restore_change` | `{"change": str}` | `null` | `invalid_input`, `not_found`, `unsupported` (section 4.4) |
+
+A missing argument is `bad_call`, and any of them can report `storage`. A `Change` object has every
+field of section 3.3: `at` is a number, `restorable` a boolean, and the rest are strings.
+
 `update_task_checked` takes the same arguments as `update_task_from` (`base`, `task`). Only its
 field conflict adds members to the error object; every other error has just `kind` and `message`:
 
@@ -460,7 +507,8 @@ behavior, including:
 - the lane/status invariants, default lanes, completion timestamps, archive/restore behavior,
   label/module ownership checks, and validation/defaults;
 - editable-field patch behavior so an editor does not overwrite unrelated concurrent changes;
-- append-only history, actor/outcome metadata, and restoration as a new edit;
+- history with its merging of consecutive text edits, actor/outcome metadata, and restoration as a
+  new edit;
 - claim ownership/session rules when claims are implemented, without changing surrounding agent
   tools.
 
@@ -485,6 +533,11 @@ extension, and scoped sanitization policy lives in
   ordering, and history where the corresponding feature is implemented. Follow OpenBoard's
   merge/replace atomicity and validation behavior for `import_json` when that operation is
   implemented.
+- A store export writes its tasks' history, oldest first; project, lane, label, and module history
+  is not exported. A store import requires `task_id`, `at`, and `field` in every history entry.
+  `Replace` replaces all task history with the file's and adds `deleted` entries for the records it
+  removes; `Merge` replaces the history of the tasks the file has entries for and records nothing
+  else. Entries of tasks not in the store afterwards are dropped.
 - Do not silently drop fields for unsupported features. See
   [`openboard-json-policy.md`](openboard-json-policy.md) for the opaque-collection, unknown
   extension, and scoped secret-stripping rules. Any Blood-specific extension is versioned and
@@ -527,8 +580,8 @@ For this document and the initial MVP, the following are non-goals:
   full Linux frontend parity (BB-7, BB-14, and BB-15).
 - Implementing search, links/evidence, cycles, pins, attachments, connectors/sync, or Git
   repository/commit behavior (BB-11 through BB-13 and related later work).
-- Implementing history/undo or claims in this change (BB-9 and BB-10); their interface is recorded
-  here so later work does not invent incompatible semantics.
+- Implementing claims in this change (BB-10); their interface is recorded here so later work does
+  not invent incompatible semantics.
 - Changing packaging, installation, release, account/cloud, analytics, or sync infrastructure.
 
 These are scope boundaries, not permission to lose data or break an operation that a later phase

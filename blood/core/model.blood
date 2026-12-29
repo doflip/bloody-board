@@ -237,6 +237,17 @@ pub fn priority_text(priority: Priority) -> str {
     }
 }
 
+/// The name people see, in history too.
+pub fn priority_name(priority: Priority) -> str {
+    match priority {
+        .NoPriority => "No priority",
+        .Low => "Low",
+        .Medium => "Medium",
+        .High => "High",
+        .Urgent => "Urgent",
+    }
+}
+
 pub fn parse_priority(value: str) -> Option<Priority> {
     if value == "none" || value == "normal" { Option.Some(Priority.NoPriority) }
     else if value == "low" { Option.Some(Priority.Low) }
@@ -252,6 +263,16 @@ pub fn task_kind_text(kind: TaskKind) -> str {
         .Bug => "bug",
         .Feature => "feature",
         .Improvement => "improvement",
+    }
+}
+
+/// The name people see, in history too.
+pub fn task_kind_name(kind: TaskKind) -> str {
+    match kind {
+        .Task => "Task",
+        .Bug => "Bug",
+        .Feature => "Feature",
+        .Improvement => "Improvement",
     }
 }
 

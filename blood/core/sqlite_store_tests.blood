@@ -62,6 +62,20 @@ priv layer Adapter(in_file: bool): Storage
         }
     }
 
+    fn history(handle: StorageHandle, query: HistoryQuery) -> StoredHistory fails { Error } {
+        match adapter {
+            .Memory => Storage.history(handle, query)?,
+            .File(file) => provide { FileStorage(file.state) } { Storage.history(handle, query)? },
+        }
+    }
+
+    fn set_actor(handle: StorageHandle, actor: str) fails { Error } {
+        match adapter {
+            .Memory => Storage.set_actor(handle, actor)?,
+            .File(file) => provide { FileStorage(file.state) } { Storage.set_actor(handle, actor)? },
+        }
+    }
+
     fn begin(handle: StorageHandle) -> StorageTransaction fails { Error } {
         match adapter {
             .Memory => Storage.begin(handle)?,
@@ -299,7 +313,7 @@ test "columns and tables without a field survive edits moves archiving and lane 
                 UPDATE lane SET color = 'red';
                 INSERT INTO extra VALUES ('x', 'task-1');
                 INSERT INTO pin (id, project_id, task_id, sort_order) VALUES ('pin', 'project-1', 'task-1', 0);
-                INSERT INTO task_change (task_id, at, field, new_value) VALUES ('task-1', 5, 'title', 'Initial');
+                INSERT INTO task_change (task_id, at, field, new_value, actor, device, clock, origin) VALUES ('task-1', 5, 'title', 'Initial', 'other', 'd', 'c', 'o');
                 INSERT INTO item_link (id, source_item, kind, target_item, created_at) VALUES ('link', 'task-1', 'blocks', 'task-2', 1);
                 INSERT INTO outside_link (id, task_id, connector, outside_id, created_at) VALUES ('out', 'task-1', 'c', 'o', 1);
                 INSERT INTO attachment (id, task_id, filename, storage_key, size_bytes, created_at) VALUES ('att', 'task-1', 'f', 'k', 1, 1);
@@ -310,7 +324,7 @@ test "columns and tables without a field survive edits moves archiving and lane 
                 SELECT agent_claim, parent_id FROM task WHERE id = 'task-1'
                 UNION ALL SELECT id, task_id FROM extra
                 UNION ALL SELECT id, task_id FROM pin
-                UNION ALL SELECT field, new_value FROM task_change
+                UNION ALL SELECT field, new_value || device || clock || origin FROM task_change WHERE actor = 'other'
                 UNION ALL SELECT source_item, target_item FROM item_link
                 UNION ALL SELECT id, task_id FROM outside_link
                 UNION ALL SELECT id, task_id FROM attachment
@@ -319,7 +333,7 @@ test "columns and tables without a field survive edits moves archiving and lane 
                 UNION ALL SELECT color, count(*) FROM lane GROUP BY color
             "
             let before = outside_rows(path, unmodelled)?
-            assert before.starts_with("claim-1|task-2\nx|task-1\npin|task-1\ntitle|Initial")
+            assert before.starts_with("claim-1|task-2\nx|task-1\npin|task-1\ntitle|Initialdco")
 
             let id = fixture.task.id
             let _ = update_task(with_field(fixture, stored_task(id)?, "title", 0))?
@@ -784,6 +798,10 @@ test "a save on a failing disk always reports what the file really holds" {
                 }
                 let stored = stored_file(path)?.projects[0].name
                 let kept = stored_file(after_cut)?.projects[0].name
+                // The change and its history entry are saved together or not at all.
+                let entries = "SELECT count(*) FROM entity_change WHERE field = 'name'"
+                assert outside_rows(path, entries)? == (if stored == "After" { "1" } else { "0" })
+                assert outside_rows(after_cut, entries)? == (if kept == "After" { "1" } else { "0" })
                 assert outside_rows(path, "PRAGMA integrity_check")? == "ok"
                 match reported_name(result) {
                     .Some(expected) => {

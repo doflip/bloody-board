@@ -274,6 +274,7 @@ priv linear struct FileState {
     priv handles: Vec<u64>
     priv next_handle: u64
     priv writer: Option<FileWriter>
+    priv actor: str
     /// The data version we report, and the log header (`log_header`) it stands for.
     priv version: u64
     priv seen: Vec<u8>
@@ -602,6 +603,7 @@ priv fn open_state(path: str) -> FileState needs { std.sys.Fs, std.sys.Random } 
         handles: [],
         next_handle: 1,
         writer: .None,
+        actor: "",
         version: stored.snapshot.data_version,
         seen: log_header(path),
     }
@@ -1114,6 +1116,108 @@ priv fn add_token(tokens: str, token: str) -> str {
     std.text.join(out, " ")
 }
 
+// ---- history ----------------------------------------------------------------------------------
+
+/// The columns that both history tables have. Device sync fills `device`, `clock` and `origin`, and we
+/// leave them alone.
+priv const CHANGE_COLUMNS: str = "seq, at, field, old_value, new_value, actor, outcome, reason, old_raw, new_raw"
+
+priv fn query_history(mut db: bsqlite.Database, path: str, query: HistoryQuery) -> Vec<HistoryEntry> needs { std.sys.Fs } fails { FileFault } {
+    let tasks = "SELECT ${CHANGE_COLUMNS}, 'task', task_id, '' FROM task_change"
+    let items = "SELECT ${CHANGE_COLUMNS}, entity, entity_id, project_id FROM entity_change"
+    match query {
+        .Task(id) => read_entries(mut db, path, .Task, "${tasks} WHERE task_id = ?1 ORDER BY at DESC, seq DESC", [text_value(id)])?,
+        .Project(id) => read_entries(mut db, path, .Item, "${items} WHERE project_id = ?1 ORDER BY seq DESC", [text_value(id)])?,
+        .One(.Task, seq) => read_entries(mut db, path, .Task, "${tasks} WHERE seq = ?1", [int_value(seq)])?,
+        .One(.Item, seq) => read_entries(mut db, path, .Item, "${items} WHERE seq = ?1", [int_value(seq)])?,
+        .AllTasks => read_entries(mut db, path, .Task, "${tasks} ORDER BY at, seq", [])?,
+    }
+}
+
+priv fn read_entries(
+    mut db: bsqlite.Database,
+    path: str,
+    log: HistoryLog,
+    sql: str,
+    values: Vec<bsqlite.OwnedVal>,
+) -> Vec<HistoryEntry> needs { std.sys.Fs } fails { FileFault } {
+    let rows = try { db.query_params(sql, values.view_of())? } catch { e => fail sqlite_fault(path, e) }
+    let out: Vec<HistoryEntry> = []
+    for i in 0..rows.len() {
+        out.push(HistoryEntry {
+            log,
+            seq: cell_int(rows, path, i, 0)?,
+            at: cell_int(rows, path, i, 1)?,
+            field: cell_text(rows, path, i, 2)?,
+            old_value: cell_text(rows, path, i, 3)?,
+            new_value: cell_text(rows, path, i, 4)?,
+            actor: cell_text(rows, path, i, 5)?,
+            outcome: cell_text(rows, path, i, 6)?,
+            reason: cell_text(rows, path, i, 7)?,
+            old_raw: cell_text(rows, path, i, 8)?,
+            new_raw: cell_text(rows, path, i, 9)?,
+            item: cell_text(rows, path, i, 10)?,
+            item_id: cell_text(rows, path, i, 11)?,
+            project_id: cell_text(rows, path, i, 12)?,
+        })
+    }
+    out
+}
+
+/// Returns the number of rows written.
+priv fn write_history(mut db: bsqlite.Database, path: str, steps: Vec<HistoryStep>) -> u64 needs { std.sys.Fs } fails { FileFault } {
+    let count: u64 = 0
+    for step in steps {
+        match step {
+            .Add(entry) => {
+                add_entry(mut db, path, entry)?
+                count += 1
+            },
+            .AddText(entry) => {
+                let latest = read_entries(mut db, path, .Task, "SELECT ${CHANGE_COLUMNS}, 'task', task_id, '' FROM task_change WHERE task_id = ?1 ORDER BY seq DESC LIMIT 1", [text_value(entry.item_id)])?
+                let last: Option<HistoryEntry> = if latest.is_empty() { Option.None } else { Option.Some(latest[0].clone()) }
+                match merge_text(last, entry) {
+                    .Insert => add_entry(mut db, path, entry)?,
+                    .Undo(seq) => write_row(mut db, path, "DELETE FROM task_change WHERE seq = ?1", [int_value(seq)])?,
+                    .Extend(seq) => write_row(mut db, path, "UPDATE task_change SET new_value = ?2, at = ?3 WHERE seq = ?1", [int_value(seq), text_value(entry.new_value), int_value(entry.at)])?,
+                }
+                count += 1
+            },
+            .ClearTask(id) => count += clear_entries(mut db, path, "DELETE FROM task_change WHERE task_id = ?1", [text_value(id)])?,
+            .ClearAllTasks => count += clear_entries(mut db, path, "DELETE FROM task_change", [])?,
+        }
+    }
+    count
+}
+
+priv fn clear_entries(mut db: bsqlite.Database, path: str, sql: str, values: Vec<bsqlite.OwnedVal>) -> u64 needs { std.sys.Fs } fails { FileFault } {
+    let count = try { db.exec_params(sql, values.view_of())? } catch { e => fail sqlite_fault(path, e) }
+    count.to_u64()
+}
+
+priv fn add_entry(mut db: bsqlite.Database, path: str, entry: HistoryEntry) needs { std.sys.Fs } fails { FileFault } {
+    let values: Vec<bsqlite.OwnedVal> = [
+        text_value(entry.item_id),
+        int_value(entry.at),
+        text_value(entry.field),
+        text_value(entry.old_value),
+        text_value(entry.new_value),
+        text_value(entry.actor),
+        text_value(entry.outcome),
+        text_value(entry.reason),
+        text_value(entry.old_raw),
+        text_value(entry.new_raw),
+    ]
+    match entry.log {
+        .Task => write_row(mut db, path, "INSERT INTO task_change (task_id, at, field, old_value, new_value, actor, outcome, reason, old_raw, new_raw) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)", values)?,
+        .Item => {
+            values.push(text_value(entry.item))
+            values.push(text_value(entry.project_id))
+            write_row(mut db, path, "INSERT INTO entity_change (entity_id, at, field, old_value, new_value, actor, outcome, reason, old_raw, new_raw, entity, project_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)", values)?
+        },
+    }
+}
+
 // ---- transactions -----------------------------------------------------------------------------
 
 priv fn require_file_handle(state: FileState, handle: u64) fails { Error } {
@@ -1144,6 +1248,32 @@ priv fn read_all(mut db: bsqlite.Database, path: str) -> StoredState needs { std
     run_sql(mut db, path, "BEGIN")?
     defer abandon(mut db)
     load_state(mut db, path)?
+}
+
+/// The entries `query` asks for and the snapshot, from one read transaction, or from the write
+/// transaction if this session has one.
+priv fn read_file_history(mut state: FileState, query: HistoryQuery) -> StoredHistory needs { std.sys.Fs, std.sys.Random } fails { FileFault } {
+    if state.writer is .Some(writer) {
+        let snapshot = writer.base.clone()
+        let db: bsqlite.Database = take_connection(mut state)?
+        defer give_back(mut state, move db)
+        return StoredHistory { snapshot, entries: query_history(mut db, state.path, query)? }
+    }
+    let db: bsqlite.Database = take_connection(mut state)?
+    notice_commits(mut state)
+    let found = try read_all_with(mut db, state.path, query)
+    if found is .Err(.Locked) { close_connection(move db) } else { give_back(mut state, move db) }
+    let (stored, entries) = found?
+    state.version = std.num.max(state.version, stored.snapshot.data_version)
+    let snapshot = stored.snapshot
+    snapshot.data_version = state.version
+    StoredHistory { snapshot, entries }
+}
+
+priv fn read_all_with(mut db: bsqlite.Database, path: str, query: HistoryQuery) -> (StoredState, Vec<HistoryEntry>) needs { std.sys.Fs } fails { FileFault } {
+    run_sql(mut db, path, "BEGIN")?
+    defer abandon(mut db)
+    (load_state(mut db, path)?, query_history(mut db, path, query)?)
 }
 
 /// Takes the write lock, then reads. From here to the end of the transaction no other program can
@@ -1181,11 +1311,12 @@ priv fn end_transaction(mut state: FileState) needs { std.sys.Fs } {
 
 /// Writes `next`, up to but not including COMMIT. Returns the commit's token, or `.None` if there was
 /// nothing to write.
-priv fn write_transaction(mut db: bsqlite.Database, path: str, writer: FileWriter, next: Snapshot, version: u64) -> Option<str>
+priv fn write_transaction(mut db: bsqlite.Database, path: str, writer: FileWriter, next: Snapshot, history: Vec<HistoryStep>, version: u64) -> Option<str>
     needs { std.sys.Fs, std.sys.Random } fails { FileFault } {
     if !db.is_in_transaction() { fail fault("The transaction on ${path} had already ended. Nothing was changed.") }
-    if next == writer.base { return Option.None }
+    if next == writer.base && history.is_empty() { return Option.None }
     let count = write_difference(mut db, path, writer.base, next)?
+    count += write_history(mut db, path, history)?
     if count == 0 && same_counters(writer.base, next) { return Option.None }
     let token = "${version}-${random_hex(path)?}"
     write_row(mut db, path, "UPDATE bloody_board_store SET data_version = ?1, next_project_id = ?2, next_lane_id = ?3, next_task_id = ?4, next_label_id = ?5, next_module_id = ?6, commit_tokens = ?7 WHERE id = 1", [
@@ -1200,7 +1331,7 @@ priv fn write_transaction(mut db: bsqlite.Database, path: str, writer: FileWrite
     Option.Some(token)
 }
 
-priv fn commit_file(mut state: FileState, handle: u64, next: Snapshot) -> u64
+priv fn commit_file(mut state: FileState, handle: u64, next: Snapshot, history: Vec<HistoryStep>) -> u64
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     let writer = match move state.writer.take() {
         .Some(current) => current,
@@ -1215,7 +1346,7 @@ priv fn commit_file(mut state: FileState, handle: u64, next: Snapshot) -> u64
         .Err(_) => fail file_error("The connection to ${state.path} was lost. Nothing was changed."),
     }
     let version = state.version + 1
-    let prepared = try write_transaction(mut db, state.path, writer, next, version)
+    let prepared = try write_transaction(mut db, state.path, writer, next, history, version)
     let token = match prepared {
         .Ok(.Some(token)) => token,
         .Ok(.None) => {
@@ -1322,15 +1453,28 @@ priv layer FileStorage(state: std.sync.Shared<std.sync.Mutex<FileState>>): Stora
         wait_for_lock(path) { state.with_mutex { mut current => try read_file(mut current) } }?
     }
 
+    fn history(handle: StorageHandle, query: HistoryQuery) -> StoredHistory fails { Error } {
+        let path = checked_path(state, handle)?
+        wait_for_lock(path) { state.with_mutex { mut current => try read_file_history(mut current, query) } }?
+    }
+
+    fn set_actor(handle: StorageHandle, actor: str) fails { Error } {
+        state.with_mutex { mut current =>
+            require_file_handle(current, handle.raw)?
+            current.actor = actor.clone()
+        }
+    }
+
     fn begin(handle: StorageHandle) -> StorageTransaction fails { Error } {
         let path = checked_path(state, handle)?
         let snapshot = wait_for_lock(path) { state.with_mutex { mut current => try begin_file(mut current, handle.raw) } }?
-        StorageTransaction { base_version: snapshot.data_version, snapshot, handle }
+        let actor = state.with_mutex { mut current => current.actor.clone() }
+        StorageTransaction { base_version: snapshot.data_version, snapshot, actor, handle }
     }
 
     fn commit(move transaction: StorageTransaction) -> u64 fails { Error } {
-        let StorageTransaction { snapshot, handle, .. } = move transaction
-        state.with_mutex { mut current => commit_file(mut current, handle.raw, snapshot)? }
+        let StorageTransaction { snapshot, history, handle, .. } = move transaction
+        state.with_mutex { mut current => commit_file(mut current, handle.raw, snapshot, history)? }
     }
 
     fn rollback(move transaction: StorageTransaction) {

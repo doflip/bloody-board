@@ -81,32 +81,23 @@ priv layer Storage.Bridge(state: std.sync.Shared<std.sync.Mutex<MemoryState>>): 
         }
     }
 
-    fn begin(handle: StorageHandle) -> StorageTransaction fails { Error } {
+    fn history(handle: StorageHandle, query: HistoryQuery) -> StoredHistory fails { Error } {
+        state.with_mutex { mut current => read_memory_history(current, handle, query)? }
+    }
+
+    fn set_actor(handle: StorageHandle, actor: str) fails { Error } {
         state.with_mutex { mut current =>
             require_handle(current, handle)?
-            let snapshot = current.snapshot.clone()
-            StorageTransaction {
-                snapshot: snapshot.clone(),
-                handle,
-                base_version: snapshot.data_version,
-            }
+            current.actor = actor.clone()
         }
     }
 
+    fn begin(handle: StorageHandle) -> StorageTransaction fails { Error } {
+        state.with_mutex { mut current => begin_memory(current, handle)? }
+    }
+
     fn commit(move transaction: StorageTransaction) -> u64 fails { Error } {
-        let StorageTransaction { snapshot, handle, base_version } = move transaction
-        state.with_mutex { mut current =>
-            require_handle(current, handle)?
-            if base_version != current.snapshot.data_version {
-                fail bridge_error(.Conflict, "The in-memory snapshot changed before commit.")
-            }
-            let next = snapshot
-            if next != current.snapshot {
-                next.data_version = current.snapshot.data_version + 1
-                current.snapshot = move next
-            }
-            current.snapshot.data_version
-        }
+        state.with_mutex { mut current => commit_memory(mut current, move transaction)? }
     }
 
     fn rollback(move _transaction: StorageTransaction) {
@@ -219,6 +210,22 @@ priv struct WireTask {
     priv archived_at: Option<i64> = .None
     priv agent: str = ""
     priv agent_session: str = ""
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WireChange {
+    priv change: str
+    priv item: str
+    priv item_id: str
+    priv at: i64
+    priv field: str
+    priv old_value: str
+    priv new_value: str
+    priv actor: str
+    priv outcome: str
+    priv reason: str
+    priv restorable: bool
 }
 
 @derive(std.Json)
@@ -434,6 +441,26 @@ priv fn tasks_to_wire(values: Vec<Task>) -> Vec<WireTask> {
     out
 }
 
+priv fn changes_to_wire(values: Vec<HistoryChange>) -> Vec<WireChange> {
+    let out: Vec<WireChange> = []
+    for value in values {
+        out.push(WireChange {
+            change: value.change.clone(),
+            item: value.item.clone(),
+            item_id: value.item_id.clone(),
+            at: value.at,
+            field: value.field.clone(),
+            old_value: value.old_value.clone(),
+            new_value: value.new_value.clone(),
+            actor: value.actor.clone(),
+            outcome: value.outcome.clone(),
+            reason: value.reason.clone(),
+            restorable: value.restorable,
+        })
+    }
+    out
+}
+
 priv fn optional_project(value: Option<Project>) -> Option<WireProject> {
     match value {
         .Some(item) => .Some(project_to_wire(item)),
@@ -513,6 +540,8 @@ priv struct CallArgs {
     priv base: Option<WireTask> = .None
     priv label: Option<WireLabel> = .None
     priv module: Option<WireModule> = .None
+    priv actor: Option<str> = .None
+    priv change: Option<str> = .None
 }
 
 priv fn required_text_arg(value: Option<str>, field: str) -> str fails { Error } {
@@ -644,8 +673,7 @@ priv fn error_json(error: Error) -> str {
 
 priv fn later_method(method: str) -> bool {
     for candidate in [
-        "delete_project", "delete_task", "task_history", "project_history", "restore_change",
-        "claim_task", "release_task", "set_agent_session", "search", "search_tasks",
+        "delete_project", "delete_task", "claim_task", "release_task", "set_agent_session", "search", "search_tasks",
         "item_links", "create_item_link", "delete_item_link", "blocked_task_ids",
         "attachments", "add_attachment", "remove_attachment", "attachment_path",
         "outside_links", "outside_link", "connect_task", "set_outside_state", "disconnect_task",
@@ -835,6 +863,22 @@ priv fn dispatch(method: str, args: CallArgs) -> str needs { Storage, std.sys.Cl
             delete_module(id)?
             "null"
         },
+        "set_actor" => {
+            set_actor(required_text_arg(args.actor, "actor")?)?
+            "null"
+        },
+        "task_history" => {
+            let task_id = required_text_arg(args.task_id, "task_id")?
+            std.json.encode(changes_to_wire(task_history(task_id)?))
+        },
+        "project_history" => {
+            let project_id = required_text_arg(args.project_id, "project_id")?
+            std.json.encode(changes_to_wire(project_history(project_id)?))
+        },
+        "restore_change" => {
+            restore_change(required_text_arg(args.change, "change")?)?
+            "null"
+        },
         _ => fail bridge_bad("Unknown store method '${method}'."),
     }
 }
@@ -975,7 +1019,7 @@ test "bridge dispatch uses the real MVP store and preserves preview versions" {
         let listed_args: CallArgs = std.json.decode("{\"include_archived\":false}")?
         let listed = dispatch("projects", listed_args)?
         assert listed.contains("Website")
-        match try dispatch("task_history", CallArgs {}) {
+        match try dispatch("claim_task", CallArgs {}) {
             .Err(error) => assert error.kind == .Unsupported,
             .Ok(_) => assert false,
         }

@@ -1,0 +1,676 @@
+namespace bloody_board_core
+
+// ---- helpers ----------------------------------------------------------------------------------
+
+/// Entries as text, oldest first: `field: old -> new [old_raw -> new_raw] actor`.
+priv fn entry_lines(query: HistoryQuery) -> str needs { Storage } fails { Error } {
+    let entries = storage_history(query)?.entries
+    if !(query is .AllTasks) { entries.reverse() }
+    let out: Vec<str> = []
+    for entry in entries {
+        let line = "${entry.field}: ${entry.old_value} -> ${entry.new_value}"
+        if entry.log == .Item { line = "${entry.item} ${line}" }
+        if !entry.old_raw.is_empty() || !entry.new_raw.is_empty() { line.push(" [${entry.old_raw} -> ${entry.new_raw}]") }
+        if !entry.actor.is_empty() { line.push(" by ${entry.actor}") }
+        out.push(line)
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn task_lines(id: str) -> str needs { Storage } fails { Error } { entry_lines(HistoryQuery.Task(id.clone()))? }
+
+priv fn project_lines(id: str) -> str needs { Storage } fails { Error } { entry_lines(HistoryQuery.Project(id.clone()))? }
+
+/// The newest entry of `field` that set `value`.
+priv fn change_to(changes: Vec<HistoryChange>, field: str, value: str) -> str fails { Error } {
+    for item in changes {
+        if item.field == field && item.new_value == value { return item.change.clone() }
+    }
+    fail store_not_found("Test entry", "${field} ${value}")
+}
+
+/// Puts entries in history that no operation of ours writes, but OpenBoard may have.
+priv fn add_foreign(entries: Vec<HistoryEntry>) needs { Storage } fails { Error } {
+    storage_transact { mut transaction =>
+        for entry in entries { transaction.history.push(HistoryStep.Add(entry.clone())) }
+        Result<(), Error>.Ok(())
+    }?
+}
+
+priv fn foreign(item: str, id: str, field: str, value: str) -> HistoryEntry {
+    HistoryEntry {
+        log: if item == "task" { .Task } else { .Item },
+        item: item.clone(),
+        item_id: id.clone(),
+        project_id: if item == "task" { "" } else { "project-1" },
+        at: 1,
+        field: field.clone(),
+        new_value: value.clone(),
+    }
+}
+
+/// Everything a refused call must leave alone.
+priv struct HistoryState {
+    version: u64
+    snapshot: Snapshot
+    tasks: Vec<HistoryEntry>
+    items: Vec<HistoryEntry>
+}
+
+priv fn history_state(project_id: str) -> HistoryState needs { Storage } fails { Error } {
+    HistoryState {
+        version: data_version()?,
+        snapshot: storage_snapshot()?,
+        tasks: storage_history(HistoryQuery.AllTasks)?.entries,
+        items: storage_history(HistoryQuery.Project(project_id.clone()))?.entries,
+    }
+}
+
+priv fn assert_unchanged(before: HistoryState, project_id: str) needs { Storage } fails { Error } {
+    let now = history_state(project_id)?
+    assert now.version == before.version
+    assert now.snapshot == before.snapshot
+    assert now.tasks == before.tasks
+    assert now.items == before.items
+}
+
+// ---- recording --------------------------------------------------------------------------------
+
+test "every kind of task change is recorded as OpenBoard records it" {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
+        let fixture = checked_fixture()?
+        let id = fixture.task.id
+        let first = fixture.labels[0]
+        let second = fixture.labels[1]
+        let base = Task { title: "Renamed", notes: "Line", kind: .Bug, priority: .High, due_date: .Some("2027-01-01"), module_id: .Some(fixture.modules[0].clone()), label_ids: [second.clone(), first.clone()], ..fixture.task.clone() }
+        let saved = update_task(base)?
+        let _ = update_task(saved)?
+        let _ = set_task_labels(id, [first.clone(), second.clone()])?
+        let _ = set_task_labels(id, [second.clone()])?
+        let _ = update_task(Task { kind: .Improvement, priority: .NoPriority, due_date: .None, module_id: .None, ..stored_task(id)? })?
+        let _ = set_task_status(id, .Todo)?
+        let _ = move_task(id, fixture.todo, 0)?
+        let _ = move_task(id, fixture.done, 0)?
+        let _ = archive_task(id)?
+        let _ = archive_task(id)?
+        let _ = restore_task(id)?
+        let _ = restore_task(id)?
+        assert task_lines(id)? == q("created:  -> To Do
+title: Initial -> Renamed
+notes:  -> Line
+type: Task -> Bug
+priority: No priority -> High
+due date:  -> 2027-01-01
+module:  -> Alpha [null -> 'module-1']
+labels:  -> First, Second [[] -> ['label-1','label-2']]
+labels: First, Second -> Second [['label-1','label-2'] -> ['label-2']]
+type: Bug -> Improvement
+priority: High -> No priority
+due date: 2027-01-01 -> 
+module: Alpha ->  ['module-1' -> null]
+status: To Do -> Done ['lane-2' -> 'lane-4']
+archived:  -> 
+restored:  -> ")
+        // Newest first, also among entries of the same moment.
+        let newest = task_history(id)?
+        assert newest[0].field == "restored" && newest[0].change == "t16"
+        assert newest[15].field == "created" && newest[15].change == "t1"
+    } }
+}
+
+test "indirect changes are recorded where OpenBoard records them" {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
+        let fixture = checked_fixture()?
+        let id = fixture.task.id
+        let above = create_task(fixture.todo, "Above", true)?.id
+        let _ = update_task(Task { module_id: .Some(fixture.modules[0].clone()), label_ids: fixture.labels.clone(), ..stored_task(id)? })?
+        let before = task_lines(id)?
+
+        // The item's own entry says these; the tasks have none.
+        delete_label(fixture.labels[0])?
+        delete_module(fixture.modules[0])?
+        let _ = set_lane_status(fixture.todo, .Done)?
+        let _ = rename_lane(fixture.todo, "Queue")?
+        assert stored_task(id)?.module_id is .None && stored_task(id)?.status == .Done
+        assert task_lines(id)? == before
+
+        delete_lane(fixture.todo, fixture.done)?
+        assert task_lines(id)? == q("${before}\nstatus: Queue -> Done ['lane-2' -> 'lane-4']")
+        assert task_lines(above)?.ends_with(q("status: Queue -> Done ['lane-2' -> 'lane-4']"))
+        // The tasks' entries come in the order the tasks had in the lane.
+        assert task_history(above)?[0].change == "t5" && task_history(id)?[0].change == "t6"
+    } }
+}
+
+priv const ITEM_LINES: str = r"project created:  -> Site
+label created:  -> Bug
+label name: Bug -> Defect ['Bug' -> 'Defect'] by claude
+label color: red -> blue ['red' -> 'blue'] by claude
+module created:  -> Launch by claude
+module description:  -> Soon ['' -> 'Soon'] by claude
+module archived:  ->  by claude
+module restored:  ->  by claude
+lane created:  -> Review by claude
+lane name: Review -> Check ['Review' -> 'Check'] by claude
+lane status: doing -> todo ['doing' -> 'todo'] by claude
+project name: Site -> Web site ['Site' -> 'Web site']
+project notes:  -> Plan ['' -> 'Plan']
+project theme_grain: 0 -> 30 [0 -> 30]
+project theme_colors: [] -> ['#112233'] [[] -> ['#112233']]
+project archived:  -> 
+project restored:  -> 
+label deleted: Defect ->  [{'id':'label-1','project_id':'project-1','name':'Defect','color':'blue','sort_order':0} -> ]
+module deleted: Launch ->  [{'id':'module-1','project_id':'project-1','name':'Launch','description':'Soon','sort_order':0,'archived':false} -> ]
+lane deleted: Check ->  [{'id':'lane-9','project_id':'project-1','name':'Check','status':'todo','sort_order':3} -> ]"
+
+test "changes to projects lanes labels and modules are recorded with their actor" {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
+        let project = create_project(NewProject { name: "Site" })?
+        let other = create_project(NewProject { name: "Other" })?
+        let label = create_label(project.id, "Bug", "red")?
+        let version = data_version()?
+        set_actor(" claude ")?
+        assert data_version()? == version
+        let _ = update_label(Label { name: "Defect", color: "blue", ..label.clone() })?
+        let module = create_module(project.id, "Launch", "")?
+        let _ = update_module(Module { description: "Soon", ..module.clone() })?
+        let _ = set_module_archived(module.id, true)?
+        let _ = set_module_archived(module.id, true)?
+        let _ = set_module_archived(module.id, false)?
+        let lane = create_lane(project.id, "Review", .Doing)?
+        let _ = rename_lane(lane.id, "Check")?
+        let _ = rename_lane(lane.id, "Check")?
+        let _ = set_lane_status(lane.id, .Todo)?
+        let _ = move_lane(lane.id, 0)?
+        let _ = move_lane(lane.id, 2)?
+        set_actor("")?
+        let _ = update_project(Project { name: "Web site", notes: "Plan", theme_colors: ["#112233"], theme_grain: 30, ..project.clone() })?
+        let _ = move_project(other.id, 0)?
+        let _ = set_project_archived(project.id, true)?
+        let _ = set_project_archived(project.id, false)?
+        delete_label(label.id)?
+        delete_module(module.id)?
+        delete_lane(lane.id, store_test_lane(project.id, .Done)?.id)?
+        assert project_lines(project.id)? == q(ITEM_LINES)
+        assert project_lines(other.id)? == "project created:  -> Other"
+        assert project_history(project.id)?[0].change == "e21"
+    } }
+}
+
+test "quick text edits by one actor become one entry" {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
+        let fixture = checked_fixture()?
+        let id = fixture.task.id
+        for title in ["In", "Inter", "Interim"] {
+            let _ = update_task(Task { title: title.clone(), ..stored_task(id)? })?
+            std.sys.Clock.sleep(std.time.millis(59999))
+        }
+        assert task_lines(id)? == "created:  -> To Do\ntitle: Initial -> Interim"
+
+        // Back to the start: the entry goes, and its number is not used again.
+        let _ = update_task(Task { title: "Initial", ..stored_task(id)? })?
+        assert task_lines(id)? == "created:  -> To Do"
+        let _ = update_task(Task { title: "A", ..stored_task(id)? })?
+        assert task_history(id)?[0].change == "t3"
+
+        // Another actor, another field, or a minute in between starts a new entry.
+        set_actor("claude")?
+        let _ = update_task(Task { title: "B", ..stored_task(id)? })?
+        set_actor("codex")?
+        let _ = update_task(Task { title: "C", ..stored_task(id)? })?
+        let _ = update_task(Task { notes: "N", ..stored_task(id)? })?
+        let _ = update_task(Task { title: "D", ..stored_task(id)? })?
+        std.sys.Clock.sleep(std.time.millis(60000))
+        let _ = update_task(Task { title: "E", ..stored_task(id)? })?
+        // Another task's edit does not.
+        let other = create_task(fixture.todo, "Other", false)?
+        let _ = update_task(Task { title: "Other 2", ..other.clone() })?
+        let _ = update_task(Task { title: "F", ..stored_task(id)? })?
+        assert task_lines(id)? == "created:  -> To Do
+title: Initial -> A
+title: A -> B by claude
+title: B -> C by codex
+notes:  -> N by codex
+title: C -> D by codex
+title: D -> F by codex"
+
+        // Nor does an entry that came from another device take more text.
+        add_foreign([HistoryEntry { outcome: "older", actor: "codex", at: std.time.wall_ns() / 1000000, ..foreign("task", id, "title", "Lost") }])?
+        let _ = update_task(Task { title: "G", ..stored_task(id)? })?
+        assert task_lines(id)?.ends_with("title:  -> Lost by codex\ntitle: F -> G by codex")
+    } }
+}
+
+test "a refused change leaves no entry and no version" {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
+        let fixture = checked_fixture()?
+        let id = fixture.task.id
+        let before = history_state("project-1")?
+        assert (try update_task(Task { title: "New", due_date: .Some("2027-02-30"), ..fixture.task.clone() })).is_err()
+        assert (try rename_lane(fixture.todo, " ")).is_err()
+        assert (try delete_lane(fixture.todo, fixture.todo)).is_err()
+        assert (try create_task("missing", "New", false)).is_err()
+        assert (try import_json_at(q("{'format':'openboard','version':15,'exported_at':1,'projects':[],'tasks':[],'history':[{'task_id':'${id}','field':'title'}]}"), .Merge, 1)).is_err()
+        for change in ["t1", "t99", "e99", "x1", "t", "", "tt1", "t1 ", "ü1"] { assert (try restore_change(change)).is_err() }
+        assert_unchanged(before, "project-1")?
+    } }
+}
+
+test "an entry that can't be saved takes the change with it" {
+    provide { TestHost, std.sys.Clock.Test } {
+        let file = new_test_file()?
+        defer close_test_file(move file)
+        provide { FileStorage(file.state) } {
+            let fixture = checked_fixture()?
+            let before = history_state("project-1")?
+            let failed = try storage_transact { mut transaction =>
+                transaction.snapshot.tasks[0].title = "Half"
+                transaction.history.push(HistoryStep.Add(foreign("task", fixture.task.id, "title", "Half")))
+                transaction.history.push(HistoryStep.Add(foreign("task", "missing", "title", "Half")))
+                Result<(), Error>.Ok(())
+            }
+            assert failed.is_err()
+            assert_unchanged(before, "project-1")?
+            assert update_task(Task { title: "Whole", ..fixture.task.clone() })?.title == "Whole"
+        }
+    }
+}
+
+test "item history is in the order it was written whatever its times say" {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
+        let fixture = checked_fixture()?
+        std.sys.Clock.sleep(std.time.millis(1000))
+        let _ = rename_lane(fixture.todo, "First")?
+        add_foreign([foreign("lane", fixture.todo, "name", "Second")])?
+        let newest = project_history("project-1")?
+        assert newest[0].new_value == "Second" && newest[0].at < newest[1].at
+        assert newest[1].new_value == "First"
+    } }
+}
+
+test "a removed task takes its history with it" {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
+        let fixture = checked_fixture()?
+        let id = fixture.task.id
+        let kept = create_task(fixture.todo, "Kept", false)?
+        storage_transact { mut transaction =>
+            transaction.snapshot.tasks.retain({ task => task.id != id })
+            Result<(), Error>.Ok(())
+        }?
+        assert task_lines(id)? == ""
+        assert task_lines(kept.id)?.starts_with("created: ")
+    } }
+}
+
+// ---- restoring --------------------------------------------------------------------------------
+
+test "restoring a value is a new entry and the old ones stay" {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
+        let fixture = checked_fixture()?
+        let id = fixture.task.id
+        let full = update_task(Task { title: "Then", notes: "Before", kind: .Bug, priority: .High, due_date: .Some("2027-01-01"), module_id: .Some(fixture.modules[0].clone()), label_ids: [fixture.labels[0].clone()], ..fixture.task.clone() })?
+        let _ = move_task(id, fixture.done, 0)?
+        let wanted = task_history(id)?
+        std.sys.Clock.sleep(std.time.millis(60000))
+        let _ = update_task(Task { title: "Now", notes: "", kind: .Task, priority: .Low, due_date: .None, module_id: .None, label_ids: [], ..stored_task(id)? })?
+        let _ = move_task(id, fixture.todo, 0)?
+
+        // Renaming what the entries name must not matter, and neither must a new item with the old name.
+        let _ = rename_lane(fixture.done, "Finished")?
+        let _ = create_lane("project-1", "Done", .Doing)?
+        let _ = update_label(Label { name: "Urgent", ..labels("project-1")?[0].clone() })?
+        let _ = create_label("project-1", "First", "green")?
+        let _ = update_module(Module { name: "Omega", ..modules("project-1")?[0].clone() })?
+        let _ = create_module("project-1", "Alpha", "")?
+
+        std.sys.Clock.sleep(std.time.millis(60000))
+        let before = storage_history(HistoryQuery.Task(id.clone()))?.entries
+        set_actor("claude")?
+        for item in wanted {
+            if item.field != "created" { restore_change(item.change)? }
+        }
+        let now = stored_task(id)?
+        assert now.lane_id == fixture.done && now.status == .Done
+        assert now == Task { lane_id: fixture.done.clone(), status: .Done, completed_at: now.completed_at, ..full.clone() }
+
+        let after = storage_history(HistoryQuery.Task(id.clone()))?.entries
+        assert after.len() == before.len() + 8
+        for i in 0..before.len() { assert after[i + 8] == before[i] }
+        for i in 0..8 { assert after[i].actor == "claude" }
+        assert task_lines(id)?.contains(q("module:  -> Omega [null -> 'module-1'] by claude"))
+        assert task_lines(id)?.contains(q("status: To Do -> Finished ['lane-2' -> 'lane-4'] by claude"))
+    } }
+}
+
+test "restoring text right after an edit is still a new entry" {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
+        let fixture = checked_fixture()?
+        let id = fixture.task.id
+        let _ = update_task(Task { title: "Kept", notes: "Kept", ..fixture.task.clone() })?
+        let wanted = task_history(id)?
+        std.sys.Clock.sleep(std.time.millis(60000))
+        // Restoring in the same minute must neither extend nor remove the entry of the edit it undoes.
+        for field in ["title", "notes"] {
+            let task = stored_task(id)?
+            let _ = update_task(if field == "title" { Task { title: "Slip", ..task } } else { Task { notes: "Slip", ..task } })?
+            let before = storage_history(HistoryQuery.Task(id.clone()))?.entries
+            restore_change(change_to(wanted, field, "Kept")?)?
+            let after = storage_history(HistoryQuery.Task(id.clone()))?.entries
+            assert after.len() == before.len() + 1
+            for i in 0..before.len() { assert after[i + 1] == before[i] }
+            assert task_lines(id)?.ends_with("${field}: Kept -> Slip\n${field}: Slip -> Kept")
+        }
+        assert stored_task(id)?.title == "Kept" && stored_task(id)?.notes == "Kept"
+    } }
+}
+
+test "an entry without raw values is restored by the name it shows" {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
+        let fixture = checked_fixture()?
+        let id = fixture.task.id
+        add_foreign([
+            foreign("task", id, "status", "Done"),
+            foreign("task", id, "module", "Beta"),
+            foreign("task", id, "labels", "Second, Gone, First"),
+            foreign("task", id, "type", "Feature"),
+            foreign("task", id, "priority", "Urgent"),
+            HistoryEntry { new_raw: q("'low'"), ..foreign("task", id, "priority", "Urgent") },
+            foreign("task", id, "module", ""),
+            foreign("task", id, "status", "Gone"),
+            foreign("task", id, "module", "Gone"),
+            foreign("task", id, "status", ""),
+            foreign("task", id, "type", "Gone"),
+        ])?
+        for seq in 2..7 { restore_change("t$seq")? }
+        let now = stored_task(id)?
+        assert now.lane_id == fixture.done && now.kind == .Feature && now.priority == .Urgent
+        assert now.module_id == .Some(fixture.modules[1].clone()) && label_set(now.label_ids) == fixture.labels
+        restore_change("t7")?
+        restore_change("t8")?
+        assert stored_task(id)?.priority == .Low && stored_task(id)?.module_id is .None
+        for seq in 9..13 { assert (try restore_change("t$seq")).is_err() }
+    } }
+}
+
+test "a deleted lane label or module comes back as it was" {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
+        let fixture = checked_fixture()?
+        let label = update_label(Label { name: "Defect", ..labels("project-1")?[0].clone() })?
+        let module = modules("project-1")?[0].clone()
+        let lane = create_lane("project-1", "Review", .Doing)?
+        delete_label(label.id)?
+        delete_module(module.id)?
+        delete_lane(lane.id, fixture.todo)?
+        for name in ["Defect", "Alpha", "Review"] {
+            let found = ""
+            for item in project_history("project-1")? {
+                if item.field == "deleted" && item.old_value == name {
+                    assert item.restorable
+                    found = item.change.clone()
+                }
+            }
+            restore_change(found)?
+            // It is here now, so once is enough.
+            assert (try restore_change(found)).is_err()
+        }
+        assert require_label(storage_snapshot()?, label.id)? == label
+        assert require_module(storage_snapshot()?, module.id)? == module
+        assert require_lane(storage_snapshot()?, lane.id)? == lane
+        assert project_lines("project-1")?.ends_with("label created:  -> Defect\nmodule created:  -> Alpha\nlane created:  -> Review")
+    } }
+}
+
+/// Whether an entry can be restored is asked before each of them is restored, forwards and backwards,
+/// so that every answer is checked against what `restore_change` then does.
+test "restorable is what restore_change does for every kind of entry" {
+    for in_file in ADAPTERS { for backwards in [false, true] { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
+        let fixture = checked_fixture()?
+        let id = fixture.task.id
+        let gone = create_lane("project-1", "Gone", .Doing)?.id
+        let _ = update_task(Task { title: "Then", notes: "Before", kind: .Bug, priority: .High, due_date: .Some("2027-01-01"), module_id: .Some(fixture.modules[0].clone()), label_ids: fixture.labels.clone(), ..fixture.task.clone() })?
+        let _ = move_task(id, gone, 0)?
+        let _ = move_task(id, fixture.done, 0)?
+        let _ = archive_task(id)?
+        let _ = restore_task(id)?
+        let _ = update_project(Project { name: "Named", key: "KEY", notes: "Text", icon: "star", color: "teal", theme_colors: ["#112233"], theme_mode: .Dark, theme_intensity: 5, theme_grain: 6, ..projects(true)?[0].clone() })?
+        let _ = set_project_archived("project-1", true)?
+        let _ = set_project_archived("project-1", false)?
+        let _ = create_project(NewProject { name: "Rival", key: "CHE" })?
+        let _ = rename_lane(gone, "Going")?
+        let _ = set_lane_status(gone, .Todo)?
+        delete_lane(gone, fixture.todo)?
+        let _ = update_label(Label { name: "Defect", color: "green", ..labels("project-1")?[0].clone() })?
+        delete_label(fixture.labels[1])?
+        let _ = update_module(Module { name: "Omega", description: "More", ..modules("project-1")?[0].clone() })?
+        let _ = set_module_archived(fixture.modules[0], true)?
+        delete_module(fixture.modules[1])?
+        // A task an agent holds stops its lane from changing status.
+        let held = create_task(create_lane("project-1", "Held", .Doing)?.id, "Held", false)?
+        let _ = set_lane_status(held.lane_id, .Todo)?
+        let _ = set_lane_status(held.lane_id, .Doing)?
+        seed_task_claim(held.id, "claude", .Working)?
+        add_foreign([
+            HistoryEntry { outcome: "older", ..foreign("task", id, "title", "Lost") },
+            foreign("task", id, "title", " "),
+            HistoryEntry { new_raw: "{broken", ..foreign("task", id, "title", "Shown") },
+            foreign("task", id, "due date", "2027-02-30"),
+            foreign("task", id, "deleted", ""),
+            foreign("task", id, "cycle", "Sprint"),
+            foreign("task", id, "commit ID", "abc"),
+            foreign("task", id, "commit date", ""),
+            foreign("task", id, "agent", "claude"),
+            foreign("task", id, "unheard of", ""),
+            HistoryEntry { new_raw: "[1]", ..foreign("task", id, "labels", "") },
+            HistoryEntry { new_raw: q("['label-1','label-9']"), ..foreign("task", id, "labels", "") },
+            HistoryEntry { new_raw: q("'lane-9'"), ..foreign("task", id, "status", "To Do") },
+            HistoryEntry { new_raw: q("'nothing'"), ..foreign("task", id, "type", "Nothing") },
+            foreign("task", held.id, "archived", ""),
+            foreign("project", "project-1", "deleted", ""),
+            foreign("project", "project-9", "deleted", ""),
+            foreign("project", "project-9", "archived", ""),
+            foreign("project", "project-1", "name", "No raw value"),
+            HistoryEntry { new_raw: q("'CHE'"), ..foreign("project", "project-1", "key", "CHE") },
+            HistoryEntry { new_raw: q("'high'"), ..foreign("project", "project-1", "theme_grain", "") },
+            HistoryEntry { new_raw: q("['nope']"), ..foreign("project", "project-1", "theme_colors", "") },
+            HistoryEntry { new_raw: "5", ..foreign("project", "project-1", "created_at", "") },
+            foreign("task", "task-9", "deleted", "").as_item(),
+            foreign("task", id, "deleted", "").as_item(),
+            foreign("label", fixture.labels[1], "name", "No raw value"),
+            foreign("label", "label-9", "deleted", ""),
+            HistoryEntry { old_raw: q("{'id':'label-9','project_id':'project-9','name':'Lost','color':'red','sort_order':0}"), ..foreign("label", "label-9", "deleted", "") },
+            HistoryEntry { old_raw: q("{'id':'label-8','project_id':'project-1'}"), ..foreign("label", "label-8", "deleted", "") },
+            HistoryEntry { old_raw: q("{'id':'lane-8','project_id':'project-1','name':'Second','status':'backlog','sort_order':0}"), ..foreign("lane", "lane-8", "deleted", "") },
+            HistoryEntry { new_raw: q("'backlog'"), ..foreign("lane", fixture.todo, "status", "") },
+            HistoryEntry { old_raw: q("{'id':'cycle-1','project_id':'project-1','name':'Sprint','start_date':'2026-01-01','end_date':'2026-01-02','sort_order':0}"), ..foreign("cycle", "cycle-1", "deleted", "") },
+            HistoryEntry { new_raw: q("'Sprint 2'"), ..foreign("cycle", "cycle-1", "name", "") },
+            foreign("pin", "pin-1", "deleted", ""),
+            foreign("link", "link-1", "deleted", ""),
+        ])?
+
+        let asked: Vec<str> = []
+        for item in task_history(id)? { asked.push(item.change.clone()) }
+        for item in task_history(held.id)? { asked.push(item.change.clone()) }
+        for item in project_history("project-1")? { asked.push(item.change.clone()) }
+        if backwards { asked.reverse() }
+        let kinds: Vec<str> = []
+        for change in asked {
+            let listed = task_history(id)?
+            listed.append_move(task_history(held.id)?)
+            listed.append_move(project_history("project-1")?)
+            let before = history_state("project-1")?
+            for item in listed {
+                if item.change != change { continue }
+                let restored = try restore_change(change)
+                if restored.is_ok() != item.restorable {
+                    assert "${item.item} ${item.field} ${item.new_value} (${change}): ${item.restorable}" == ""
+                }
+                if !item.restorable { assert_unchanged(before, "project-1")? }
+                let kind = "${item.item} ${item.field} ${item.restorable}"
+                if !kinds.contains(kind) { kinds.push(kind) }
+            }
+        }
+        // Without these the loop above would prove little.
+        for kind in ["task created false", "task title true", "task title false", "task status true", "task status false",
+            "task labels true", "task labels false", "task module true", "task deleted true", "task deleted false",
+            "task archived false", "task cycle false", "task commit ID false", "project key true", "project key false",
+            "project deleted true", "project deleted false", "project archived true", "project theme_colors true",
+            "lane status false", "lane deleted true", "lane deleted false", "label deleted true", "label deleted false",
+            "module archived true", "module description true", "cycle deleted true", "cycle name false", "pin deleted false"] {
+            if !kinds.contains(kind) { assert kind == "" }
+        }
+    } } }
+}
+
+/// The same entry in the item log: OpenBoard records a deleted task there.
+priv fn HistoryEntry.as_item(entry: HistoryEntry) -> HistoryEntry {
+    HistoryEntry { log: .Item, project_id: "project-1", ..entry.clone() }
+}
+
+test "restoring after another program's change starts from what the file holds" {
+    provide { TestHost, std.sys.Clock.Test } {
+        let file = new_test_file()?
+        defer close_test_file(move file)
+        let path = file.folder.join("store.db")?
+        provide { FileStorage(file.state) } {
+            let fixture = checked_fixture()?
+            let id = fixture.task.id
+            let _ = move_task(id, fixture.done, 0)?
+            let _ = move_task(id, fixture.todo, 0)?
+            let to_done = change_to(task_history(id)?, "status", "Done")?
+            outside_sql(path, "UPDATE task SET notes = 'Outside' WHERE id = 'task-1'; INSERT INTO task_change (task_id, at, field, new_value) VALUES ('task-1', 9, 'notes', 'Outside')")?
+            restore_change(to_done)?
+            assert stored_task(id)?.notes == "Outside" && stored_task(id)?.lane_id == fixture.done
+            assert task_history(id)?.len() == 5
+
+            let to_todo = change_to(task_history(id)?, "status", "To Do")?
+            outside_sql(path, "UPDATE task SET lane_id = 'lane-4', status = 'done' WHERE id = 'task-1'; DELETE FROM lane WHERE id = 'lane-2'")?
+            for item in task_history(id)? { if item.change == to_todo { assert !item.restorable } }
+            assert (try restore_change(to_todo)).is_err()
+        }
+    }
+}
+
+test "history is read inside a transaction without ending it" {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
+        let fixture = checked_fixture()?
+        let handle = Storage.open("")?
+        let transaction = Storage.begin(handle)?
+        transaction.snapshot.tasks[0].title = "Changed"
+        transaction.history.push(HistoryStep.Add(foreign("task", fixture.task.id, "title", "Changed")))
+        let found = Storage.history(handle, HistoryQuery.Task(fixture.task.id.clone()))?
+        assert found.entries.len() == 1 && found.snapshot.tasks[0].title == "Initial"
+        let _ = Storage.commit(move transaction)?
+        Storage.close(move handle)
+        assert task_history(fixture.task.id)?.len() == 2 && stored_task(fixture.task.id)?.title == "Changed"
+    } }
+}
+
+test "history and its numbers survive closing and opening the data file" {
+    provide { TestHost, std.sys.Clock.Test } {
+        let file = new_test_file()?
+        defer close_test_file(move file)
+        let path = file.folder.join("store.db")?
+        let lines = ""
+        provide { FileStorage(file.state) } {
+            let fixture = checked_fixture()?
+            set_actor("claude")?
+            let _ = archive_task(fixture.task.id)?
+            let _ = update_task(Task { title: "Gone soon", ..stored_task(fixture.task.id)? })?
+            let _ = update_task(Task { title: "Initial", ..stored_task(fixture.task.id)? })?
+            lines = "${task_lines(fixture.task.id)?}\n${project_lines("project-1")?}"
+        }
+        let again = open_file_store(path)?
+        defer close_file_store(move again)
+        provide { FileStorage(again) } {
+            assert "${task_lines("task-1")?}\n${project_lines("project-1")?}" == lines
+            let _ = restore_task("task-1")?
+            // Entry t3 was merged away. The actor belongs to the session, not to the file.
+            assert task_history("task-1")?[0].change == "t4" && task_history("task-1")?[0].actor == ""
+        }
+        assert outside_rows(path, "SELECT count(*) FROM change_feed")? == "0"
+        assert outside_rows(path, "SELECT count(*) FROM task_change WHERE device != '' OR clock != '' OR origin != ''")? == "0"
+        assert outside_rows(path, "PRAGMA foreign_key_check")? == ""
+        assert outside_rows(path, "PRAGMA integrity_check")? == "ok"
+    }
+}
+
+// ---- import and export ------------------------------------------------------------------------
+
+test "history travels in an export without what belongs to the store" {
+    let exported = ""
+    let single = ""
+    let lines = ""
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
+        std.sys.Clock.sleep(std.time.millis(100))
+        let fixture = checked_fixture()?
+        set_actor("claude")?
+        let _ = update_task(Task { label_ids: fixture.labels.clone(), ..fixture.task.clone() })?
+        let _ = archive_task(fixture.task.id)?
+        let other = create_project(NewProject { name: "Other" })?
+        let _ = create_task(store_test_lane(other.id, .Todo)?.id, "Elsewhere", false)?
+        add_foreign([HistoryEntry { outcome: "older", actor: "phone", reason: "Older.", at: 0, ..foreign("task", fixture.task.id, "title", "Lost") }])?
+        exported = export_json_at(5)?
+        single = export_project_json_at(other.id, 5)?
+        let at = std.time.wall_ns() / 1000000
+        assert std.json.Value.parse(exported)?.get("history")?.encode() == q("[{'task_id':'task-1','at':0,'field':'title','old_value':'','new_value':'Lost','actor':'phone','outcome':'older'},{'task_id':'task-1','at':${at},'field':'created','old_value':'','new_value':'To Do','actor':'','outcome':''},{'task_id':'task-1','at':${at},'field':'labels','old_value':'','new_value':'First, Second','actor':'claude','outcome':''},{'task_id':'task-1','at':${at},'field':'archived','old_value':'','new_value':'','actor':'claude','outcome':''},{'task_id':'task-2','at':${at},'field':'created','old_value':'','new_value':'To Do','actor':'claude','outcome':''}]")
+        assert std.json.Value.parse(single)?.get("history")?.encode() == q("[{'task_id':'task-2','at':${at},'field':'created','old_value':'','new_value':'To Do','actor':'claude','outcome':''}]")
+    } }
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
+        let _ = import_json_at(exported, .Replace, 5)?
+        assert std.json.Value.parse(export_json_at(5)?)?.get("history")? == std.json.Value.parse(exported)?.get("history")?
+        lines = task_lines("task-1")?
+        assert !lines.contains("label-1")
+        // The labels are found by name, because raw values don't travel.
+        let _ = restore_task("task-1")?
+        let _ = set_task_labels("task-1", [])?
+        restore_change(change_to(task_history("task-1")?, "labels", "First, Second")?)?
+        assert stored_task("task-1")?.label_ids.len() == 2
+    } }
+}
+
+test "a merge replaces the history of the tasks in the file and no other" {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
+        let fixture = checked_fixture()?
+        let kept = create_task(fixture.todo, "Kept", false)?.id
+        let _ = update_task(Task { title: "Renamed", ..fixture.task.clone() })?
+        let items = project_lines("project-1")?
+        let version = data_version()?
+        let document = q("{'format':'openboard','version':15,'exported_at':1,'projects':[],'tasks':[],'history':[{'task_id':'task-1','at':7,'field':'created','new_value':'Inbox','actor':'phone','seq':1,'device':'d','clock':'c','new_raw':'x'},{'task_id':'gone','at':8,'field':'created'},{'task_id':'task-1','at':9,'field':'title','old_value':'a','new_value':'b','outcome':'applied'}]}")
+        let _ = import_json_at(document, .Merge, 1)?
+        // Only history changed, and that counts as a change.
+        assert data_version()? == version + 1
+        assert task_lines("task-1")? == "created:  -> Inbox by phone\ntitle: a -> b"
+        assert task_history("task-1")?[0].change == "t5" && task_history("task-1")?[0].outcome == "applied"
+        assert task_lines(kept)? == "created:  -> To Do"
+        assert task_lines("gone")? == ""
+        assert project_lines("project-1")? == items
+        let empty = import_json_at(q("{'format':'openboard','version':15,'exported_at':1,'projects':[],'tasks':[]}"), .Merge, 1)?
+        assert empty.tasks == 0 && data_version()? == version + 1
+    } }
+}
+
+test "a replacing import keeps a copy of what it removes" {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
+        let fixture = checked_fixture()?
+        let second = create_task(fixture.todo, "Second", false)?
+        let other = create_project(NewProject { name: "Other" })?
+        let _ = create_label(other.id, "Elsewhere", "red")?
+        let items = project_lines("project-1")?
+        set_actor("claude")?
+        let lanes_json = "{'id':'lane-1','project_id':'project-1','name':'Backlog','status':'backlog','sort_order':0},{'id':'lane-2','project_id':'project-1','name':'To Do','status':'todo','sort_order':1},{'id':'lane-3','project_id':'project-1','name':'Doing','status':'doing','sort_order':2},{'id':'lane-4','project_id':'project-1','name':'Done','status':'done','sort_order':3}"
+        let document = q("{'format':'openboard','version':15,'exported_at':1,'projects':[{'id':'project-1','name':'Checked','key':'CHE','sort_order':0,'created_at':0}],'lanes':[${lanes_json}],'labels':[{'id':'label-1','project_id':'project-1','name':'Renamed','color':'red','sort_order':0}],'tasks':[{'id':'task-1','project_id':'project-1','lane_id':'lane-2','number':1,'title':'Initial','status':'todo','priority':'none','sort_order':0,'created_at':0}]}")
+        let _ = import_json_at(document, .Replace, 3)?
+        // Every task's history goes, also of a task the file has without any.
+        assert task_lines("task-1")? == "" && task_lines(second.id)? == ""
+        let now = project_lines("project-1")?
+        assert now.starts_with(items)
+        assert now[items.len()..] == q("
+task deleted: Second ->  [${task_json(second).encode()} -> ] by claude
+label deleted: Second ->  [{'id':'label-2','project_id':'project-1','name':'Second','color':'red','sort_order':1} -> ] by claude
+module deleted: Alpha ->  [{'id':'module-1','project_id':'project-1','name':'Alpha','description':'','sort_order':0,'archived':false} -> ] by claude
+module deleted: Beta ->  [{'id':'module-2','project_id':'project-1','name':'Beta','description':'','sort_order':1,'archived':false} -> ] by claude")
+        assert project_lines(other.id)?.contains("project deleted: Other ->  [") && !project_lines(other.id)?.contains("lane deleted")
+        restore_change(project_history("project-1")?[0].change)?
+        assert modules("project-1")?[0].name == "Beta"
+    } }
+}

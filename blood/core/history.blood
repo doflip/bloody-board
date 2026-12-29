@@ -1,0 +1,789 @@
+namespace bloody_board_core
+
+// History (BB-9): what changed, who changed it, and restoring it.
+//
+// Entries are not part of Snapshot, because they grow without limit. A transaction carries the ones
+// it adds, and the adapter writes them in the same commit as the change they describe. They are read
+// by query, together with the snapshot they belong to.
+//
+// Core operations don't record anything themselves: `record_edits` compares the snapshot before and
+// after an operation, so an indirect change (a deleted lane moving its tasks) counts too.
+
+/// A title or notes edit within this many milliseconds of the task's latest entry extends it.
+priv const TEXT_EDIT_WINDOW_MS: i64 = 60000
+
+/// The two lists of entries. Each numbers its own.
+@derive(Copy, Eq, Show)
+pub enum HistoryLog { Task, Item }
+
+/// One stored entry. `old_raw` and `new_raw` are JSON, or empty when the shown value says it all.
+@derive(Eq, Show)
+pub struct HistoryEntry {
+    pub log: HistoryLog
+    /// Given by the adapter when it stores the entry, and never used again.
+    pub seq: i64 = 0
+    /// "task", "project", "lane", "label", "module" or "cycle", or a kind only OpenBoard writes.
+    pub item: str
+    pub item_id: str
+    /// Empty in the task log.
+    pub project_id: str = ""
+    pub at: i64
+    pub field: str
+    pub old_value: str = ""
+    pub new_value: str = ""
+    pub actor: str = ""
+    pub outcome: str = ""
+    pub reason: str = ""
+    pub old_raw: str = ""
+    pub new_raw: str = ""
+}
+
+/// One step a transaction makes in history. The adapter runs them in order, after the records.
+@derive(Eq, Show)
+pub enum HistoryStep {
+    Add(HistoryEntry)
+    /// Adds a text edit, or merges it into the task's latest entry; see `merge_text`.
+    AddText(HistoryEntry)
+    ClearTask(str)
+    ClearAllTasks
+}
+
+@derive(Eq, Show)
+pub enum HistoryQuery {
+    /// One task's entries, newest first.
+    Task(str)
+    /// The entries of a project and its lanes, labels and modules, newest first.
+    Project(str)
+    /// The entry with this number, or nothing.
+    One(HistoryLog, i64)
+    /// The entries of every task, oldest first.
+    AllTasks
+}
+
+/// The result of a history query and the snapshot of the same moment.
+@derive(Eq, Show)
+pub struct StoredHistory {
+    pub snapshot: Snapshot
+    pub entries: Vec<HistoryEntry>
+}
+
+/// A history entry as callers see it.
+@derive(Eq, Show)
+pub struct HistoryChange {
+    /// `t<seq>` for a task's entry, `e<seq>` for any other. The argument of `restore_change`.
+    pub change: str
+    pub item: str
+    pub item_id: str
+    pub at: i64
+    pub field: str
+    pub old_value: str
+    pub new_value: str
+    /// Empty for the person using this app.
+    pub actor: str
+    pub outcome: str
+    pub reason: str
+    /// Whether `restore_change` would succeed now.
+    pub restorable: bool
+}
+
+/// Who makes a change, and when.
+priv struct HistoryStamp {
+    actor: str
+    at: i64
+}
+
+// ---- adding text edits ------------------------------------------------------------------------
+
+/// What to do with a text edit, given the task's latest entry. Both adapters follow it.
+@derive(Copy)
+priv enum TextMerge {
+    Insert
+    /// Give the entry with this number the new value and time.
+    Extend(i64)
+    /// The text is back to where that entry began, so remove it.
+    Undo(i64)
+}
+
+priv fn merge_text(latest: Option<HistoryEntry>, next: HistoryEntry) -> TextMerge {
+    let .Some(last) = latest else { return TextMerge.Insert }
+    // An entry with an outcome came from another device, and its value would be lost.
+    if last.field != next.field || last.actor != next.actor || !last.outcome.is_empty() ||
+        next.at - last.at >= TEXT_EDIT_WINDOW_MS {
+        return TextMerge.Insert
+    }
+    if last.old_value == next.new_value { TextMerge.Undo(last.seq) } else { TextMerge.Extend(last.seq) }
+}
+
+// ---- recording --------------------------------------------------------------------------------
+
+priv fn record_edits(mut transaction: StorageTransaction, before: Snapshot, at: i64) {
+    let stamp = HistoryStamp { actor: transaction.actor.clone(), at }
+    for step in edit_history(before, transaction.snapshot, stamp) { transaction.history.push(step.clone()) }
+}
+
+priv fn task_entry(stamp: HistoryStamp, task: Task, field: str, old: str, new: str) -> HistoryEntry {
+    HistoryEntry {
+        log: .Task,
+        item: "task",
+        item_id: task.id.clone(),
+        at: stamp.at,
+        field: field.clone(),
+        old_value: old.clone(),
+        new_value: new.clone(),
+        actor: stamp.actor.clone(),
+    }
+}
+
+/// The steps for one operation that turned `before` into `after`.
+priv fn edit_history(before: Snapshot, after: Snapshot, stamp: HistoryStamp) -> Vec<HistoryStep> {
+    let out: Vec<HistoryStep> = []
+    let stored: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..before.tasks.len() { stored.insert(before.tasks[i].id.clone(), i) }
+    let edited: Vec<(Task, Task)> = []
+    for task in after.tasks {
+        match stored.lookup_str(task.id) {
+            .Some(at) => if before.tasks[at] != task { edited.push((before.tasks[at].clone(), task.clone())) },
+            .None => out.push(HistoryStep.Add(task_entry(stamp, task, "created", "", lane_name(after, task.lane_id)))),
+        }
+    }
+    // Tasks that leave a deleted lane are recorded in the order they had there.
+    edited.sort_by { a, b =>
+        if a.0.sort_order != b.0.sort_order { a.0.sort_order.cmp(b.0.sort_order) } else { a.0.id.cmp(b.0.id) }
+    }
+    for (old, new) in edited { task_edits(mut out, before, after, old, new, stamp) }
+
+    let projects: Vec<str> = []
+    for project in after.projects {
+        if project_index(before, project.id) is .Some { projects.push(project.id.clone()) }
+    }
+    item_edits(mut out, "project", before.projects, after.projects, projects, stamp, { r => r.id.clone() }, { r => project_json(r) })
+    item_edits(mut out, "label", before.labels, after.labels, projects, stamp, { r => r.id.clone() }, { r => label_json(r) })
+    item_edits(mut out, "cycle", before.cycles, after.cycles, projects, stamp, { r => r.id.clone() }, { r => cycle_json(r) })
+    item_edits(mut out, "module", before.modules, after.modules, projects, stamp, { r => r.id.clone() }, { r => module_json(r) })
+    item_edits(mut out, "lane", before.lanes, after.lanes, projects, stamp, { r => r.id.clone() }, { r => lane_json(r) })
+    out
+}
+
+/// The entries for one task, in the order OpenBoard writes them. Core has no operation yet that
+/// changes a task's commit, cycle or claim.
+priv fn task_edits(mut out: Vec<HistoryStep>, before: Snapshot, after: Snapshot, old: Task, new: Task, stamp: HistoryStamp) {
+    if old.title != new.title { out.push(HistoryStep.AddText(task_entry(stamp, new, "title", old.title, new.title))) }
+    if old.notes != new.notes { out.push(HistoryStep.AddText(task_entry(stamp, new, "notes", old.notes, new.notes))) }
+    if old.kind != new.kind {
+        out.push(HistoryStep.Add(task_entry(stamp, new, "type", task_kind_name(old.kind), task_kind_name(new.kind))))
+    }
+    if old.priority != new.priority {
+        out.push(HistoryStep.Add(task_entry(stamp, new, "priority", priority_name(old.priority), priority_name(new.priority))))
+    }
+    if old.due_date != new.due_date {
+        out.push(HistoryStep.Add(task_entry(stamp, new, "due date", old.due_date ?? "", new.due_date ?? "")))
+    }
+    // A deleted module or label leaves its tasks without an entry of their own; its own entry says it.
+    let old_module: Option<Module> = if old.module_id is .Some(id) { find_module(after.modules, id) } else { Option.None }
+    let new_module: Option<Module> = if new.module_id is .Some(id) { find_module(after.modules, id) } else { Option.None }
+    if old_module != new_module {
+        out.push(HistoryStep.Add(HistoryEntry {
+            old_raw: json_option_string(module_id_of(old_module)).encode(),
+            new_raw: json_option_string(module_id_of(new_module)).encode(),
+            ..task_entry(stamp, new, "module", module_name(old_module), module_name(new_module))
+        }))
+    }
+    if old.label_ids != new.label_ids {
+        let (old_names, old_ids) = label_history(after.labels, old.label_ids)
+        let (new_names, new_ids) = label_history(after.labels, new.label_ids)
+        if old_names != new_names {
+            out.push(HistoryStep.Add(HistoryEntry {
+                old_raw: json_string_list(old_ids).encode(),
+                new_raw: json_string_list(new_ids).encode(),
+                ..task_entry(stamp, new, "labels", old_names, new_names)
+            }))
+        }
+    }
+    if old.lane_id != new.lane_id {
+        out.push(HistoryStep.Add(HistoryEntry {
+            old_raw: json_string(old.lane_id).encode(),
+            new_raw: json_string(new.lane_id).encode(),
+            ..task_entry(stamp, new, "status", lane_name(before, old.lane_id), lane_name(after, new.lane_id))
+        }))
+    }
+    if (old.archived_at is .Some) != (new.archived_at is .Some) {
+        let field = if new.archived_at is .Some { "archived" } else { "restored" }
+        out.push(HistoryStep.Add(task_entry(stamp, new, field, "", "")))
+    }
+}
+
+priv fn lane_name(snapshot: Snapshot, id: str) -> str {
+    match lane_index(snapshot, id) { .Some(at) => snapshot.lanes[at].name.clone(), .None => "" }
+}
+
+priv fn module_name(module: Option<Module>) -> str {
+    match module { .Some(item) => item.name.clone(), .None => "" }
+}
+
+priv fn module_id_of(module: Option<Module>) -> Option<str> {
+    match module { .Some(item) => Option.Some(item.id.clone()), .None => Option.None }
+}
+
+/// The names of the labels that exist, sorted and joined, and their sorted ids.
+priv fn label_history(labels: Vec<Label>, ids: Vec<str>) -> (str, Vec<str>) {
+    let names: Vec<str> = []
+    let here: Vec<str> = []
+    for label in labels {
+        if ids.contains(label.id) {
+            names.push(label.name.clone())
+            here.push(label.id.clone())
+        }
+    }
+    names.sort()
+    here.sort()
+    (std.text.join(names, ", "), here)
+}
+
+/// The entries for one kind of item. `projects` are the ones there before and after: what comes or
+/// goes with its whole project has no entry of its own. A changed position is not recorded.
+priv fn item_edits<T: Eq>(
+    mut out: Vec<HistoryStep>,
+    kind: str,
+    before: Vec<T>,
+    after: Vec<T>,
+    projects: Vec<str>,
+    stamp: HistoryStamp,
+    id: (T) -> str from { id },
+    row: (T) -> std.json.Value from { row },
+) {
+    if before == after { return }
+    let stored: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..before.len() { stored.insert(id(before[i]), i) }
+    let kept: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..after.len() {
+        let key = id(after[i])
+        kept.insert(key.clone(), i)
+        match stored.lookup_str(key) {
+            .Some(at) => if before[at] != after[i] { item_fields(mut out, kind, row(before[at]), row(after[i]), stamp) },
+            .None => {
+                let made = row(after[i])
+                if kind == "project" || projects.contains(json_text(made, "project_id")) {
+                    out.push(HistoryStep.Add(item_entry(stamp, kind, made, "created", "", json_text(made, "name"))))
+                }
+            },
+        }
+    }
+    for item in before {
+        if kept.contains_str(id(item)) { continue }
+        let gone = row(item)
+        if kind == "project" || projects.contains(json_text(gone, "project_id")) {
+            out.push(HistoryStep.Add(deleted_entry(stamp, kind, gone)))
+        }
+    }
+}
+
+/// One entry per changed field, under the field's name in an export file.
+priv fn item_fields(mut out: Vec<HistoryStep>, kind: str, old: std.json.Value, new: std.json.Value, stamp: HistoryStamp) {
+    for member in object_members(new) {
+        let before = json_field(old, member.key) ?? std.json.Value.Null
+        if member.key == "sort_order" || before == member.value { continue }
+        if member.key == "archived" {
+            let field = if member.value == json_bool(true) { "archived" } else { "restored" }
+            out.push(HistoryStep.Add(item_entry(stamp, kind, new, field, "", "")))
+            continue
+        }
+        out.push(HistoryStep.Add(HistoryEntry {
+            old_raw: before.encode(),
+            new_raw: member.value.encode(),
+            ..item_entry(stamp, kind, new, member.key, json_shown(before), json_shown(member.value))
+        }))
+    }
+}
+
+priv fn item_entry(stamp: HistoryStamp, kind: str, row: std.json.Value, field: str, old: str, new: str) -> HistoryEntry {
+    let id = json_text(row, "id")
+    HistoryEntry {
+        log: .Item,
+        item: kind.clone(),
+        item_id: id.clone(),
+        project_id: if kind == "project" { id } else { json_text(row, "project_id") },
+        at: stamp.at,
+        field: field.clone(),
+        old_value: old.clone(),
+        new_value: new.clone(),
+        actor: stamp.actor.clone(),
+    }
+}
+
+/// Keeps the whole record, so that it can come back.
+priv fn deleted_entry(stamp: HistoryStamp, kind: str, row: std.json.Value) -> HistoryEntry {
+    let name = json_text(row, if kind == "task" { "title" } else { "name" })
+    HistoryEntry { old_raw: row.encode(), ..item_entry(stamp, kind, row, "deleted", name, "") }
+}
+
+priv fn json_text(value: std.json.Value, key: str) -> str {
+    let .Some(found) = json_field(value, key) else { return "" }
+    found.as_str() ?? ""
+}
+
+priv fn json_shown(value: std.json.Value) -> str {
+    if value.is_null() { return "" }
+    value.as_str() ?? value.encode()
+}
+
+// ---- import and export ------------------------------------------------------------------------
+
+/// The `history` of an OpenBoard file. Numbers, devices, clocks and raw values belong to the store
+/// that wrote it, so they are not read.
+priv fn parse_history(document: std.json.Value) -> Vec<HistoryEntry> fails { Error } {
+    let items = json_collection(document, "history", false)?
+    let out: Vec<HistoryEntry> = []
+    for i in 0..items.len() {
+        let .Some(record) = items.at_view(i) else { fail import_error("OpenBoard history entry is missing.") }
+        out.push(HistoryEntry {
+            log: .Task,
+            item: "task",
+            item_id: required_string(record, "task_id")?,
+            at: required_i64(record, "at")?,
+            field: required_string(record, "field")?,
+            old_value: optional_string(record, "old_value", "")?,
+            new_value: optional_string(record, "new_value", "")?,
+            actor: optional_string(record, "actor", "")?,
+            outcome: optional_string(record, "outcome", "")?,
+        })
+    }
+    out
+}
+
+/// History in the file replaces what the store had for the same tasks. Entries of tasks that are
+/// not in the store after the import are dropped. An import is not recorded as edits, but `.Replace`
+/// keeps a copy of what it removes.
+priv fn record_import(
+    mut transaction: StorageTransaction,
+    before: Snapshot,
+    document: std.json.Value,
+    entries: Vec<HistoryEntry>,
+    mode: ImportMode,
+    at: i64,
+) {
+    if mode == .Replace {
+        let stamp = HistoryStamp { actor: transaction.actor.clone(), at }
+        for step in replaced_history(before, document, stamp) { transaction.history.push(step.clone()) }
+        transaction.history.push(HistoryStep.ClearAllTasks)
+    }
+    let here: Map<str, bool> = Map.new<str, bool>()
+    for task in transaction.snapshot.tasks { here.insert(task.id.clone(), true) }
+    let cleared: Map<str, bool> = Map.new<str, bool>()
+    for entry in entries {
+        if !here.contains_str(entry.item_id) { continue }
+        if mode == .Merge && !cleared.contains_str(entry.item_id) {
+            transaction.history.push(HistoryStep.ClearTask(entry.item_id.clone()))
+            cleared.insert(entry.item_id.clone(), true)
+        }
+        transaction.history.push(HistoryStep.Add(entry.clone()))
+    }
+}
+
+/// `deleted` entries for the records that a `.Replace` import of `document` removes for good.
+priv fn replaced_history(before: Snapshot, document: std.json.Value, stamp: HistoryStamp) -> Vec<HistoryStep> {
+    let kept: Map<str, bool> = Map.new<str, bool>()
+    for name in ["projects", "lanes", "labels", "cycles", "modules", "tasks", "pins", "links", "outside_links"] {
+        let items = collection_or_empty(document, name)
+        for i in 0..items.len() {
+            if items.at_view(i) is .Some(item) { kept.insert(json_text(item, "id"), true) }
+        }
+    }
+    let projects: Map<str, bool> = Map.new<str, bool>()
+    let file_projects = collection_or_empty(document, "projects")
+    for i in 0..file_projects.len() {
+        if file_projects.at_view(i) is .Some(item) { projects.insert(json_text(item, "id"), true) }
+    }
+    let rows: Vec<(str, std.json.Value)> = []
+    for item in before.projects { rows.push(("project", project_json(item))) }
+    for item in before.tasks { rows.push(("task", task_json(item))) }
+    for item in before.labels { rows.push(("label", label_json(item))) }
+    for item in before.cycles { rows.push(("cycle", cycle_json(item))) }
+    for item in before.modules { rows.push(("module", module_json(item))) }
+    for item in before.lanes { rows.push(("lane", lane_json(item))) }
+    let out: Vec<HistoryStep> = []
+    for (kind, row) in rows {
+        if kept.contains_str(json_text(row, "id")) { continue }
+        // The project's own entry covers what goes with it.
+        if kind == "project" || projects.contains_str(json_text(row, "project_id")) {
+            out.push(HistoryStep.Add(deleted_entry(stamp, kind, row)))
+        }
+    }
+    out
+}
+
+/// The `history` of an export of `snapshot`: its tasks' entries, without what only this store uses.
+priv fn history_json(snapshot: Snapshot, entries: Vec<HistoryEntry>) -> std.json.Value {
+    let here: Map<str, bool> = Map.new<str, bool>()
+    for task in snapshot.tasks { here.insert(task.id.clone(), true) }
+    let out: Vec<std.json.Value> = []
+    for entry in entries {
+        if !here.contains_str(entry.item_id) { continue }
+        let record = std.json.object()
+        record.push("task_id", json_string(entry.item_id))
+        record.push("at", json_i64(entry.at))
+        record.push("field", json_string(entry.field))
+        record.push("old_value", json_string(entry.old_value))
+        record.push("new_value", json_string(entry.new_value))
+        record.push("actor", json_string(entry.actor))
+        record.push("outcome", json_string(entry.outcome))
+        out.push(record.finish())
+    }
+    json_array(out)
+}
+
+// ---- restoring --------------------------------------------------------------------------------
+
+/// Makes the value that `entry` set the value again, through the same functions as any other edit.
+/// This is the only place that knows what can be restored: `can_restore` runs it on a copy.
+priv fn restore_entry(mut snapshot: Snapshot, entry: HistoryEntry, at: i64) -> () fails { Error } {
+    match entry.log {
+        .Task => restore_task_entry(mut snapshot, entry, at)?,
+        .Item => restore_item_entry(mut snapshot, entry, at)?,
+    }
+}
+
+priv fn can_restore(context: Snapshot, entry: HistoryEntry) -> bool {
+    let trial = context.clone()
+    (try restore_entry(mut trial, entry, entry.at)).is_ok()
+}
+
+/// The part of `snapshot` that restoring an entry can depend on, so that trying is cheap: no tasks
+/// but the entry's own and those an agent holds, which refuse to move.
+priv fn restore_context(snapshot: Snapshot, project_id: str, task_id: str) -> Snapshot {
+    let tasks: Vec<Task> = []
+    for item in snapshot.tasks {
+        if item.id == task_id || (item.project_id == project_id && agent_session_holds(item.agent_session)) {
+            tasks.push(item.clone())
+        }
+    }
+    Snapshot {
+        projects: snapshot.projects.clone(),
+        lanes: lanes_from_snapshot(snapshot, project_id),
+        labels: labels_from_snapshot(snapshot, project_id),
+        modules: modules_from_snapshot(snapshot, project_id),
+        cycles: snapshot.cycles.clone(),
+        tasks,
+        ..Snapshot.empty()
+    }
+}
+
+/// A stored raw value. `.None` for none, which entries from before OpenBoard kept them have.
+priv fn history_raw(text: str) -> Option<std.json.Value> {
+    if text.is_empty() { return Option.None }
+    match try std.json.Value.parse(text) {
+        .Ok(value) => if value.is_null() { Option.None } else { Option.Some(value) },
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn raw_text(entry: HistoryEntry) -> Option<str> {
+    let .Some(value) = history_raw(entry.new_raw) else { return Option.None }
+    value.as_str()
+}
+
+priv fn gone_error(item: str) -> Error { store_invalid("That ${item} isn't here any more.") }
+
+priv fn restore_task_entry(mut snapshot: Snapshot, entry: HistoryEntry, at: i64) -> () fails { Error } {
+    let task = require_task(snapshot, entry.item_id)?
+    let text = raw_text(entry) ?? entry.new_value.clone()
+    match entry.field {
+        "title" => { let _ = update_task_snapshot(mut snapshot, Task { title: text, ..task.clone() })? },
+        "notes" => { let _ = update_task_snapshot(mut snapshot, Task { notes: text, ..task.clone() })? },
+        "due date" => {
+            let due_date: Option<str> = if text.is_empty() { Option.None } else { Option.Some(text) }
+            let _ = update_task_snapshot(mut snapshot, Task { due_date, ..task.clone() })?
+        },
+        "type" => { let _ = update_task_snapshot(mut snapshot, Task { kind: restored_kind(entry)?, ..task.clone() })? },
+        "priority" => {
+            let _ = update_task_snapshot(mut snapshot, Task { priority: restored_priority(entry)?, ..task.clone() })?
+        },
+        "module" => {
+            let here: Vec<(str, str)> = []
+            for item in modules_from_snapshot(snapshot, task.project_id) { here.push((item.id.clone(), item.name.clone())) }
+            let module_id = restored_id(entry, "module", here)?
+            let _ = update_task_snapshot(mut snapshot, Task { module_id, ..task.clone() })?
+        },
+        "status" => {
+            let here: Vec<(str, str)> = []
+            for item in lanes_from_snapshot(snapshot, task.project_id) { here.push((item.id.clone(), item.name.clone())) }
+            let .Some(lane_id) = restored_id(entry, "lane", here)? else { fail gone_error("lane") }
+            let _ = move_task_snapshot(mut snapshot, task.id, lane_id, 0, at)?
+        },
+        "labels" => {
+            let ids = restored_labels(entry, labels_from_snapshot(snapshot, task.project_id))?
+            let _ = set_task_labels_snapshot(mut snapshot, task.id, ids)?
+        },
+        "archived" => { let _ = archive_task_snapshot(mut snapshot, task.id, at)? },
+        // Another device deleted the task; OpenBoard keeps it here, archived.
+        "restored" | "deleted" => { let _ = restore_task_snapshot(mut snapshot, task.id)? },
+        "cycle" => fail store_unsupported("Cycles"),
+        "commit ID" => fail store_unsupported("Commit links"),
+        _ => fail store_invalid("A '${entry.field}' entry has nothing to restore."),
+    }
+}
+
+priv fn restored_kind(entry: HistoryEntry) -> TaskKind fails { Error } {
+    if parse_task_kind(raw_text(entry) ?? "") is .Some(kind) { return kind }
+    for kind in [TaskKind.Task, .Bug, .Feature, .Improvement] {
+        if task_kind_name(kind) == entry.new_value { return kind }
+    }
+    fail store_invalid("'${entry.new_value}' isn't a type.")
+}
+
+priv fn restored_priority(entry: HistoryEntry) -> Priority fails { Error } {
+    if parse_priority(raw_text(entry) ?? "") is .Some(priority) { return priority }
+    for priority in [Priority.NoPriority, .Low, .Medium, .High, .Urgent] {
+        if priority_name(priority) == entry.new_value { return priority }
+    }
+    fail store_invalid("'${entry.new_value}' isn't a priority.")
+}
+
+/// The lane or module the entry set, out of `here`, the ids and names in the task's project: by id
+/// if the entry kept one, else by the shown name. `.None` for an entry that cleared it.
+priv fn restored_id(entry: HistoryEntry, item: str, here: Vec<(str, str)>) -> Option<str> fails { Error } {
+    let raw = raw_text(entry)
+    if raw is .None && entry.new_value.is_empty() { return Option.None }
+    for (id, name) in here {
+        let found = if raw is .Some(kept) { id == kept } else { name == entry.new_value }
+        if found { return Option.Some(id.clone()) }
+    }
+    fail gone_error(item)
+}
+
+/// The labels the entry set that still exist.
+priv fn restored_labels(entry: HistoryEntry, labels: Vec<Label>) -> Vec<str> fails { Error } {
+    let ids: Option<Vec<str>> = Option.None
+    if history_raw(entry.new_raw) is .Some(raw) {
+        if raw.is_array() {
+            let list: Vec<str> = []
+            for i in 0..raw.len() {
+                let .Some(item) = raw.at_view(i) else { continue }
+                let .Some(id) = item.as_str() else { fail store_invalid("The entry's labels can't be read.") }
+                list.push(id)
+            }
+            ids = Option.Some(list)
+        }
+    }
+    let names = entry.new_value.split(", ")
+    let out: Vec<str> = []
+    for label in labels {
+        let found = if ids is .Some(list) { list.contains(label.id) } else { names.contains(label.name) }
+        if found { out.push(label.id.clone()) }
+    }
+    out
+}
+
+priv fn restore_item_entry(mut snapshot: Snapshot, entry: HistoryEntry, at: i64) -> () fails { Error } {
+    let id = entry.item_id.clone()
+    let exists = match entry.item {
+        "project" => project_index(snapshot, id) is .Some,
+        "lane" => lane_index(snapshot, id) is .Some,
+        "label" => label_index(snapshot, id) is .Some,
+        "module" => module_index(snapshot, id) is .Some,
+        "cycle" => cycle_index(snapshot, id) is .Some,
+        "task" => task_index(snapshot, id) is .Some,
+        _ => fail store_unsupported("Restoring a ${entry.item}"),
+    }
+    let restored = entry.field == "restored"
+    if entry.field == "deleted" {
+        if entry.item == "project" && exists {
+            // Another device deleted the project; OpenBoard keeps it here, archived.
+            let _ = set_project_archived_snapshot(mut snapshot, id, false)?
+            return
+        }
+        if exists { fail store_invalid("That ${entry.item} is here already.") }
+        if entry.item == "project" || entry.item == "task" {
+            fail store_invalid("A ${entry.item} deleted here is gone for good; archiving keeps them.")
+        }
+        recreate_item(mut snapshot, entry)?
+        return
+    }
+    if !exists { fail gone_error(entry.item) }
+    if entry.item == "project" && (restored || entry.field == "archived") {
+        let _ = set_project_archived_snapshot(mut snapshot, id, !restored)?
+        return
+    }
+    if entry.item == "module" && (restored || entry.field == "archived") {
+        let _ = set_module_archived_snapshot(mut snapshot, id, !restored)?
+        return
+    }
+    restore_item_field(mut snapshot, entry, at)?
+}
+
+priv fn restore_item_field(mut snapshot: Snapshot, entry: HistoryEntry, at: i64) -> () fails { Error } {
+    let id = entry.item_id.clone()
+    match "${entry.item} ${entry.field}" {
+        "project name" => { let _ = rename_project_snapshot(mut snapshot, id, restored_text(entry)?)? },
+        "project key" | "project notes" | "project icon" | "project color" | "project theme_colors" |
+        "project theme_mode" | "project theme_intensity" | "project theme_grain" => {
+            let _ = update_project_snapshot(mut snapshot, restored_project(require_project(snapshot, id)?, entry)?)?
+        },
+        "lane name" => { let _ = rename_lane_snapshot(mut snapshot, id, restored_text(entry)?)? },
+        "lane status" => {
+            let .Some(status) = parse_task_status(restored_text(entry)?) else { fail unreadable_value(entry) }
+            // Setting the same status again would still complete the lane's tasks anew.
+            if require_lane(snapshot, id)?.status != status {
+                let _ = set_lane_status_snapshot(mut snapshot, id, status, at)?
+            }
+        },
+        "label name" => {
+            let edited = Label { name: restored_text(entry)?, ..require_label(snapshot, id)? }
+            let _ = update_label_snapshot(mut snapshot, edited)?
+        },
+        "label color" => {
+            let edited = Label { color: restored_text(entry)?, ..require_label(snapshot, id)? }
+            let _ = update_label_snapshot(mut snapshot, edited)?
+        },
+        "module name" => {
+            let edited = Module { name: restored_text(entry)?, ..require_module(snapshot, id)? }
+            let _ = update_module_snapshot(mut snapshot, edited)?
+        },
+        "module description" => {
+            let edited = Module { description: restored_text(entry)?, ..require_module(snapshot, id)? }
+            let _ = update_module_snapshot(mut snapshot, edited)?
+        },
+        _ => fail store_invalid("A ${entry.item}'s '${entry.field}' entry has nothing to restore."),
+    }
+}
+
+priv fn unreadable_value(entry: HistoryEntry) -> Error {
+    store_invalid("The entry's ${entry.field} can't be read.")
+}
+
+priv fn restored_text(entry: HistoryEntry) -> str fails { Error } {
+    match raw_text(entry) { .Some(text) => text, .None => fail unreadable_value(entry) }
+}
+
+priv fn restored_number(entry: HistoryEntry) -> i64 fails { Error } {
+    if history_raw(entry.new_raw) is .Some(value) {
+        if value.as_i64() is .Some(number) { return number }
+    }
+    fail unreadable_value(entry)
+}
+
+priv fn restored_project(current: Project, entry: HistoryEntry) -> Project fails { Error } {
+    match entry.field {
+        "key" => Project { key: restored_text(entry)?, ..current.clone() },
+        "notes" => Project { notes: restored_text(entry)?, ..current.clone() },
+        "icon" => Project { icon: restored_text(entry)?, ..current.clone() },
+        "color" => Project { color: restored_text(entry)?, ..current.clone() },
+        "theme_mode" => {
+            let .Some(theme_mode) = parse_theme_mode(restored_text(entry)?) else { fail unreadable_value(entry) }
+            Project { theme_mode, ..current.clone() }
+        },
+        "theme_intensity" => Project { theme_intensity: restored_number(entry)?, ..current.clone() },
+        "theme_grain" => Project { theme_grain: restored_number(entry)?, ..current.clone() },
+        _ => {
+            let .Some(raw) = history_raw(entry.new_raw) else { fail unreadable_value(entry) }
+            let row = std.json.object()
+            row.push("theme_colors", raw)
+            Project { theme_colors: string_array_field(row.finish(), "theme_colors")?, ..current.clone() }
+        },
+    }
+}
+
+/// A deleted lane, label, module or cycle, from the copy its entry kept.
+priv fn recreate_item(mut snapshot: Snapshot, entry: HistoryEntry) -> () fails { Error } {
+    let .Some(row) = history_raw(entry.old_raw) else { fail store_invalid("This entry kept no copy to bring back.") }
+    if project_index(snapshot, json_text(row, "project_id")) is .None {
+        fail store_invalid("Its project isn't here any more.")
+    }
+    match entry.item {
+        "lane" => {
+            let lane = parse_lane(row)?
+            if lane.status == .Backlog { fail store_invalid("A project has one backlog.") }
+            snapshot.lanes.push(lane)
+        },
+        "label" => snapshot.labels.push(parse_label(row)?),
+        "module" => snapshot.modules.push(parse_module(row)?),
+        _ => snapshot.cycles.push(parse_cycle(row)?),
+    }
+}
+
+/// `t12` or `e12`, as `HistoryChange.change` spells it.
+priv fn parse_change(change: str) -> (HistoryLog, i64) fails { Error } {
+    let refused = store_invalid("'${change}' isn't a History entry (t12 or e12).")
+    let log: HistoryLog = if change.starts_with("t") { .Task } else if change.starts_with("e") { .Item } else { fail refused }
+    let number: Option<i64> = try std.text.parse_i64(change[1..])
+    let .Some(seq) = number else { fail refused }
+    (log, seq)
+}
+
+priv fn change_id(entry: HistoryEntry) -> str {
+    match entry.log { .Task => "t${entry.seq}", .Item => "e${entry.seq}" }
+}
+
+// ---- public operations ------------------------------------------------------------------------
+
+priv fn storage_history(query: HistoryQuery) -> StoredHistory needs { Storage } fails { Error } {
+    let handle = Storage.open("")?
+    let found = try Storage.history(handle, query)
+    Storage.close(move handle)
+    found?
+}
+
+priv fn listed_changes(entries: Vec<HistoryEntry>, context: Snapshot) -> Vec<HistoryChange> {
+    let out: Vec<HistoryChange> = []
+    for entry in entries {
+        out.push(HistoryChange {
+            change: change_id(entry),
+            item: entry.item.clone(),
+            item_id: entry.item_id.clone(),
+            at: entry.at,
+            field: entry.field.clone(),
+            old_value: entry.old_value.clone(),
+            new_value: entry.new_value.clone(),
+            actor: entry.actor.clone(),
+            outcome: entry.outcome.clone(),
+            reason: entry.reason.clone(),
+            restorable: can_restore(context, entry),
+        })
+    }
+    out
+}
+
+/// Records `actor` on every later change made through this open store. Empty for the local user.
+pub fn set_actor(actor: str) -> () needs { Storage } fails { Error } {
+    let handle = Storage.open("")?
+    let result = try Storage.set_actor(handle, actor.trim())
+    Storage.close(move handle)
+    result?
+}
+
+/// A task's history, newest first.
+pub fn task_history(task_id: str) -> Vec<HistoryChange> needs { Storage } fails { Error } {
+    let found = storage_history(HistoryQuery.Task(task_id.clone()))?
+    let project_id = if find_task(found.snapshot, task_id) is .Some(task) { task.project_id.clone() } else { "" }
+    listed_changes(found.entries, restore_context(found.snapshot, project_id, task_id))
+}
+
+/// The history of a project, its lanes, labels and modules, newest first.
+pub fn project_history(project_id: str) -> Vec<HistoryChange> needs { Storage } fails { Error } {
+    let found = storage_history(HistoryQuery.Project(project_id.clone()))?
+    listed_changes(found.entries, restore_context(found.snapshot, project_id, ""))
+}
+
+/// Brings back the value a history entry set, or the item whose deletion it records. This is a new
+/// edit with its own entry; the old entry stays.
+pub fn restore_change(change: str) -> () needs { Storage, std.sys.Clock } fails { Error } {
+    let (log, seq) = parse_change(change)?
+    let at = std.time.wall_ns() / 1000000
+    storage_transact { mut transaction =>
+        let before = transaction.snapshot.clone()
+        let result = try restore_stored(mut transaction, change, log, seq, at)
+        if result is .Ok(_) {
+            // Not `record_edits`: a restored text is no typing, and merging it could remove an entry.
+            for step in edit_history(before, transaction.snapshot, HistoryStamp { actor: transaction.actor.clone(), at }) {
+                transaction.history.push(if step is .AddText(entry) { HistoryStep.Add(entry.clone()) } else { step.clone() })
+            }
+        }
+        result
+    }?
+}
+
+priv fn restore_stored(mut transaction: StorageTransaction, change: str, log: HistoryLog, seq: i64, at: i64) -> ()
+    needs { Storage } fails { Error } {
+    let entries = Storage.history(transaction.handle, HistoryQuery.One(log, seq))?.entries
+    if entries.is_empty() { fail store_not_found("History entry", change) }
+    restore_entry(mut transaction.snapshot, entries[0], at)?
+}
