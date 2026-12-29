@@ -684,8 +684,10 @@ separate follow-up interfaces.
 - A call can't be cancelled. When the app ends it waits for a write that has begun, and drops jobs
   that have not. A write is never repeated by the app itself.
 - After a trap the store handle is unusable. The app does not open it again: it reports that the
-  last change may or may not be saved and asks for a restart. The lock of a transaction that trapped
-  stays held until the process ends.
+  last change may or may not be saved and asks for a restart. The core leaves the lock of a transaction
+  that trapped held, because its memory can't be trusted to roll back. The app drops that lock itself
+  (`linux/src/lock.rs`), as the system does when a program ends, so that other programs can write again.
+  Another caller of the C ABI has to do the same or end its process.
 - After a successful mutation, Linux refreshes from core data. The core does not push widget updates:
   the app asks for `data_version` once a second and when its window becomes active, and reads again
   if the version moved. `data_version` does not notice that the file was moved away or replaced, so

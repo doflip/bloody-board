@@ -14,6 +14,7 @@ use std::thread::{Builder, JoinHandle};
 use futures_channel::oneshot;
 
 use crate::bridge::{Bridge, BridgeError, FileId, STOPPED, file_at};
+use crate::lock;
 
 /// Gets the connection, or why there is none.
 type Job = Box<dyn FnOnce(Result<&Bridge, &BridgeError>) + Send>;
@@ -155,6 +156,14 @@ impl Core {
         T: Send + 'static,
         E: From<BridgeError> + Send + 'static,
     {
+        let job = |bridge: &Bridge| {
+            let answer = job(bridge);
+            if bridge.is_lost() {
+                // Nothing here writes any more, but other programs have to.
+                lock::free(bridge.location());
+            }
+            answer
+        };
         let answer = self.writer.run(job).await;
         self.writes.set(self.writes.get() + 1);
         answer
@@ -417,7 +426,7 @@ mod tests {
     }
 
     #[test]
-    fn a_trap_in_the_core_is_reported_and_ends_the_writer() {
+    fn a_trap_in_the_core_is_reported_and_frees_the_file() {
         let file = File::new("trap");
         let core = Core::start(Ok(file.path()));
         let lane = wait(core.write(|bridge| {
@@ -436,6 +445,15 @@ mod tests {
         assert_eq!(wait(core.write(create)).unwrap_err().message, STOPPED);
         let tasks = |bridge: &Bridge| BoardState::read(bridge, None);
         assert!(wait(core.read(tasks)).unwrap().unwrap().tasks.is_empty());
+
+        // Others can write again, and nothing of the change is left.
+        file.sql("UPDATE project SET next_number = 7");
+        let other = Bridge::open(&file.path()).unwrap();
+        let lane = other.lanes(&other.projects(false).unwrap()[0].id).unwrap()[0].clone();
+        other.create_task(&lane.id, "From elsewhere", true).unwrap();
+        let shown = wait(core.read(tasks)).unwrap().unwrap().tasks;
+        assert_eq!((shown.len(), shown[0].number), (1, 7));
+        assert_eq!(file.sql("PRAGMA integrity_check").trim(), "ok");
         core.finish();
     }
 

@@ -384,6 +384,10 @@ impl Bridge {
         })
     }
 
+    pub fn location(&self) -> &str {
+        &self.location
+    }
+
     /// The file that the location leads to now.
     pub fn file(&self) -> Option<FileId> {
         file_at(&self.location)
