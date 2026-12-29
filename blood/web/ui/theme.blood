@@ -1,0 +1,127 @@
+/// Colours, sizes and small shapes from the approved design.
+namespace bloody_board_ui
+
+const GROUND: u32 = 0x0A0A0A
+const LANE: u32 = 0x121212
+const RAISED: u32 = 0x282828
+const CARD: u32 = 0x1E1E1E
+const EDGE_CARD: u32 = 0x717171
+const EDGE_FIELD: u32 = 0x6E6E6E
+const FIELD: u32 = 0x151515
+const POPOVER: u32 = 0x1C1C1C
+const RULE: u32 = 0x282828
+const INK: u32 = 0xF2F2F2
+const DIM: u32 = 0xA4A4A4
+/// Parts of the design this trial leaves out. Dimmer than any working text, on purpose.
+const ABSENT: u32 = 0x6A6A6A
+const CHIP: u32 = 0x2A2A2A
+const EDGE_CHIP: u32 = 0x454545
+const INK_CHIP: u32 = 0xDADADA
+const ACCENT: u32 = 0xFF2438
+const ACCENT_HOVER: u32 = 0xFF5060
+const ACCENT_PRESSED: u32 = 0xEC2036
+const ON_ACCENT: u32 = 0x090909
+const DANGER: u32 = 0xFF909E
+const DANGER_GROUND: u32 = 0x2B1216
+const DANGER_EDGE: u32 = 0xC8485A
+const AMBER: u32 = 0xF0C064
+const AMBER_GROUND: u32 = 0x2B2110
+const AMBER_EDGE: u32 = 0x97732C
+
+fn hex(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+/// The colours of labels and projects, by the names the core stores.
+fn token_color(name: str) -> u32 {
+    match name {
+        "indigo" => 0x5E5CE6,
+        "blue" => 0x0A84FF,
+        "teal" => 0x6AC4DC,
+        "green" => 0x32D74B,
+        "yellow" => 0xFFD60A,
+        "orange" => 0xFF9F0A,
+        "red" => 0xFF453A,
+        "pink" => 0xFF375F,
+        "purple" => 0xBF5AF2,
+        _ => 0x98989D,
+    }
+}
+
+fn status_color(status: str) -> u32 {
+    match status { "doing" => 0xF0A33A, "done" => 0x5FBF77, "backlog" => DIM, _ => INK }
+}
+
+fn ink_style<Msg>(mut v: ui.View<Msg>, face: Face, size: f32, ink: u32, align: ui.TextAlign = .Left) -> ui.StyleId {
+    let slot = match face {
+        .Regular => ui.FACE_REGULAR,
+        .Semibold => ui.FACE_SEMIBOLD,
+        .Bold => ui.FACE_BOLD,
+        .Mono => ui.FACE_MONO,
+        // page/host.patch draws this slot as a bold Plex Mono.
+        .MonoBold => ui.FACE_TABULAR_MONO,
+    }
+    v.style(ui.Style { color: .Some(hex(ink)), font: ui.Font { size_pt: size, face: slot, explicit_face: true, align } })
+}
+
+/// One line of text in a box of its own width.
+fn line<Msg>(mut v: ui.View<Msg>, key: str, text: str, face: Face, size: f32, ink: u32, h: f32) {
+    let style = ink_style(mut v, face, size, ink)
+    v.text_box(key, text, .Fixed { pt: text_width(text, face, size) + 2.0 }, .Fixed { pt: h }, style)
+}
+
+fn flat<Msg>(mut v: ui.View<Msg>, bg: u32) -> ui.StyleId { v.style(ui.Style { bg: .Some(hex(bg)) }) }
+
+fn framed<Msg>(mut v: ui.View<Msg>, bg: u32, edge: u32, radius: f32 = 2.0) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(hex(bg)), border: .Some(hex(edge)), border_w: 1.0, radius })
+}
+
+fn block<Msg>(mut v: ui.View<Msg>, key: str, w: f32, h: f32, rgb: u32) {
+    let style = flat(mut v, rgb)
+    v.rect(key, ui.Box { style, ..ui.Box.fixed(w, h) })
+}
+
+fn space_w<Msg>(mut v: ui.View<Msg>, key: str, w: f32) { v.spacer(key, .Fixed { pt: w }, .Fixed { pt: 1.0 }) }
+fn space_h<Msg>(mut v: ui.View<Msg>, key: str, h: f32) { v.spacer(key, .Fixed { pt: 1.0 }, .Fixed { pt: h }) }
+
+fn sides(left: f32, top: f32, right: f32, bottom: f32) -> ui.Insets { ui.Insets { left, top, right, bottom } }
+
+/// The style of the control `key` in the open container, which shows the focus ring. pkg/ui draws the
+/// ring only on a node whose style names the focused control.
+fn control<Msg>(mut v: ui.View<Msg>, key: str, style: ui.Style) -> ui.StyleId {
+    let id = v.scope_id().child(key)
+    v.style(style.with_focus_for(id))
+}
+
+/// A plain button: a frame with centred text.
+fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, w: f32, h: f32, move msg: Msg) {
+    let style = control(mut v, key, ui.Style {
+        bg: .Some(hex(CHIP)), hover_bg: .Some(hex(0x363636)), border: .Some(hex(EDGE_FIELD)), border_w: 1.0, radius: 2.0,
+        color: .Some(hex(INK)), font: ui.Font { size_pt: 12.0, face: ui.FACE_MONO, explicit_face: true, align: .Center },
+    })
+    v.button_box(key, label, .Fixed { pt: w }, .Fixed { pt: h }, style, msg)
+}
+
+/// The one button in the accent colour.
+fn accent_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, w: f32, h: f32, move msg: Msg) {
+    let style = control(mut v, key, ui.Style {
+        bg: .Some(hex(ACCENT)), hover_bg: .Some(hex(ACCENT_HOVER)), pressed_bg: .Some(hex(ACCENT_PRESSED)), radius: 2.0,
+        color: .Some(hex(ON_ACCENT)), font: ui.Font { size_pt: 11.5, face: ui.FACE_TABULAR_MONO, explicit_face: true, align: .Center },
+    })
+    v.button_box(key, label, .Fixed { pt: w }, .Fixed { pt: h }, style, msg)
+}
+
+/// Text for the accessible name only. The browser host makes a control's name from the text in it and
+/// has no other way to name one: it ignores `describe_click_label`.
+fn spoken<Msg>(mut v: ui.View<Msg>, key: str, text: str) {
+    let style = v.style(ui.Style { color: .Some(ui.Color.clear()), font: ui.Font { size_pt: 1.0 } })
+    v.text_box(key, text, .Fixed { pt: 1.0 }, .Fixed { pt: 1.0 }, style)
+}
+
+/// A button that shows only an icon.
+fn icon_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, icon: Icon, size: f32, move msg: Msg) {
+    let style = control(mut v, key, ui.Style { hover_bg: .Some(hex(RAISED)), radius: 2.0 })
+    v.row(key, ui.Box { style, align: .Center, pad: sides((size - 18.0) / 2.0, 0.0, 0.0, 0.0), ..ui.Box.fixed(size, size) }) { v =>
+        spoken(mut v, "name", label)
+        draw_icon(mut v, "i", icon, INK)
+    }
+    v.on_click(msg)
+}

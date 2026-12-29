@@ -1,0 +1,266 @@
+/// The WebAssembly exports. `open_surface` to `read_surface_surfaces` are what pkg/ui/web's host
+/// calls, as in tools/ui-preview/frame.blood; `board_*` is what page/board.js calls.
+namespace bloody_board_ui
+
+struct State {
+    model: Model
+    surface: ui.web.Surface<Msg>
+    /// The next call, once its size was asked for.
+    outgoing: str = ""
+    focus_new: bool = false
+}
+
+@export("open_surface")
+pub fn open_surface(width: f32, height: f32, reduced: bool) -> u64 {
+    std.hot.box_new<State>(State {
+        model: Model { width, height }
+        surface: ui.web.Surface.open<Msg>(width, height, reduced)
+    })
+}
+
+@export("close_surface")
+pub fn close_surface(handle: u64) -> bool {
+    std.hot.try_box_drop<State>(handle)
+}
+
+@export("step_surface")
+pub fn step_surface(
+    handle: u64, now_ns: u64, kind: u32, mods: u32, a: i32, b: i32, mut header: [u32],
+) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let (x, y) = (a.to_f32() / 16.0, b.to_f32() / 16.0)
+    match kind {
+        ui.engine.EV_RESIZE => {
+            s.model.width = x
+            s.model.height = y
+            s.model.clamp_scrolls()
+        },
+        ui.engine.EV_MOVE => { s.model.pointer_x = x; s.model.pointer_y = y },
+        // The lanes scroll in the model. A wheel handler on them would do too, but the browser host
+        // turns every node with an input handler into a nameless button in the Tab order.
+        ui.engine.EV_SCROLL => { s.model.wheel(-x, -y); s.surface.win.invalidate() },
+        _ => (),
+    }
+    let h = s.surface.step_with(mut s.model, now_ns, kind, mods, a, b, draw, on)
+    ui.web.write_header(h, mut header)
+}
+
+@export("edit_surface")
+pub fn edit_surface(
+    handle: u64, id: u64, time_ns: u64, basis: u64, command: u32, anchor: u32, caret: u32, data: [u8],
+) -> bool {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.surface.edit_with(mut s.model, id, time_ns, basis, command, anchor, caret, data, draw, on)
+}
+
+// Reborrow `out` as `out[0u64..len]` so its scope ends before `defer` restores `s`
+// (all `Surface.copy_*` planes hold plain `Copy` values, never views into `s`).
+@export("read_surface_text")
+pub fn read_surface_text(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_text(mut out[0u64..len])
+}
+
+@export("read_surface_quads")
+pub fn read_surface_quads(handle: u64, mut out: [ui.engine.QuadInst]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_quads(mut out[0u64..len])
+}
+
+@export("read_surface_tris")
+pub fn read_surface_tris(handle: u64, mut out: [ui.engine.TriInst]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_tris(mut out[0u64..len])
+}
+
+@export("read_surface_icons")
+pub fn read_surface_icons(handle: u64, mut out: [ui.engine.IconRun]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_icons(mut out[0u64..len])
+}
+
+@export("read_surface_runs")
+pub fn read_surface_runs(handle: u64, mut out: [ui.engine.TextRun]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_runs(mut out[0u64..len])
+}
+
+@export("read_surface_glyphs")
+pub fn read_surface_glyphs(handle: u64, mut out: [ui.engine.GlyphInst]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_glyphs(mut out[0u64..len])
+}
+
+@export("read_surface_strokes")
+pub fn read_surface_strokes(handle: u64, mut out: [ui.engine.StrokeInst]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_strokes(mut out[0u64..len])
+}
+
+@export("read_surface_images")
+pub fn read_surface_images(handle: u64, mut out: [ui.engine.ImageInst]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_images(mut out[0u64..len])
+}
+
+@export("read_surface_clips")
+pub fn read_surface_clips(handle: u64, mut out: [ui.engine.ClipRect]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_clips(mut out[0u64..len])
+}
+
+@export("read_surface_controls")
+pub fn read_surface_controls(handle: u64, mut out: [ui.engine.A11yNode]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_controls(mut out[0u64..len])
+}
+
+@export("read_surface_names")
+pub fn read_surface_names(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_names(mut out[0u64..len])
+}
+
+@export("read_surface_surfaces")
+pub fn read_surface_surfaces(handle: u64, mut out: [ui.web.SurfaceWire]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_surfaces(mut out[0u64..len])
+}
+
+/// How many bytes the next call to the server takes, or 0.
+@export("board_call_size")
+pub fn board_call_size(handle: u64) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    if s.outgoing.is_empty() && s.model.take_call() is .Some(call) {
+        let serial = call.serial
+        let (method, args) = call.ask.clone().request()
+        s.outgoing = "$serial\n$method\n$args"
+    }
+    s.outgoing.len().to_u32()
+}
+
+/// Writes that call: its serial number, method and JSON arguments, each on its own line.
+@export("board_take_call")
+pub fn board_take_call(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let written = copy_text(s.outgoing, mut out)
+    s.outgoing = ""
+    written
+}
+
+/// The answer to a call. `status` is the HTTP status, or 0 if no answer came.
+@export("board_answer")
+pub fn board_answer(handle: u64, serial: u32, status: u32, body: [u8]) {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let created = find(s.model.calls) { call => call.serial == serial && call.ask is .Create { .. } } is .Some(_)
+    s.model.answer(serial, status, std.text.from_utf8_slice(body) ?? "")
+    // A new card gets the focus once the board that shows it was read.
+    if created && s.model.composer is .None { s.focus_new = true }
+    if s.focus_new && s.model.place_of(s.model.cursor) is .Some(place) {
+        s.focus_new = false
+        s.model.reveal(place)
+        ui.dispatch_with(mut s.surface.win, mut s.model, .Enter, draw, on)
+    }
+    s.surface.win.invalidate()
+}
+
+@export("board_feed")
+pub fn board_feed(handle: u64, what: u32) {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.model.feed(what)
+    s.surface.win.invalidate()
+}
+
+/// Today's date in the browser's time zone, as `YYYY-MM-DD`.
+@export("board_today")
+pub fn board_today(handle: u64, date: [u8]) {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.model.today = std.text.from_utf8_slice(date) ?? ""
+}
+
+@export("board_has_unsaved")
+pub fn board_has_unsaved(handle: u64) -> bool {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let drafted = match s.model.draft { .Some(draft) => draft.unsaved(), .None => false }
+    let composed = match s.model.composer { .Some(composer) => !composer.title.value.is_empty(), .None => false }
+    drafted || composed || s.model.writing()
+}
+
+// The notes editor is the page's own, because pkg/ui/web has none for text of several lines.
+
+@export("board_notes_revision")
+pub fn board_notes_revision(handle: u64) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    match s.model.draft { .Some(draft) => draft.notes_revision, .None => 0u32 }
+}
+
+@export("board_notes_size")
+pub fn board_notes_size(handle: u64) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    match s.model.draft { .Some(draft) => draft.notes.len().to_u32(), .None => 0u32 }
+}
+
+@export("board_read_notes")
+pub fn board_read_notes(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    match s.model.draft { .Some(draft) => copy_text(draft.notes, mut out), .None => 0u32 }
+}
+
+@export("board_edit_notes")
+pub fn board_edit_notes(handle: u64, text: [u8]) {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let .Some(draft) = std.mem.replace(mut s.model.draft, .None) else { return }
+    draft.notes = std.text.from_utf8_slice(text) ?? draft.notes
+    s.model.draft = .Some(draft)
+    s.surface.win.invalidate()
+}
+
+/// Ctrl+Enter in the notes saves; Escape does what it does elsewhere.
+@export("board_notes_key")
+pub fn board_notes_key(handle: u64, save: bool) {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return }
+    defer { std.hot.box_put<State>(handle, move s) }
+    ui.dispatch_with(mut s.surface.win, mut s.model, if save { Msg.Save } else { Msg.Escape }, draw, on)
+}
+
+priv fn copy_text(text: str, mut out: [u8]) -> u32 {
+    if text.len() > out.len() { return 0u32 }
+    for i in 0..text.len() { out[i] = text.byte(i) }
+    text.len().to_u32()
+}

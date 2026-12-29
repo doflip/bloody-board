@@ -1,0 +1,104 @@
+/// Who may talk to the server. Every rule here is a pure function of the request, so each refusal
+/// has a test. The browser holds a key in an HttpOnly cookie; it gets the cookie by spending a
+/// ticket, which works once.
+namespace bloody_board_web
+
+/// What the server compares a request with. `port` is part of the host, so a page of another local
+/// server is a foreign origin.
+pub struct Access {
+    pub key: str
+    pub port: u16
+}
+
+pub fn Access.host(access: Access) -> str { "127.0.0.1:${access.port}" }
+
+pub fn Access.origin(access: Access) -> str { "http://127.0.0.1:${access.port}" }
+
+/// Browsers send a cookie to every port of a host, so the name says which server it belongs to.
+pub fn Access.cookie_name(access: Access) -> str { "bloody_board_${access.port}" }
+
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    WrongHost
+    Upgrade
+    ForeignOrigin
+    MissingKey
+}
+
+pub fn Refusal.status(refusal: Refusal) -> u16 {
+    match refusal {
+        .WrongHost => 421,
+        .Upgrade => 400,
+        .ForeignOrigin => 403,
+        .MissingKey => 401,
+    }
+}
+
+pub fn Refusal.message(refusal: Refusal) -> str {
+    match refusal {
+        .WrongHost => "This server answers only to its own loopback address.",
+        .Upgrade => "This server has no WebSocket.",
+        .ForeignOrigin => "This request came from another site.",
+        .MissingKey => "This browser has no key for this run. Open the link the server printed.",
+    }
+}
+
+/// What a route gives access to. The page itself holds no board data, so it needs no key; that lets
+/// it say what is wrong when the key is missing.
+@derive(Copy, Eq)
+pub enum Reach { Page, Data, Change }
+
+/// The first rule `req` breaks, or none.
+pub fn refusal(access: Access, req: http.Request, reach: Reach) -> Option<Refusal> {
+    if (req.header("Host") ?? "") != access.host() { return .Some(.WrongHost) }
+    if req.header("Upgrade") is .Some(_) { return .Some(.Upgrade) }
+    match req.header("Origin") {
+        .Some(origin) => if origin != access.origin() { return .Some(.ForeignOrigin) },
+        .None => if reach == .Change { return .Some(.ForeignOrigin) },
+    }
+    if reach == .Page { return .None }
+    if req.header("Sec-Fetch-Site") is .Some(site) {
+        if site != "same-origin" { return .Some(.ForeignOrigin) }
+    }
+    let sent = http.cookie_str_opt(req.wire(), req.rx.view_of(), access.cookie_name()) ?? ""
+    if !same_secret(sent, access.key) { return .Some(.MissingKey) }
+    .None
+}
+
+/// Compares in constant time. Both secrets have one public length, and a sent value of any other
+/// length is refused before the comparison, which also bounds the work.
+pub fn same_secret(sent: str, expected: str) -> bool {
+    sent.len() == expected.len() && std.crypto.ct_eq(sent, expected)
+}
+
+/// 32 bytes of the operating system's randomness, as text that is safe in a URL and a cookie.
+pub fn new_secret() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.text.to_hex(std.sys.Random.bytes(32)?)
+}
+
+/// The methods of the core a browser may call.
+pub fn is_offered(method: str) -> bool {
+    match method {
+        "data_version" | "projects" | "lanes" | "labels" | "modules" | "tasks" | "task" => true,
+        "create_task" | "update_task_checked" | "move_task" => true,
+        _ => false,
+    }
+}
+
+const CONTENT_SECURITY_POLICY: str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
+/// Headers for every answer. There are no CORS headers, so another origin can't read one.
+pub fn add_safety_headers(mut headers: http.ClientHeaders) {
+    for pair in [
+        ("Content-Security-Policy", CONTENT_SECURITY_POLICY),
+        ("X-Content-Type-Options", "nosniff"),
+        ("Referrer-Policy", "no-referrer"),
+        ("Cross-Origin-Opener-Policy", "same-origin"),
+        ("Cross-Origin-Resource-Policy", "same-origin"),
+        ("X-Frame-Options", "DENY"),
+        ("Cache-Control", "no-store"),
+    ] {
+        // `set` refuses only a malformed name or value, and these are constants.
+        headers.set(pair.0, pair.1) ?? ()
+    }
+}

@@ -1,0 +1,38 @@
+/// A public session on one open store, for Blood programs in other packages. An `@export` function
+/// can be called from Blood only inside its own package, so `core_open` and `core_call` are not
+/// reachable from them. A session speaks the same JSON protocol as `core_call`.
+namespace bloody_board_core
+
+pub linear struct Session {
+    priv store: CoreStore
+}
+
+/// Opens the data file at `location`, creating it if it is missing. An empty location opens a store
+/// in memory.
+pub fn open_session(location: str) -> Session needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    Session { store: open_core_store(location)? }
+}
+
+/// Runs one method and returns its envelope: `{"ok":…}` or `{"error":{…}}`.
+pub fn Session.call(session: Session, method: str, arguments: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let args = match parse_call_args(arguments) {
+        .Ok(value) => value,
+        .Err(e) => return error_json(e),
+    }
+    match try call_core_store(session.store, method, args) {
+        .Ok(value) => success_json(value),
+        .Err(e) => error_json(e),
+    }
+}
+
+/// Imports an OpenBoard JSON document. The bridge protocol has no import method yet.
+pub fn Session.import(session: Session, document: str, mode: ImportMode) -> ImportSummary
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    import_core_store(session.store, document, mode)?
+}
+
+pub fn Session.close(move session: Session) needs { std.sys.Fs } {
+    let Session { store } = move session
+    close_core_store(move store)
+}

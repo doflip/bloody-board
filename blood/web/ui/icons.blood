@@ -1,0 +1,175 @@
+/// The design's icons as strokes on a 16 point grid. The browser surface of pkg/ui doesn't paint its
+/// icon atlas, but it does paint strokes.
+namespace bloody_board_ui
+
+@derive(Copy, Eq)
+pub enum Icon {
+    Layers, Cube, Tag, Home, Grid, Pencil, Search, Calendar, Columns, List, Plus, Close, Dots, Down, Next, Alert, Half
+    Sparkle, Bug, Check, Arrow
+}
+
+priv fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt { x, y } }
+
+/// Joins `points` with lines.
+priv fn path(mut c: ui.canvas.Ctx, points: [(f32, f32)], st: ui.canvas.StrokeStyle) {
+    for i in 1..points.len() { c.line(pt(points[i - 1].0, points[i - 1].1), pt(points[i].0, points[i].1), st) }
+}
+
+priv fn circle(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, st: ui.canvas.StrokeStyle) {
+    c.arc(pt(x, y), r, 0.0, 3.14159, st)
+    c.arc(pt(x, y), r, 3.14159, 6.28319, st)
+}
+
+fn draw_icon<Msg>(mut v: ui.View<Msg>, key: str, icon: Icon, rgb: u32) {
+    let st = ui.canvas.StrokeStyle { width: 1.3, ink: hex(rgb) }
+    v.canvas_static(key, ui.Size { w: 16.0, h: 16.0 }) { mut c =>
+        match icon {
+            .Layers => {
+                path(mut c, [(8.0, 2.0), (14.0, 5.2), (8.0, 8.4), (2.0, 5.2), (8.0, 2.0)], st)
+                path(mut c, [(2.0, 8.2), (8.0, 11.4), (14.0, 8.2)], st)
+                path(mut c, [(2.0, 11.0), (8.0, 14.2), (14.0, 11.0)], st)
+            },
+            .Cube => {
+                path(mut c, [(8.0, 1.8), (13.6, 4.9), (13.6, 11.1), (8.0, 14.2), (2.4, 11.1), (2.4, 4.9), (8.0, 1.8)], st)
+                path(mut c, [(2.4, 4.9), (8.0, 8.0), (13.6, 4.9)], st)
+                path(mut c, [(8.0, 8.0), (8.0, 14.2)], st)
+            },
+            .Tag => {
+                path(mut c, [(2.2, 2.2), (8.0, 2.2), (14.0, 8.2), (8.6, 13.6), (2.2, 7.6), (2.2, 2.2)], st)
+                circle(mut c, 5.2, 5.2, 0.8, st)
+            },
+            .Home => path(mut c, [(1.6, 8.2), (8.0, 2.4), (14.4, 8.2), (12.8, 7.0), (12.8, 13.6), (3.2, 13.6), (3.2, 7.0)], st),
+            .Grid => for x in [2.2f32, 9.2] {
+                for y in [2.2f32, 9.2] { path(mut c, [(x, y), (x + 4.6, y), (x + 4.6, y + 4.6), (x, y + 4.6), (x, y)], st) }
+            },
+            .Pencil => {
+                path(mut c, [(9.0, 2.8), (2.6, 2.8), (2.6, 13.4), (13.2, 13.4), (13.2, 7.4)], st)
+                path(mut c, [(13.6, 2.4), (6.8, 9.2)], st)
+            },
+            .Search => {
+                circle(mut c, 7.0, 7.0, 4.6, st)
+                path(mut c, [(10.4, 10.4), (14.0, 14.0)], st)
+            },
+            .Calendar => {
+                path(mut c, [(2.4, 3.4), (13.6, 3.4), (13.6, 13.6), (2.4, 13.6), (2.4, 3.4)], st)
+                path(mut c, [(2.4, 6.8), (13.6, 6.8)], st)
+                path(mut c, [(5.4, 1.8), (5.4, 4.8)], st)
+                path(mut c, [(10.6, 1.8), (10.6, 4.8)], st)
+            },
+            .Columns => {
+                path(mut c, [(2.0, 2.6), (14.0, 2.6), (14.0, 13.4), (2.0, 13.4), (2.0, 2.6)], st)
+                path(mut c, [(6.0, 2.6), (6.0, 13.4)], st)
+                path(mut c, [(10.0, 2.6), (10.0, 13.4)], st)
+            },
+            .List => for y in [3.6f32, 8.0, 12.4] {
+                path(mut c, [(5.4, y), (14.0, y)], st)
+                path(mut c, [(2.0, y), (3.4, y)], st)
+            },
+            .Plus => {
+                path(mut c, [(8.0, 2.6), (8.0, 13.4)], st)
+                path(mut c, [(2.6, 8.0), (13.4, 8.0)], st)
+            },
+            .Close => {
+                path(mut c, [(3.6, 3.6), (12.4, 12.4)], st)
+                path(mut c, [(12.4, 3.6), (3.6, 12.4)], st)
+            },
+            .Dots => for x in [2.4f32, 7.2, 12.0] { path(mut c, [(x, 8.0), (x + 1.7, 8.0)], ui.canvas.StrokeStyle { width: 1.7, ..st }) },
+            .Down => path(mut c, [(4.0, 6.2), (8.0, 10.2), (12.0, 6.2)], ui.canvas.StrokeStyle { width: 1.8, ..st }),
+            .Next => path(mut c, [(6.2, 3.8), (10.2, 8.0), (6.2, 12.2)], st),
+            .Alert => {
+                circle(mut c, 8.0, 8.0, 6.0, st)
+                path(mut c, [(8.0, 4.8), (8.0, 8.8)], st)
+                path(mut c, [(8.0, 10.2), (8.0, 11.4)], st)
+            },
+            .Half => {
+                circle(mut c, 8.0, 8.0, 6.0, st)
+                c.arc(pt(8.0, 8.0), 3.0, -1.5708, 1.5708, ui.canvas.StrokeStyle { width: 6.0, ..st })
+            },
+            .Sparkle => {
+                // Four thin wedges, drawn as strokes that narrow towards the points.
+                for i in 0..5 {
+                    let near = i.to_f32() * 0.55
+                    let far = 5.6 - i.to_f32() * 1.05
+                    path(mut c, [(8.0 - far, 8.0 - near), (8.0 + far, 8.0 - near)], ui.canvas.StrokeStyle { width: 0.8, ..st })
+                    path(mut c, [(8.0 - far, 8.0 + near), (8.0 + far, 8.0 + near)], ui.canvas.StrokeStyle { width: 0.8, ..st })
+                    path(mut c, [(8.0 - near, 8.0 - far), (8.0 - near, 8.0 + far)], ui.canvas.StrokeStyle { width: 0.8, ..st })
+                    path(mut c, [(8.0 + near, 8.0 - far), (8.0 + near, 8.0 + far)], ui.canvas.StrokeStyle { width: 0.8, ..st })
+                }
+            },
+            .Bug => {
+                path(mut c, [(5.6, 5.6), (10.4, 5.6), (10.4, 11.0), (8.0, 12.8), (5.6, 11.0), (5.6, 5.6)], st)
+                path(mut c, [(6.2, 5.4), (6.4, 3.8), (9.6, 3.8), (9.8, 5.4)], st)
+                for y in [6.2f32, 8.6, 11.0] {
+                    path(mut c, [(3.4, y), (5.6, y)], st)
+                    path(mut c, [(10.4, y), (12.6, y)], st)
+                }
+            },
+            .Check => {
+                path(mut c, [(3.8, 3.8), (12.2, 3.8), (12.2, 12.2), (3.8, 12.2), (3.8, 3.8)], st)
+                path(mut c, [(5.8, 8.0), (7.4, 9.6), (10.4, 6.4)], st)
+            },
+            .Arrow => {
+                path(mut c, [(3.8, 3.8), (12.2, 3.8), (12.2, 12.2), (3.8, 12.2), (3.8, 3.8)], st)
+                path(mut c, [(6.2, 9.8), (9.8, 6.2)], st)
+                path(mut c, [(7.0, 6.2), (9.8, 6.2), (9.8, 9.0)], st)
+            },
+        }
+    }
+}
+
+/// The ring in a lane's header.
+fn draw_status<Msg>(mut v: ui.View<Msg>, key: str, status: str) {
+    let ink = hex(status_color(status))
+    v.canvas_static(key, ui.Size { w: 16.0, h: 16.0 }) { mut c =>
+        let st = ui.canvas.StrokeStyle { width: 1.4, ink }
+        match status {
+            "backlog" => for i in 0..8 {
+                let from = i.to_f32() * 0.7854
+                c.arc(pt(8.0, 8.0), 6.0, from, from + 0.45, st)
+            },
+            "doing" => {
+                circle(mut c, 8.0, 8.0, 6.0, st)
+                c.arc(pt(8.0, 8.0), 1.9, -1.5708, 1.5708, ui.canvas.StrokeStyle { width: 3.8, ..st })
+            },
+            "done" => {
+                circle(mut c, 8.0, 8.0, 3.2, ui.canvas.StrokeStyle { width: 6.4, ..st })
+                path(mut c, [(5.2, 8.2), (7.2, 10.2), (10.8, 6.2)], ui.canvas.StrokeStyle { width: 1.5, ink: hex(LANE) })
+            },
+            _ => circle(mut c, 8.0, 8.0, 6.0, st),
+        }
+    }
+}
+
+/// The badge that shows a task's type.
+fn draw_kind<Msg>(mut v: ui.View<Msg>, key: str, kind: str) {
+    let (icon, ink, ground) = match kind {
+        "feature" => (Icon.Sparkle, 0x6AC4DCu32, 0x1D3136u32),
+        "bug" => (Icon.Bug, DANGER, 0x43262Au32),
+        "improvement" => (Icon.Arrow, 0x5FCF7Au32, 0x1D3323u32),
+        _ => (Icon.Check, 0xC4C4C4u32, 0x383838u32),
+    }
+    let style = v.style(ui.Style { bg: .Some(hex(ground)), radius: 2.0 })
+    v.row(key, ui.Box { style, ..ui.Box.fixed(16.0, 16.0) }) { v =>
+        draw_icon(mut v, "i", icon, ink)
+        spoken(mut v, "name", choice_name(KINDS, kind))
+    }
+}
+
+/// Signal bars, or a filled square for urgent.
+fn draw_priority<Msg>(mut v: ui.View<Msg>, key: str, priority: str) {
+    if priority == "urgent" {
+        let style = v.style(ui.Style { bg: .Some(hex(0xFF8F9C)), radius: 1.0 })
+        v.stack(key, ui.Box { style, ..ui.Box.fixed(12.0, 12.0) }) { v =>
+            v.row("bar", ui.Box { pad: sides(5.1, 2.4, 0.0, 0.0), ..ui.Box.hug() }) { v => block(mut v, "b", 1.8, 4.4, DANGER_GROUND) }
+            v.row("dot", ui.Box { pad: sides(5.1, 7.8, 0.0, 0.0), ..ui.Box.hug() }) { v => block(mut v, "b", 1.8, 1.8, DANGER_GROUND) }
+        }
+        return
+    }
+    let (lit, ink) = match priority { "high" => (4u64, 0xFF9A4Du32), "medium" => (3u64, 0xE8C24Au32), _ => (2u64, 0x9A9A9Au32) }
+    v.row(key, ui.Box { gap: 1.0, align: .End, ..ui.Box.fixed(12.0, 12.0) }) { v =>
+        for i in 0..4 {
+            let style = flat(mut v, if i < lit { ink } else { 0x5A5A5A })
+            v.row_ix(i, ui.Box { style, ..ui.Box.fixed(2.2, 3.0 + i.to_f32() * 2.6) }) { _v => }
+        }
+    }
+}

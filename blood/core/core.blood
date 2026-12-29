@@ -63,6 +63,14 @@ priv fn call_core_store(store: CoreStore, method: str, args: CallArgs) -> str
     }
 }
 
+priv fn import_core_store(store: CoreStore, document: str, mode: ImportMode) -> ImportSummary
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    match store {
+        .Memory(state) => provide { Storage.Bridge(state) } { import_json(document, mode)? },
+        .File(state) => provide { FileStorage(state) } { import_json(document, mode)? },
+    }
+}
+
 /// Storage.Memory for a state that outlives one provide scope.
 priv layer Storage.Bridge(state: std.sync.Shared<std.sync.Mutex<MemoryState>>): Storage {
     fn open(_location: str) -> StorageHandle fails { Error } {

@@ -1,0 +1,149 @@
+/// The web server's routes: the page's files, the opening link, the core's methods and a stream
+/// that says when the data file changed.
+namespace bloody_board_web
+
+const ROUTE_OPEN: u32 = 1
+const ROUTE_CALL: u32 = 2
+const ROUTE_EVENTS: u32 = 3
+/// A file's route is this plus its place in `PAGE_FILES`.
+const ROUTE_FILES: u32 = 10
+
+const CHANGES: str = "changes"
+/// Each open tab holds one connection for its event stream.
+const MAX_STREAMS: u64 = 16
+
+/// Every file the server gives out. A path is never built from a request.
+const PAGE_FILES: [(str, str, str); 13] = [
+    ("/", "index.html", "text/html; charset=utf-8"),
+    ("/page.css", "page.css", "text/css; charset=utf-8"),
+    ("/board.js", "board.js", "text/javascript; charset=utf-8"),
+    ("/abi.js", "abi.js", "text/javascript; charset=utf-8"),
+    ("/trap.js", "trap.js", "text/javascript; charset=utf-8"),
+    ("/host.js", "host.js", "text/javascript; charset=utf-8"),
+    ("/window.js", "window.js", "text/javascript; charset=utf-8"),
+    ("/render.js", "render.js", "text/javascript; charset=utf-8"),
+    ("/editor.js", "editor.js", "text/javascript; charset=utf-8"),
+    ("/ui.wgsl", "ui.wgsl", "text/plain; charset=utf-8"),
+    ("/surface.wasm", "surface.wasm", "application/wasm"),
+    ("/inter.ttf", "inter.ttf", "font/ttf"),
+    ("/plex-mono.ttf", "plex-mono.ttf", "font/ttf"),
+]
+
+pub struct PageFiles { priv bodies: Vec<Vec<u8>> }
+
+pub fn PageFiles.read(folder: str) -> PageFiles needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bodies: Vec<Vec<u8>> = []
+    for file in PAGE_FILES { bodies.push(std.sys.Fs.read("$folder/${file.1}")?) }
+    PageFiles { bodies }
+}
+
+/// The link that lets one browser in. Spending the ticket makes the next one.
+pub struct Ticket { priv value: str }
+
+pub fn Ticket.new() -> Ticket needs { std.sys.Random } fails { std.os.Errno } { Ticket { value: new_secret()? } }
+
+pub fn Ticket.link(ticket: Ticket, access: Access) -> str { "${access.origin()}/open/${ticket.value}" }
+
+priv fn reach_of(route: u32) -> Reach {
+    match route {
+        ROUTE_CALL => .Change,
+        ROUTE_EVENTS => .Data,
+        _ => .Page,
+    }
+}
+
+priv fn refuse(refusal: Refusal) -> http.Response {
+    http.Response.text(refusal.status(), refusal.message()).with_header("Connection", "close")
+}
+
+pub layer BoardServer(
+    session: bloody_board_core.Session, access: Access, files: PageFiles,
+    ticket: std.sync.Shared<std.sync.Mutex<Ticket>>,
+): http.Exchange needs { http.SseHub, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Get, "/open/{ticket}", ROUTE_OPEN, .Discard)?
+        b.add(.Post, "/api/{method}", ROUTE_CALL)?
+        b.add_stream(.Get, "/events", ROUTE_EVENTS)?
+        for i in 0..PAGE_FILES.len() {
+            b.add_with_plan(.Get, PAGE_FILES[i].0, ROUTE_FILES + i.to_u32(), .Discard)?
+        }
+    }
+
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        match refusal(access, req, reach_of(req.route_id)) {
+            .Some(broken) => .Reply(refuse(broken)),
+            .None => .Proceed,
+        }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(answer) { return .Reply(answer) }
+        match req.route_id {
+            ROUTE_OPEN => .Reply(open_browser(access, ticket, req.param(0) ?? "")),
+            ROUTE_CALL => .Reply(call_core(session, req)),
+            ROUTE_EVENTS => {
+                if http.SseHub.subscriber_count(CHANGES) >= MAX_STREAMS || !http.SseHub.subscribe(meta.conn_id, CHANGES) {
+                    return .Reply(http.Response.text(503, "Too many tabs are open."))
+                }
+                .Sse { head: http.ResponseHead.sse() }
+            },
+            file => {
+                let at = (file - ROUTE_FILES).to_u64()
+                .Reply(http.Response.bytes(200, files.bodies[at].clone()).with_content_type(PAGE_FILES[at].2))
+            },
+        }
+    }
+
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) { add_safety_headers(mut head.headers) }
+}
+
+/// Spends the ticket for the cookie. The redirect takes the ticket out of the address bar, and the
+/// ticket no longer works, so a copy in the browser's history opens nothing.
+priv fn open_browser(access: Access, ticket: std.sync.Shared<std.sync.Mutex<Ticket>>, sent: str) -> http.Response
+    needs { std.sys.Random, std.sys.Stdio } {
+    let next = try { Ticket.new()? } catch {
+        std.os.Errno { .. } => return http.Response.text(500, "The system gave no random numbers.")
+    }
+    let link = next.link(access)
+    let accepted = ticket.with_mutex { mut current =>
+        let same = same_secret(sent, current.value)
+        if same { current = move next }
+        same
+    }
+    if !accepted { return http.Response.text(403, "This link was used already, or is not from this run.") }
+    std.sys.Stdio.eprintln("A browser is connected. To open another one: $link")
+    let cookie = http.Cookie.format(access.cookie_name(), access.key, http.CookieOptions { secure: false, same_site: .Strict })
+    http.Response.empty(303).with_header("Location", "/").with_header("Set-Cookie", cookie ?? "")
+}
+
+/// The body is the method's JSON arguments and the answer is the core's envelope, both unchanged.
+priv fn call_core(session: bloody_board_core.Session, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let method = req.param(0) ?? ""
+    if !is_offered(method) { return http.Response.text(404, "This server doesn't offer that method.") }
+    if (req.header("Content-Type") ?? "") != "application/json" {
+        return http.Response.text(415, "Send application/json.")
+    }
+    let arguments = try { std.text.from_utf8_slice(req.body_bytes())? } catch {
+        std.Malformed => return http.Response.text(400, "The body is not UTF-8.")
+    }
+    http.Response.text(200, session.call(method, arguments)).with_content_type("application/json")
+}
+
+/// Compares the data file's version on each tick, while a browser listens, and tells the browsers
+/// when it moved. The core sees other processes' changes the same way.
+pub layer ChangeWatch(session: bloody_board_core.Session, last: std.sync.Shared<std.sync.Mutex<str>>): http.Ticker
+    needs { http.SseHub, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        if http.SseHub.subscriber_count(CHANGES) > 0 {
+            let version = session.call("data_version", "{}")
+            let moved = last.with_mutex { mut seen =>
+                let differs = seen != version
+                if differs { seen = version.clone() }
+                differs
+            }
+            if moved { http.SseHub.publish(CHANGES, http.SseFrame { event: "changed", data: version }) }
+        }
+        .Continue
+    }
+}

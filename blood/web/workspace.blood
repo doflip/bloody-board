@@ -1,0 +1,10 @@
+/// The trial's workspace. `build.sh` copies `blood/core` and these packages into one stage, because
+/// a Blood workspace member must be a real directory below the workspace.
+Workspace {
+    members: ["core", "server", "ui"]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] },
+        Grant { via: ["http", "tls"], caps: [.Fs] },
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] },
+    ]
+}
