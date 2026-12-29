@@ -497,8 +497,20 @@ separate follow-up interfaces. In particular, the GTK app does not claim tasks.
 - Calls are synchronous on the GTK main thread in the initial bridge. No GTK object crosses the
   FFI boundary. A later asynchronous API requires an explicit thread-safety and cancellation
   contract.
-- After a successful mutation, Linux refreshes from core data. `data_version` may be polled to
-  detect changes from another core user; the core does not push widget updates.
+- After a successful mutation, Linux refreshes from core data. The core does not push widget updates:
+  the app asks for `data_version` once a second and when its window becomes active, and reads again
+  if the version moved. `data_version` does not notice that the file was moved away or replaced, so
+  the app also compares the file's device and inode. A refresh waits while a menu or form is open or
+  a click is under way.
+- Every read is its own transaction. The app asks for the version before the reads, and reads again
+  if a commit came in between and the parts don't fit together.
+- The app saves a task with `update_task_checked`, with the values that the edit started from as
+  `base`. On a conflict nothing is written until the person chooses between their values and the
+  stored ones. "Keep mine" is checked again, against the values that were shown.
+- `move_task` has no such check. The app reads the task again right before the move and treats a lane
+  that is not the expected one as a conflict. A move by another program between that read and
+  `move_task`, usually within some milliseconds, is overwritten without a word. The same gap exists
+  for a task that is archived elsewhere just before `update_task_checked`.
 - ABI 1 permits only additive, documented methods without changing existing signatures or
   meanings. A breaking signature or semantic change requires a new ABI version and a coordinated
   Linux update. Capability absence is reported as `unsupported`, never as a false success.

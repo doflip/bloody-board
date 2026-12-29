@@ -17,8 +17,31 @@ pub struct BoardState {
 
 impl BoardState {
     pub fn refresh_from(&mut self, bridge: &Bridge) -> Result<(), BridgeError> {
-        // Read first: if another program commits during the reads below, the next poll notices.
-        let data_version = bridge.data_version()?;
+        // Every call reads for itself. When another program commits in between, the parts may not
+        // fit together, and then they are read again.
+        for _ in 0..3 {
+            // Read first: if another program commits during the reads below, the next poll notices.
+            let version = bridge.data_version()?;
+            let read = self.read(bridge, version);
+            let whole = match &read {
+                Ok(read) => read.is_coherent(),
+                Err(_) => false,
+            };
+            if whole || bridge.data_version()? == version {
+                // On an error everything stays as it is, also the message that is shown.
+                let read = read?;
+                *self = Self {
+                    error: self.error.take(),
+                    ..read
+                };
+                return Ok(());
+            }
+        }
+        // Still changing. What is shown stays, with its old version, so the next poll tries again.
+        Ok(())
+    }
+
+    fn read(&self, bridge: &Bridge, data_version: u64) -> Result<Self, BridgeError> {
         let projects = bridge.projects(false)?;
         let selected_project_id = match &self.selected_project_id {
             Some(id) if projects.iter().any(|p| &p.id == id) => Some(id.clone()),
@@ -41,15 +64,29 @@ impl BoardState {
             .filter(|id| tasks.iter().any(|t| &t.id == *id))
             .cloned();
 
-        self.projects = projects;
-        self.selected_project_id = selected_project_id;
-        self.lanes = lanes;
-        self.labels = labels;
-        self.modules = modules;
-        self.tasks = tasks;
-        self.selected_task_id = selected_task_id;
-        self.data_version = data_version;
-        Ok(())
+        Ok(Self {
+            projects,
+            selected_project_id,
+            lanes,
+            labels,
+            modules,
+            tasks,
+            selected_task_id,
+            data_version,
+            error: None,
+        })
+    }
+
+    fn is_coherent(&self) -> bool {
+        let has_lane = |task: &Task| self.lanes.iter().any(|lane| lane.id == task.lane_id);
+        self.tasks.iter().all(has_lane)
+    }
+
+    /// Takes over a task that the core has just returned.
+    pub fn adopt(&mut self, task: Task) {
+        if let Some(known) = self.tasks.iter_mut().find(|known| known.id == task.id) {
+            *known = task;
+        }
     }
 
     pub fn active_project(&self) -> Option<&Project> {
@@ -72,13 +109,6 @@ impl BoardState {
             .iter()
             .filter(|task| task.lane_id == lane_id)
             .collect()
-    }
-
-    pub fn task_count_in_lane(&self, lane_id: &str) -> usize {
-        self.tasks
-            .iter()
-            .filter(|task| task.lane_id == lane_id)
-            .count()
     }
 }
 
@@ -121,6 +151,8 @@ pub fn normalize_optional_due_date(input: &str) -> Option<String> {
 /// A property shown on a card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Chip {
+    /// The task has edits that are only in this window.
+    Unsaved,
     Priority(Priority),
     Label { name: String, color: String },
     Module(String),
@@ -195,6 +227,7 @@ pub fn short_date(date: &str) -> String {
 /// What a chip says to a screen reader and in its tooltip, where colour and icon don't.
 pub fn chip_description(chip: &Chip) -> String {
     match chip {
+        Chip::Unsaved => "Not saved: it has edits that are only in this window".to_string(),
         Chip::Priority(priority) => format!("Priority: {}", priority.label()),
         Chip::Label { name, .. } => format!("Label: {name}"),
         Chip::Module(name) => format!("Module: {name}"),
@@ -215,6 +248,45 @@ pub fn card_name(project_key: &str, task: &Task, chips: &[Chip]) -> String {
         name.push_str(&chip_description(chip));
     }
     name
+}
+
+/// Everything that a card shows. A card is changed only when this is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardView {
+    pub task_id: String,
+    pub id: String,
+    pub kind: TaskKind,
+    pub title: String,
+    pub chips: Vec<Chip>,
+    pub done: bool,
+    pub selected: bool,
+    pub name: String,
+}
+
+impl BoardState {
+    /// The cards of a lane from top to bottom. `unsaved` are the tasks with unsaved edits.
+    pub fn card_views(&self, lane: &Lane, today: &str, unsaved: &[String]) -> Vec<CardView> {
+        let Some(project) = self.active_project() else {
+            return Vec::new();
+        };
+        let view = |task: &Task| {
+            let mut chips = card_chips(task, &self.labels, &self.modules, today);
+            if unsaved.contains(&task.id) {
+                chips.insert(0, Chip::Unsaved);
+            }
+            CardView {
+                task_id: task.id.clone(),
+                id: display_task_id(&project.key, task.number),
+                kind: task.kind,
+                title: task.title.clone(),
+                done: is_task_done(task) || lane.status == TaskStatus::Done,
+                selected: self.selected_task_id.as_ref() == Some(&task.id),
+                name: card_name(&project.key, task, &chips),
+                chips,
+            }
+        };
+        self.tasks_in_lane(&lane.id).into_iter().map(view).collect()
+    }
 }
 
 /// The part of the projects that the switcher in the sidebar shows.
@@ -248,133 +320,6 @@ pub mod switcher {
         } else {
             shown.start
         }
-    }
-}
-
-pub fn apply_task_edits(
-    base: &Task,
-    title: &str,
-    notes: &str,
-    priority: Priority,
-    kind: TaskKind,
-    due_date_input: &str,
-) -> Task {
-    let mut edited = base.clone();
-    edited.title = title.to_string();
-    edited.notes = notes.to_string();
-    edited.priority = priority;
-    edited.kind = kind;
-    edited.due_date = normalize_optional_due_date(due_date_input);
-    edited
-}
-
-/// What the panel's fields hold, saved or not.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Draft {
-    pub title: String,
-    pub lane_id: String,
-    pub kind: TaskKind,
-    pub priority: Priority,
-    pub due: String,
-    pub notes: String,
-}
-
-/// The fields for which the stored value counts now, whatever was typed.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum Settled {
-    #[default]
-    Nothing,
-    /// One field, by its name in the history.
-    Field(String),
-    Everything,
-}
-
-impl Draft {
-    pub fn of(task: &Task) -> Self {
-        Self {
-            title: task.title.clone(),
-            lane_id: task.lane_id.clone(),
-            kind: task.kind,
-            priority: task.priority,
-            due: task.due_date.clone().unwrap_or_default(),
-            notes: task.notes.clone(),
-        }
-    }
-
-    /// The fields that differ from `base`, by their names in the history.
-    pub fn unsaved(&self, base: &Task) -> Vec<&'static str> {
-        let base = Self::of(base);
-        let fields = [
-            ("title", self.title != base.title),
-            ("status", self.lane_id != base.lane_id),
-            ("type", self.kind != base.kind),
-            ("priority", self.priority != base.priority),
-            ("due date", self.due != base.due),
-            ("notes", self.notes != base.notes),
-        ];
-        let changed = fields.into_iter().filter(|(_, changed)| *changed);
-        changed.map(|(name, _)| name).collect()
-    }
-
-    /// Carries unsaved edits over to `now`, the task as it is stored after another change. Returns
-    /// the fields' new content and what it is to be compared with when it is saved: an edited field
-    /// keeps the value it was edited from, every other field gets the stored one.
-    pub fn carried_over(&self, base: &Task, now: &Task, settled: &Settled) -> (Self, Task) {
-        let (mut draft, mut new_base) = (Self::of(now), now.clone());
-        for field in self.unsaved(base) {
-            let asked_for = match settled {
-                Settled::Nothing => false,
-                Settled::Field(name) => name == field,
-                Settled::Everything => true,
-            };
-            if asked_for {
-                continue;
-            }
-            match field {
-                "title" => {
-                    draft.title.clone_from(&self.title);
-                    new_base.title.clone_from(&base.title);
-                }
-                "status" => {
-                    draft.lane_id.clone_from(&self.lane_id);
-                    new_base.lane_id.clone_from(&base.lane_id);
-                }
-                "type" => {
-                    draft.kind = self.kind;
-                    new_base.kind = base.kind;
-                }
-                "priority" => {
-                    draft.priority = self.priority;
-                    new_base.priority = base.priority;
-                }
-                "due date" => {
-                    draft.due.clone_from(&self.due);
-                    new_base.due_date.clone_from(&base.due_date);
-                }
-                _ => {
-                    draft.notes.clone_from(&self.notes);
-                    new_base.notes.clone_from(&base.notes);
-                }
-            }
-        }
-        (draft, new_base)
-    }
-}
-
-/// Applies editable field changes first via `update_task_from`, then moves the task if the chosen
-/// lane differs from `base.lane_id`. Validation errors in `update_task_from` abort before moving.
-pub fn save_task_changes(
-    bridge: &Bridge,
-    base: &Task,
-    edited: &Task,
-    target_lane_id: &str,
-    target_index: u32,
-) -> Result<Task, BridgeError> {
-    let saved = bridge.update_task_from(base, edited)?;
-    if target_lane_id != base.lane_id {
-        bridge.move_task(&saved.id, target_lane_id, target_index)
-    } else {
-        Ok(saved)
     }
 }
 
@@ -470,8 +415,8 @@ mod tests {
         state.selected_task_id = Some(t1.id.clone());
         state.refresh_from(&bridge).expect("refresh after tasks");
 
-        assert_eq!(state.task_count_in_lane(&todo_lane_id), 2);
-        assert_eq!(state.task_count_in_lane(&done_lane_id), 0);
+        assert_eq!(state.tasks_in_lane(&todo_lane_id).len(), 2);
+        assert_eq!(state.tasks_in_lane(&done_lane_id).len(), 0);
         let grouped_ids: Vec<&str> = state
             .tasks_in_lane(&todo_lane_id)
             .into_iter()
@@ -479,110 +424,16 @@ mod tests {
             .collect();
         assert_eq!(grouped_ids, vec![t1.id.as_str(), t2.id.as_str()]);
 
-        // Save edits + move to Done via save_task_changes.
-        let base = state.selected_task().expect("selected task").clone();
-        let edited = apply_task_edits(
-            &base,
-            "First card updated",
-            "Detailed notes",
-            Priority::Medium,
-            TaskKind::Improvement,
-            "2026-12-29",
-        );
-        let saved = save_task_changes(&bridge, &base, &edited, &done_lane_id, 0)
-            .expect("save and move");
-        assert_eq!(saved.lane_id, done_lane_id);
-        assert_eq!(saved.status, TaskStatus::Done);
-        assert!(saved.completed_at.is_some());
-
+        bridge.move_task(&t1.id, &done_lane_id, 0).expect("move");
         state.refresh_from(&bridge).expect("refresh after save");
-        assert_eq!(state.task_count_in_lane(&todo_lane_id), 1);
-        assert_eq!(state.task_count_in_lane(&done_lane_id), 1);
+        assert_eq!(state.tasks_in_lane(&todo_lane_id).len(), 1);
+        assert_eq!(state.tasks_in_lane(&done_lane_id).len(), 1);
 
         // Archiving the selected task clears selected_task_id on refresh.
         bridge.archive_task(&t1.id).expect("archive");
         state.refresh_from(&bridge).expect("refresh after archive");
         assert!(state.selected_task_id.is_none());
-        assert_eq!(state.task_count_in_lane(&done_lane_id), 0);
-    }
-
-    #[test]
-    fn a_restore_leaves_other_unsaved_edits_alone() {
-        let bridge = Bridge::open("").expect("open in-memory core");
-        let project = bridge.create_project("Drafts", None).unwrap();
-        let lanes = bridge.lanes(&project.id).unwrap();
-        let first = bridge.create_task(&lanes[1].id, "First", false).unwrap();
-        let edited = apply_task_edits(&first, "Second", "", Priority::High, TaskKind::Bug, "");
-        let base = save_task_changes(&bridge, &first, &edited, &lanes[2].id, 0).unwrap();
-
-        let mut draft = Draft::of(&base);
-        assert!(draft.unsaved(&base).is_empty());
-        draft.notes = " typed ".to_string();
-        draft.due = "soo".to_string();
-        draft.priority = Priority::Low;
-        assert_eq!(draft.unsaved(&base), ["priority", "due date", "notes"]);
-
-        // The lane goes back; then the priority, which has an unsaved edit of its own.
-        bridge.move_task(&base.id, &lanes[1].id, 0).unwrap();
-        let now = bridge.tasks(&project.id).unwrap().remove(0);
-        let status = Settled::Field("status".to_string());
-        let (draft, base) = draft.carried_over(&base, &now, &status);
-        assert_eq!(draft.lane_id, lanes[1].id);
-        assert_eq!(draft.unsaved(&base), ["priority", "due date", "notes"]);
-        let priority = Settled::Field("priority".to_string());
-        let (mut draft, base) = draft.carried_over(&base, &now, &priority);
-        assert_eq!(draft.priority, Priority::High);
-        assert_eq!(draft.unsaved(&base), ["due date", "notes"]);
-        assert_eq!((draft.due.as_str(), draft.notes.as_str()), ("soo", " typed "));
-
-        // Meanwhile another program sets a value that was not edited here. Saving keeps it.
-        let other = apply_task_edits(&now, "Third", "", now.priority, now.kind, "");
-        bridge.update_task_from(&now, &other).unwrap();
-        draft.due = "2026-12-31".to_string();
-        let edited = apply_task_edits(
-            &base,
-            &draft.title,
-            &draft.notes,
-            draft.priority,
-            draft.kind,
-            &draft.due,
-        );
-        let saved = save_task_changes(&bridge, &base, &edited, &draft.lane_id, 0).unwrap();
-        assert_eq!(saved.title, "Third");
-        assert_eq!(saved.lane_id, lanes[1].id);
-        assert_eq!(saved.priority, Priority::High);
-        assert_eq!(saved.due_date.as_deref(), Some("2026-12-31"));
-        assert!(saved.notes.contains("typed"));
-
-        let everything = draft.carried_over(&base, &saved, &Settled::Everything);
-        assert_eq!(everything, (Draft::of(&saved), saved));
-    }
-
-    #[test]
-    fn save_task_changes_does_not_move_when_validation_fails() {
-        let bridge = Bridge::open("").expect("open in-memory core");
-        let project = bridge.create_project("Validation", None).unwrap();
-        let lanes = bridge.lanes(&project.id).unwrap();
-        let todo = &lanes[1];
-        let done = &lanes[3];
-        let task = bridge.create_task(&todo.id, "Check date", false).unwrap();
-        let version_before = bridge.data_version().unwrap();
-
-        let bad_edit = apply_task_edits(
-            &task,
-            "Check date",
-            "",
-            Priority::NoPriority,
-            TaskKind::Task,
-            "not-a-date",
-        );
-        let err = save_task_changes(&bridge, &task, &bad_edit, &done.id, 0).unwrap_err();
-        assert_eq!(err.kind, "invalid_input");
-        assert_eq!(bridge.data_version().unwrap(), version_before);
-
-        let current = bridge.tasks(&project.id).unwrap();
-        assert_eq!(current[0].lane_id, todo.id);
-        assert!(current[0].completed_at.is_none());
+        assert_eq!(state.tasks_in_lane(&done_lane_id).len(), 0);
     }
 
     fn sample_labels() -> Vec<Label> {
@@ -593,6 +444,45 @@ mod tests {
                 color: color.to_string(),
             })
             .to_vec()
+    }
+
+    #[test]
+    fn a_card_view_differs_only_where_the_card_does() {
+        let bridge = Bridge::open("").expect("open in-memory core");
+        let project = bridge.create_project("Views", None).unwrap();
+        let mut state = BoardState::default();
+        state.refresh_from(&bridge).unwrap();
+        let lane = state.lanes[1].clone();
+        let first = bridge.create_task(&lane.id, "First", false).unwrap();
+        let second = bridge.create_task(&lane.id, "Second", false).unwrap();
+        state.refresh_from(&bridge).unwrap();
+        let views =
+            |state: &BoardState, unsaved: &[String]| state.card_views(&lane, "2026-12-29", unsaved);
+        let before = views(&state, &[]);
+        assert_eq!(before.len(), 2);
+
+        // Notes are not on the card.
+        let mut edited = first.clone();
+        edited.notes = "Long".to_string();
+        bridge.update_task_from(&first, &edited).unwrap();
+        state.refresh_from(&bridge).unwrap();
+        assert_eq!(views(&state, &[]), before);
+
+        let marked = views(&state, std::slice::from_ref(&second.id));
+        assert_eq!(marked[0], before[0]);
+        assert_eq!(marked[1].chips, [Chip::Unsaved]);
+        assert!(marked[1].name.contains("Not saved"));
+
+        // A project that is gone leaves no card behind.
+        bridge
+            .call_raw(
+                "set_project_archived",
+                Some(&serde_json::json!({"id": project.id, "archived": true}).to_string()),
+            )
+            .unwrap();
+        state.refresh_from(&bridge).unwrap();
+        assert!(state.active_project().is_none());
+        assert!(views(&state, &[]).is_empty());
     }
 
     #[test]

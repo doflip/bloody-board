@@ -2,6 +2,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::ffi::{CStr, CString, c_char};
 use std::fmt;
+use std::os::unix::fs::MetadataExt;
 use std::ptr;
 
 pub const EXPECTED_ABI_VERSION: u32 = 1;
@@ -264,6 +265,7 @@ impl std::error::Error for BridgeError {}
 
 pub struct Bridge {
     handle: *mut BloodStore,
+    location: String,
 }
 
 impl Bridge {
@@ -281,11 +283,11 @@ impl Bridge {
                 ),
             ));
         }
-        let location = CString::new(location).map_err(|_| {
+        let path = CString::new(location).map_err(|_| {
             BridgeError::local("bad_call", "The store location contains a NUL byte.")
         })?;
         let mut error = ptr::null();
-        let handle = unsafe { bloody_board_core_open(location.as_ptr(), &mut error) };
+        let handle = unsafe { bloody_board_core_open(path.as_ptr(), &mut error) };
         if handle.is_null() {
             let message = unsafe { take_error(error) }
                 .unwrap_or_else(|| "The Blood core could not be opened.".to_string());
@@ -296,7 +298,16 @@ impl Bridge {
             // future adapter does so.
             unsafe { bloody_board_core_string_free(error) };
         }
-        Ok(Self { handle })
+        Ok(Self {
+            handle,
+            location: location.to_string(),
+        })
+    }
+
+    /// The device and inode of the file that the location leads to now.
+    pub fn file(&self) -> Option<(u64, u64)> {
+        let found = std::fs::metadata(&self.location).ok()?;
+        Some((found.dev(), found.ino()))
     }
 
     pub fn call_raw(&self, method: &str, arguments: Option<&str>) -> Result<String, String> {
@@ -430,6 +441,15 @@ impl Bridge {
         self.call_typed("tasks", Some(&Args { project_id }))
     }
 
+    /// One task, also when it is archived.
+    pub fn task(&self, id: &str) -> Result<Option<Task>, BridgeError> {
+        #[derive(Serialize)]
+        struct Args<'a> {
+            id: &'a str,
+        }
+        self.call_typed("task", Some(&Args { id }))
+    }
+
     pub fn labels(&self, project_id: &str) -> Result<Vec<Label>, BridgeError> {
         #[derive(Serialize)]
         struct Args<'a> {
@@ -468,6 +488,7 @@ impl Bridge {
         )
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // The panel saves with `update_task_checked`.
     pub fn update_task_from(&self, base: &Task, edited: &Task) -> Result<Task, BridgeError> {
         #[derive(Serialize)]
         struct Args<'a> {
@@ -479,7 +500,6 @@ impl Bridge {
 
     /// Like `update_task_from`, but refuses with `kind == "conflict"` and `current` set rather
     /// than overwriting another writer's edit to the same field.
-    #[cfg_attr(not(test), allow(dead_code))] // The GTK editor switches to this in BB-25/BB-26.
     pub fn update_task_checked(&self, base: &Task, edited: &Task) -> Result<Task, BridgeError> {
         #[derive(Serialize)]
         struct Args<'a> {

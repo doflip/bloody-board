@@ -1,7 +1,7 @@
 //! The board: the toolbar, the lanes with their cards, and the forms for new work items.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gtk::prelude::*;
@@ -10,9 +10,9 @@ use gtk4 as gtk;
 
 use crate::bridge::{Lane, Task, TaskStatus};
 use crate::icons::{self, Icon};
-use crate::state::{BoardState, card_chips, card_name, display_task_id, is_task_done};
+use crate::state::{BoardState, CardView};
 use crate::ui::App;
-use crate::widgets::{self, hbox, label, spacer, vbox};
+use crate::widgets::{self, Anchor, hbox, label, spacer, vbox};
 
 const LANE_WIDTH: i32 = 303;
 /// The height of the fade at the foot of a lane that goes on below.
@@ -29,12 +29,22 @@ pub struct Board {
     project_id: RefCell<Option<String>>,
     columns: RefCell<Vec<Column>>,
     /// The cards by the id of their task.
-    cards: RefCell<HashMap<String, gtk::Button>>,
+    cards: RefCell<HashMap<String, Card>>,
     composer: Composer,
+    /// Set while a refresh gives the keyboard focus back, which must not scroll anything.
+    keep_place: Cell<bool>,
 }
 
 struct Column {
     lane_id: String,
+    root: gtk::Box,
+    /// The name and status that the head shows.
+    shown: RefCell<Option<(String, TaskStatus)>>,
+    ring: gtk::Box,
+    name: gtk::Label,
+    count: gtk::Label,
+    /// The tasks whose cards are in the list, from top to bottom.
+    tasks: RefCell<Vec<String>>,
     list: gtk::Box,
     /// Opens the composer at the top.
     add: gtk::Button,
@@ -43,18 +53,34 @@ struct Column {
     scroll: gtk::ScrolledWindow,
 }
 
+struct Card {
+    button: gtk::Button,
+    face: gtk::Box,
+    kind: gtk::Box,
+    id: gtk::Label,
+    title: gtk::Label,
+    /// What the widgets show.
+    view: RefCell<Option<CardView>>,
+}
+
 /// The form behind the toolbar's button, for a work item in any lane.
 struct TaskForm {
     button: gtk::MenuButton,
     title: gtk::Entry,
     lane: gtk::DropDown,
     create: gtk::Button,
+    /// The lanes to choose from, by id and name.
+    lanes: RefCell<Vec<(String, String)>>,
+    /// The lane that was chosen in a project that is not shown now.
+    chosen: RefCell<HashMap<String, String>>,
 }
 
 /// The form inside a lane. There is one, which moves to the lane that needs it, so what is typed
 /// in it outlives the cards around it.
 struct Composer {
     root: gtk::Box,
+    /// Why it is in another lane than the one it was opened in.
+    note: gtk::Label,
     title: gtk::Entry,
     create: gtk::Button,
     cancel: gtk::Button,
@@ -63,7 +89,9 @@ struct Composer {
 
 #[derive(Clone)]
 struct Place {
+    project_id: String,
     lane_id: String,
+    lane_name: String,
     at_top: bool,
 }
 
@@ -99,6 +127,7 @@ impl Board {
             columns: RefCell::new(Vec::new()),
             cards: RefCell::new(HashMap::new()),
             composer: Composer::new(),
+            keep_place: Cell::new(false),
         }
     }
 }
@@ -120,6 +149,8 @@ impl TaskForm {
             title,
             lane,
             create,
+            lanes: RefCell::default(),
+            chosen: RefCell::default(),
         }
     }
 }
@@ -134,10 +165,14 @@ impl Composer {
         let foot = hbox(8);
         foot.append(&create);
         foot.append(&cancel);
+        let note = widgets::paragraph("", "bb-composer-note");
+        note.set_visible(false);
+        root.append(&note);
         root.append(&title);
         root.append(&foot);
         Self {
             root,
+            note,
             title,
             create,
             cancel,
@@ -146,8 +181,121 @@ impl Composer {
     }
 }
 
-fn scrolled_value(scroll: &gtk::ScrolledWindow) -> f64 {
-    scroll.vadjustment().value()
+impl Composer {
+    /// The text cursor and the other end of the selection, while someone types here.
+    fn selection(&self) -> Option<(i32, i32)> {
+        let title = &self.title;
+        title.focus_child()?.has_focus().then(|| {
+            let cursor = title.position();
+            match title.selection_bounds() {
+                Some((start, end)) if cursor == start => (end, start),
+                Some(bounds) => bounds,
+                None => (cursor, cursor),
+            }
+        })
+    }
+}
+
+impl Card {
+    fn new() -> Self {
+        // The button is a little larger than what is painted, so that the focus ring fits inside
+        // it and a scrolling lane never cuts it off.
+        let face = vbox(0);
+        face.add_css_class("bb-card-face");
+        let top = hbox(8);
+        let kind = hbox(0);
+        let id = label("", "bb-id");
+        top.append(&kind);
+        top.append(&id);
+        face.append(&top);
+        let title = widgets::paragraph("", "bb-card-title");
+        face.append(&title);
+        let button = gtk::Button::new();
+        button.set_child(Some(&face));
+        button.add_css_class("bb-card");
+        Self {
+            button,
+            face,
+            kind,
+            id,
+            title,
+            view: RefCell::new(None),
+        }
+    }
+
+    /// Changes the parts that show something else than `view`. The others stay, and with them a
+    /// tooltip that is open.
+    fn show(&self, view: CardView) {
+        let before = self.view.replace(Some(view));
+        let view = self.view.borrow();
+        let (before, Some(view)) = (before.as_ref(), view.as_ref()) else {
+            return;
+        };
+        if before.map(|before| before.kind) != Some(view.kind) {
+            widgets::clear(&self.kind);
+            let kind = icons::kind(view.kind);
+            kind.set_can_target(true);
+            kind.set_tooltip_text(Some(view.kind.label()));
+            self.kind.append(&kind);
+        }
+        self.id.set_text(&view.id);
+        self.title.set_text(&view.title);
+        if before.map(|before| &before.chips) != Some(&view.chips) {
+            if let Some(chips) = self.title.next_sibling() {
+                self.face.remove(&chips);
+            }
+            if !view.chips.is_empty() {
+                let row = widgets::chip_row(&view.chips);
+                row.add_css_class("bb-chips");
+                self.face.append(&row);
+            }
+        }
+        for (class, wanted) in [("bb-done", view.done), ("bb-selected", view.selected)] {
+            if wanted {
+                self.button.add_css_class(class);
+            } else {
+                self.button.remove_css_class(class);
+            }
+        }
+        if before.map(|before| &before.name) != Some(&view.name) {
+            self.button
+                .update_property(&[accessible::Property::Label(&view.name)]);
+        }
+    }
+
+    fn shows(&self, view: &CardView) -> bool {
+        self.view.borrow().as_ref() == Some(view)
+    }
+}
+
+impl Column {
+    fn show_head(&self, lane: &Lane, count: usize) {
+        self.count.set_text(&count.to_string());
+        let head = Some((lane.name.clone(), lane.status));
+        if *self.shown.borrow() == head {
+            return;
+        }
+        self.shown.replace(head);
+        self.name.set_text(&lane.name);
+        widgets::clear(&self.ring);
+        let ring = icons::status(lane.status);
+        ring.set_can_target(true);
+        ring.set_tooltip_text(Some(&format!("Status: {}", lane.status.label())));
+        self.ring.append(&ring);
+        icons::name_control(&self.add, &format!("New task at the top of {}", lane.name));
+        self.new_task
+            .update_property(&[accessible::Property::Label(&format!(
+                "New task at the end of {}",
+                lane.name
+            ))]);
+    }
+}
+
+enum Focus {
+    /// On the card of this task.
+    Card(String),
+    /// Where the card was: its lane and its number there.
+    Near(Option<(String, usize)>),
 }
 
 impl App {
@@ -189,6 +337,8 @@ impl App {
         });
     }
 
+    /// Shows the lanes and cards. Lanes in which nothing changed are not touched, and a card that
+    /// changed or moved is still the same widget.
     pub fn render_board(self: &Rc<Self>) {
         let board = &self.board;
         let state = self.state.borrow();
@@ -197,75 +347,199 @@ impl App {
         };
         board.count.set_text(&state.tasks.len().to_string());
         self.fill_lane_choice(&state);
+        let focus = self.focused_card();
+        let typing = self.board.composer.selection();
+        let across = board.scroll.hadjustment().value();
+        let other_project = {
+            let before = board.project_id.replace(Some(project.id.clone()));
+            before.as_ref() != Some(&project.id)
+        };
 
-        if board.project_id.replace(Some(project.id.clone())).as_ref() != Some(&project.id) {
-            board.scroll.hadjustment().set_value(0.0);
-        }
-        let scrolled: HashMap<String, f64> = board
-            .columns
-            .take()
-            .into_iter()
-            .map(|column| (column.lane_id, scrolled_value(&column.scroll)))
-            .collect();
-        self.detach_composer();
-        widgets::clear(&board.lanes);
-
-        let today = today();
-        let mut cards = HashMap::with_capacity(state.tasks.len());
+        // While the lanes are being changed, `reveal` finds none to scroll.
+        let mut before = board.columns.take();
+        let mut cards = board.cards.take();
         let mut columns = Vec::with_capacity(state.lanes.len());
         for lane in &state.lanes {
-            let tasks = state.tasks_in_lane(&lane.id);
-            let scrolled = scrolled.get(&lane.id).copied().unwrap_or_default();
-            let (root, column) = self.lane(lane, tasks.len(), scrolled);
-            for task in tasks {
-                let card = self.card(&state, &project.key, lane, task, &today);
-                column.list.append(&card);
-                cards.insert(task.id.clone(), card);
+            let known = before.iter().position(|column| column.lane_id == lane.id);
+            columns.push(match known {
+                Some(at) => before.remove(at),
+                None => self.column(lane),
+            });
+        }
+        // GTK would look for another place for the focus of a widget that leaves its parent, and
+        // move it there after the frame. So such a widget gives it up first.
+        let let_go = || GtkWindowExt::set_focus(&self.window, None::<&gtk::Widget>);
+        let composer = &board.composer.root;
+        for column in &before {
+            if column.root.focus_child().is_some() {
+                let_go();
             }
-            column.list.append(&column.new_task);
-            board.lanes.append(&root);
-            columns.push(column);
+            if composer.parent().as_ref() == Some(column.list.upcast_ref()) {
+                column.list.remove(composer);
+            }
+            // Its tasks are in another lane now, and their cards go there.
+            for id in column.tasks.borrow().iter() {
+                if let Some(card) = cards.get(id) {
+                    column.list.remove(&card.button);
+                }
+            }
+            board.lanes.remove(&column.root);
+        }
+
+        let today = today();
+        let unsaved = self.unsaved_tasks();
+        let mut changes = Vec::new();
+        for (column, lane) in columns.iter().zip(&state.lanes) {
+            let views = state.card_views(lane, &today, &unsaved);
+            column.show_head(lane, views.len());
+            let tasks = column.tasks.borrow();
+            let same = tasks.len() == views.len()
+                && tasks.iter().zip(&views).all(|(id, view)| {
+                    *id == view.task_id && cards.get(id).is_some_and(|card| card.shows(view))
+                });
+            if !same {
+                changes.push((column, views, Anchor::new(&column.scroll, &column.list)));
+            }
+        }
+        // First all that leave a lane, because some of them come back in another one.
+        for (column, views, _) in &changes {
+            let stay: HashSet<&String> = views.iter().map(|view| &view.task_id).collect();
+            for id in column.tasks.borrow().iter().filter(|id| !stay.contains(id)) {
+                if let Some(card) = cards.get(id) {
+                    if focus.as_ref() == Some(id) {
+                        let_go();
+                    }
+                    column.list.remove(&card.button);
+                }
+            }
+        }
+        let gone = |id: &String| !state.tasks.iter().any(|task| task.id == *id);
+        let focus = focus.map(|id| match gone(&id) {
+            true => Focus::Near(place_of(&columns, &id)),
+            false => Focus::Card(id),
+        });
+        let mut touched = 0;
+        for (column, views, anchor) in changes {
+            let mut above = (composer.parent().as_ref() == Some(column.list.upcast_ref()))
+                .then(|| composer.clone().upcast::<gtk::Widget>())
+                .filter(|composer| composer.prev_sibling().is_none());
+            column
+                .tasks
+                .replace(views.iter().map(|view| view.task_id.clone()).collect());
+            for view in views {
+                let card = cards
+                    .entry(view.task_id.clone())
+                    .or_insert_with(|| self.card(&view.task_id));
+                if !card.shows(&view) {
+                    card.show(view);
+                    touched += 1;
+                }
+                let button = card.button.clone().upcast();
+                widgets::place_after(&column.list, &button, above.as_ref());
+                above = Some(button);
+            }
+            if let Some(anchor) = anchor {
+                anchor.settle();
+            }
+        }
+        if touched > 0 {
+            glib::g_debug!("bloody-board", "{touched} cards changed");
+        }
+        let known: HashSet<&String> = state.tasks.iter().map(|task| &task.id).collect();
+        cards.retain(|id, _| known.contains(id));
+
+        let mut above = None;
+        for column in &columns {
+            let root = column.root.clone().upcast();
+            widgets::place_after(&board.lanes, &root, above.as_ref());
+            above = Some(root);
         }
         board.cards.replace(cards);
         board.columns.replace(columns);
+        self.place_composer(&state);
         drop(state);
-        self.place_composer();
+
+        if let Some(focus) = focus {
+            self.give_focus_back(focus);
+        }
+        if let (Some((start, end)), None) = (typing, board.composer.selection()) {
+            // Its lane is gone, and it went to another one.
+            board.keep_place.set(true);
+            board.composer.title.grab_focus_without_selecting();
+            board.composer.title.select_region(start, end);
+            board.keep_place.set(false);
+        }
+        board
+            .scroll
+            .hadjustment()
+            .set_value(if other_project { 0.0 } else { across });
     }
 
-    /// Marks the card of the open task.
-    pub fn mark_selected_card(&self) {
-        let state = self.state.borrow();
-        for (id, card) in self.board.cards.borrow().iter() {
-            if state.selected_task_id.as_ref() == Some(id) {
-                card.add_css_class("bb-selected");
-            } else {
-                card.remove_css_class("bb-selected");
+    /// The task whose card has the keyboard focus.
+    fn focused_card(&self) -> Option<String> {
+        let focus = GtkWindowExt::focus(&self.window)?;
+        let cards = self.board.cards.borrow();
+        let mut cards = cards.iter();
+        let card = cards.find(|(_, card)| *card.button.upcast_ref::<gtk::Widget>() == focus);
+        card.map(|(id, _)| id.clone())
+    }
+
+    /// GTK drops the focus of a card that goes to another lane. One whose card is gone goes to the
+    /// card that took its place.
+    fn give_focus_back(&self, focus: Focus) {
+        let board = &self.board;
+        board.keep_place.set(true);
+        match focus {
+            Focus::Card(id) => {
+                let cards = board.cards.borrow();
+                if let Some(card) = cards.get(&id).filter(|card| !card.button.has_focus()) {
+                    card.button.grab_focus();
+                }
+            }
+            Focus::Near(place) => {
+                let columns = board.columns.borrow();
+                let column = place.as_ref().and_then(|(lane_id, at)| {
+                    let column = columns.iter().find(|column| column.lane_id == *lane_id);
+                    column.map(|column| (column, *at))
+                });
+                match column {
+                    Some((column, at)) => {
+                        let cards = board.cards.borrow();
+                        let tasks = column.tasks.borrow();
+                        let near = tasks.get(at).or(tasks.last());
+                        match near.and_then(|id| cards.get(id)) {
+                            Some(card) => card.button.grab_focus(),
+                            None => column.add.grab_focus(),
+                        }
+                    }
+                    None => board.form.button.grab_focus(),
+                };
             }
         }
+        board.keep_place.set(false);
     }
 
     pub fn focus_card(&self, task_id: &str) {
         if let Some(card) = self.board.cards.borrow().get(task_id) {
-            card.grab_focus();
+            card.button.grab_focus();
         }
     }
 
-    /// An empty lane, and the widget to put on the board.
-    fn lane(self: &Rc<Self>, lane: &Lane, count: usize, scrolled: f64) -> (gtk::Widget, Column) {
+    /// An empty lane.
+    fn column(self: &Rc<Self>, lane: &Lane) -> Column {
         let head = hbox(8);
         head.add_css_class("bb-lane-head");
-        let ring = icons::status(lane.status);
-        ring.set_can_target(true);
-        ring.set_tooltip_text(Some(&format!("Status: {}", lane.status.label())));
+        let ring = hbox(0);
+        ring.set_valign(gtk::Align::Center);
         head.append(&ring);
-        head.append(&label(&lane.name, "bb-heading"));
-        let count = gtk::Label::new(Some(&count.to_string()));
+        let name = label("", "bb-heading");
+        head.append(&name);
+        let count = gtk::Label::new(None);
         count.add_css_class("bb-count");
         count.set_valign(gtk::Align::Center);
         head.append(&count);
         head.append(&spacer());
-        let add =
-            widgets::icon_button(Icon::Plus, &format!("New task at the top of {}", lane.name));
+        let add = widgets::icon_button(Icon::Plus, "");
         let app = Rc::clone(self);
         let lane_id = lane.id.clone();
         add.connect_clicked(move |_| app.open_composer(&lane_id, true));
@@ -279,20 +553,13 @@ impl App {
         row.append(&icons::icon(Icon::Plus));
         row.append(&label("New task", "bb-new-task-text"));
         new_task.set_child(Some(&row));
-        new_task.update_property(&[accessible::Property::Label(&format!(
-            "New task at the end of {}",
-            lane.name
-        ))]);
         let app = Rc::clone(self);
         let lane_id = lane.id.clone();
         new_task.connect_clicked(move |_| app.open_composer(&lane_id, false));
+        list.append(&new_task);
 
-        // The real upper end is set when the lane gets its size; until then nothing may clamp the
-        // position that is carried over.
-        let position = gtk::Adjustment::new(scrolled, 0.0, f64::from(i32::MAX), 40.0, 400.0, 0.0);
         let scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
-            .vadjustment(&position)
             .vexpand(true)
             .child(&list)
             .build();
@@ -316,6 +583,7 @@ impl App {
                 });
             }
         };
+        let position = scroll.vadjustment();
         position.connect_changed(show_fade.clone());
         position.connect_value_changed(show_fade);
         let body = gtk::Overlay::new();
@@ -327,65 +595,34 @@ impl App {
         root.set_width_request(LANE_WIDTH);
         root.append(&head);
         root.append(&body);
-        let column = Column {
+        Column {
             lane_id: lane.id.clone(),
+            root,
+            shown: RefCell::new(None),
+            ring,
+            name,
+            count,
+            tasks: RefCell::default(),
             list,
             add,
             new_task,
             scroll,
-        };
-        (root.upcast(), column)
+        }
     }
 
-    fn card(
-        self: &Rc<Self>,
-        state: &BoardState,
-        project_key: &str,
-        lane: &Lane,
-        task: &Task,
-        today: &str,
-    ) -> gtk::Button {
-        let chips = card_chips(task, &state.labels, &state.modules, today);
-        // The button is a little larger than what is painted, so that the focus ring fits inside
-        // it and a scrolling lane never cuts it off.
-        let face = vbox(0);
-        face.add_css_class("bb-card-face");
-        let top = hbox(8);
-        let kind = icons::kind(task.kind);
-        kind.set_can_target(true);
-        kind.set_tooltip_text(Some(task.kind.label()));
-        top.append(&kind);
-        top.append(&label(&display_task_id(project_key, task.number), "bb-id"));
-        face.append(&top);
-        face.append(&widgets::paragraph(&task.title, "bb-card-title"));
-        if !chips.is_empty() {
-            let row = widgets::chip_row(&chips);
-            row.add_css_class("bb-chips");
-            face.append(&row);
-        }
-
-        let card = gtk::Button::new();
-        card.set_child(Some(&face));
-        card.add_css_class("bb-card");
-        if is_task_done(task) || lane.status == TaskStatus::Done {
-            card.add_css_class("bb-done");
-        }
-        if state.selected_task_id.as_ref() == Some(&task.id) {
-            card.add_css_class("bb-selected");
-        }
-        card.update_property(&[accessible::Property::Label(&card_name(
-            project_key,
-            task,
-            &chips,
-        ))]);
+    fn card(self: &Rc<Self>, task_id: &str) -> Card {
+        let card = Card::new();
         let app = Rc::clone(self);
-        let id = task.id.clone();
-        card.connect_clicked(move |_| app.open_task(&id));
+        let id = task_id.to_string();
+        card.button.connect_clicked(move |_| app.open_task(&id));
         card
     }
 
     /// Scrolls a lane so that the focused card or form in it is in view, clear of the fade.
     fn reveal(self: &Rc<Self>, focused: &gtk::Widget) {
+        if self.board.keep_place.get() {
+            return;
+        }
         let mut item = focused.clone();
         let scroll = loop {
             let Some(parent) = item.parent() else { return };
@@ -397,7 +634,7 @@ impl App {
             item = parent;
         };
         // A new card has no size before the next frame.
-        let first_frame = std::cell::Cell::new(true);
+        let first_frame = Cell::new(true);
         item.add_tick_callback(move |item, _| {
             if first_frame.replace(false) {
                 return glib::ControlFlow::Continue;
@@ -419,19 +656,36 @@ impl App {
     // New work items
 
     fn fill_lane_choice(&self, state: &BoardState) {
-        let choice = &self.board.form.lane;
-        let names: Vec<&str> = state.lanes.iter().map(|lane| lane.name.as_str()).collect();
-        let columns = self.board.columns.borrow();
-        let chosen = columns
-            .get(choice.selected() as usize)
-            .and_then(|column| state.lanes.iter().position(|l| l.id == column.lane_id));
+        let form = &self.board.form;
+        let lanes: Vec<(String, String)> = state
+            .lanes
+            .iter()
+            .map(|lane| (lane.id.clone(), lane.name.clone()))
+            .collect();
+        if *form.lanes.borrow() == lanes {
+            return;
+        }
+        let before = form.lanes.replace(lanes);
+        let mut chosen = form.chosen.borrow_mut();
+        if let (Some(project), Some((lane, _))) = (
+            self.board.project_id.borrow().as_ref(),
+            before.get(form.lane.selected() as usize),
+        ) {
+            chosen.insert(project.clone(), lane.clone());
+        }
+        let wanted = state
+            .selected_project_id
+            .as_ref()
+            .and_then(|project| chosen.remove(project))
+            .and_then(|id| state.lanes.iter().position(|lane| lane.id == id));
         let first_open = state
             .lanes
             .iter()
             .position(|lane| lane.status == TaskStatus::Todo)
             .unwrap_or(0);
-        choice.set_model(Some(&gtk::StringList::new(&names)));
-        choice.set_selected(chosen.unwrap_or(first_open) as u32);
+        let names: Vec<&str> = state.lanes.iter().map(|lane| lane.name.as_str()).collect();
+        form.lane.set_model(Some(&gtk::StringList::new(&names)));
+        form.lane.set_selected(wanted.unwrap_or(first_open) as u32);
     }
 
     pub fn open_task_form(&self) {
@@ -442,28 +696,50 @@ impl App {
     }
 
     fn submit_task_form(self: &Rc<Self>) {
-        let form = &self.board.form;
-        let lane = form.lane.selected() as usize;
-        let lane_id = match self.state.borrow().lanes.get(lane) {
-            Some(lane) => lane.id.clone(),
-            None => return,
-        };
-        if let Some(task) = self.handle_create_task(&lane_id, &form.title, false) {
-            form.button.popdown();
+        if let Some(task) = self.create_from_form() {
+            self.board.form.button.popdown();
             // The popover gives the focus back first.
             let app = Rc::clone(self);
             glib::idle_add_local_once(move || app.focus_card(&task.id));
         }
     }
 
+    pub fn create_from_form(self: &Rc<Self>) -> Option<Task> {
+        let form = &self.board.form;
+        let lane = form.lane.selected() as usize;
+        let lane_id = form.lanes.borrow().get(lane)?.0.clone();
+        self.handle_create_task(&lane_id, &form.title, false)
+    }
+
+    /// What is typed for new work items: in the form of the toolbar and in the one inside a lane.
+    pub fn typed_titles(&self) -> [String; 2] {
+        let (form, composer) = (&self.board.form, &self.board.composer);
+        let open = composer.place.borrow().is_some();
+        let composed = if open {
+            composer.title.text().trim().to_string()
+        } else {
+            String::new()
+        };
+        [form.title.text().trim().to_string(), composed]
+    }
+
     fn open_composer(&self, lane_id: &str, at_top: bool) {
+        let state = self.state.borrow();
+        let Some(lane) = state.lanes.iter().find(|lane| lane.id == lane_id) else {
+            return;
+        };
+        let composer = &self.board.composer;
         self.detach_composer();
-        self.board.composer.place.replace(Some(Place {
-            lane_id: lane_id.to_string(),
+        composer.note.set_visible(false);
+        composer.place.replace(Some(Place {
+            project_id: lane.project_id.clone(),
+            lane_id: lane.id.clone(),
+            lane_name: lane.name.clone(),
             at_top,
         }));
-        self.place_composer();
-        self.board.composer.title.grab_focus();
+        self.place_composer(&state);
+        drop(state);
+        composer.title.grab_focus();
     }
 
     fn close_composer(&self) {
@@ -496,18 +772,55 @@ impl App {
         }
     }
 
-    fn place_composer(&self) {
+    /// Puts the composer into its lane, unless it is there or belongs to another project. If the
+    /// lane or the project is gone, it goes to the first lane there is and says so.
+    fn place_composer(&self, state: &BoardState) {
         let composer = &self.board.composer;
-        let Some(place) = composer.place.borrow().clone() else {
+        let Some(mut place) = composer.place.borrow().clone() else {
             return;
         };
         let columns = self.board.columns.borrow();
-        let Some(column) = columns
-            .iter()
-            .find(|column| column.lane_id == place.lane_id)
-        else {
+        let find = |id: &str| columns.iter().find(|column| column.lane_id == id);
+        let mut column = find(&place.lane_id);
+        if column.is_none() {
+            let known = state.projects.iter().any(|p| p.id == place.project_id);
+            if known && state.selected_project_id.as_ref() != Some(&place.project_id) {
+                return;
+            }
+            if composer.title.text().trim().is_empty() {
+                composer.place.replace(None);
+                return;
+            }
+            let Some(lane) = state.lanes.first() else {
+                return;
+            };
+            composer.note.set_text(&if known {
+                format!(
+                    "The lane “{}” is gone. This will go to “{}” now.",
+                    place.lane_name, lane.name
+                )
+            } else {
+                format!(
+                    "The project for this task is gone. It will go to “{}” in this project now.",
+                    lane.name
+                )
+            });
+            composer.note.set_visible(true);
+            place = Place {
+                project_id: lane.project_id.clone(),
+                lane_id: lane.id.clone(),
+                lane_name: lane.name.clone(),
+                at_top: true,
+            };
+            column = find(&place.lane_id);
+            composer.place.replace(Some(place.clone()));
+        }
+        let Some(column) = column else {
             return;
         };
+        if composer.root.parent().as_ref() == Some(column.list.upcast_ref()) {
+            return;
+        }
         if place.at_top {
             column.list.prepend(&composer.root);
         } else {
@@ -517,15 +830,20 @@ impl App {
     }
 
     fn submit_composer(self: &Rc<Self>) {
+        if self.create_from_composer().is_some() {
+            // Ready for the next one.
+            self.board.composer.title.grab_focus();
+        }
+    }
+
+    pub fn create_from_composer(self: &Rc<Self>) -> Option<Task> {
         let composer = &self.board.composer;
-        let Some(place) = composer.place.borrow().clone() else {
-            return;
-        };
+        let place = composer.place.borrow().clone()?;
         let created = self.handle_create_task(&place.lane_id, &composer.title, place.at_top);
         if created.is_some() {
-            // Ready for the next one.
-            composer.title.grab_focus();
+            composer.note.set_visible(false);
         }
+        created
     }
 
     fn handle_create_task(
@@ -539,7 +857,7 @@ impl App {
             Ok(task) => {
                 entry.set_text("");
                 self.clear_error();
-                self.refresh_from_core();
+                self.refresh();
                 Some(task)
             }
             Err(err) => {
@@ -548,6 +866,15 @@ impl App {
             }
         }
     }
+}
+
+/// The lane of the task's card and its number there.
+fn place_of(columns: &[Column], task_id: &str) -> Option<(String, usize)> {
+    columns.iter().find_map(|column| {
+        let tasks = column.tasks.borrow();
+        let at = tasks.iter().position(|id| id == task_id)?;
+        Some((column.lane_id.clone(), at))
+    })
 }
 
 /// Today as `YYYY-MM-DD`, in the user's time zone.

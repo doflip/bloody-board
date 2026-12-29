@@ -1,6 +1,6 @@
 //! The sidebar: the brand, the way to a new work item, and the switcher between projects.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk::prelude::*;
@@ -12,12 +12,17 @@ use crate::state::switcher;
 use crate::ui::App;
 use crate::widgets::{self, hbox, label, spacer, vbox};
 
+/// The projects, the current one, and the first one shown.
+type Shown = (Vec<Project>, Option<usize>, usize);
+
 pub struct Sidebar {
     pub root: gtk::Box,
     new_task: gtk::Button,
     here: gtk::Box,
     /// The projects shown and the arrows beside them.
     projects: gtk::Box,
+    /// What `projects` shows.
+    shown: RefCell<Option<Shown>>,
     /// The first project shown when there are too many for one row.
     start: Cell<usize>,
     new_project: gtk::MenuButton,
@@ -85,6 +90,7 @@ impl Sidebar {
             new_task,
             here,
             projects,
+            shown: RefCell::default(),
             start: Cell::new(0),
             new_project,
             name,
@@ -129,8 +135,6 @@ impl App {
 
     pub fn render_sidebar(self: &Rc<Self>) {
         let bar = &self.sidebar;
-        let had_focus = bar.projects.focus_child().is_some();
-        widgets::clear(&bar.projects);
         let state = self.state.borrow();
         let (projects, current) = (&state.projects, state.active_project_index());
         bar.new_task.set_sensitive(current.is_some());
@@ -138,6 +142,13 @@ impl App {
         bar.new_project.set_sensitive(self.bridge.is_ok());
 
         let arrows = switcher::has_arrows(projects.len());
+        let shows = (projects.clone(), current, bar.start.get());
+        if bar.shown.borrow().as_ref() == Some(&shows) {
+            return;
+        }
+        let focused = widgets::children(&bar.projects).find(|each| each.has_focus());
+        let focused = focused.map(|button| button.widget_name());
+        widgets::clear(&bar.projects);
         let shown = switcher::shown(projects.len(), bar.start.get());
         bar.start.set(shown.start);
         if arrows {
@@ -150,9 +161,6 @@ impl App {
             let selected = current == Some(index);
             let button = self.project_button(&projects[index], index, selected);
             bar.projects.append(&button);
-            if had_focus && selected {
-                button.grab_focus();
-            }
         }
         if arrows {
             let more = shown.end < projects.len();
@@ -160,11 +168,23 @@ impl App {
             self.connect_arrow(&next, shown.end, current.is_some_and(|at| at >= shown.end));
             bar.projects.append(&next);
         }
+        if let Some(name) = focused {
+            // On the same button as before, or on the current project if that one is gone.
+            let buttons: Vec<gtk::Widget> = widgets::children(&bar.projects).collect();
+            let same = buttons.iter().find(|button| button.widget_name() == name);
+            let current = buttons.iter().find(|b| b.has_css_class("bb-selected"));
+            if let Some(button) = same.or(current) {
+                button.grab_focus();
+            }
+        }
+        let start = shown.start;
+        bar.shown.replace(Some((projects.clone(), current, start)));
     }
 
     fn switcher_arrow(&self, icon: Icon, name: &str, enabled: bool) -> gtk::Button {
         let arrow = widgets::icon_button(icon, name);
         arrow.set_sensitive(enabled);
+        arrow.set_widget_name(name);
         arrow
     }
 
@@ -201,6 +221,7 @@ impl App {
     ) -> gtk::Button {
         let button = gtk::Button::new();
         button.add_css_class("bb-project");
+        button.set_widget_name(&project.id);
         if selected {
             button.add_css_class("bb-selected");
             button.set_child(Some(&widgets::project_mark(project, 16)));
@@ -258,13 +279,10 @@ impl App {
             Ok(project) => {
                 self.sidebar.name.set_text("");
                 self.sidebar.new_project.popdown();
-                {
-                    let mut state = self.state.borrow_mut();
-                    state.selected_project_id = Some(project.id);
-                    state.selected_task_id = None;
-                }
+                self.leave_task();
+                self.state.borrow_mut().selected_project_id = Some(project.id);
                 self.clear_error();
-                self.refresh_from_core();
+                self.refresh();
                 let index = self.state.borrow().active_project_index();
                 if let Some(index) = index {
                     let count = self.state.borrow().projects.len();

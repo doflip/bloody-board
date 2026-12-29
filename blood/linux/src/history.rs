@@ -12,8 +12,8 @@ const RESTORABLE: [&str; 8] = [
 ];
 
 /// A value longer than this is shortened in the list.
-const SHORT_CHARS: usize = 130;
-const SHORT_LINES: usize = 3;
+pub const SHORT_CHARS: usize = 130;
+pub const SHORT_LINES: usize = 3;
 
 pub fn field_name(field: &str) -> String {
     if field == "commit ID" {
@@ -53,7 +53,7 @@ fn shown_value<'a>(field: &str, value: &'a str) -> Cow<'a, str> {
     }
 }
 
-fn shortened(text: &str, chars: usize, lines: usize) -> Cow<'_, str> {
+pub fn shortened(text: &str, chars: usize, lines: usize) -> Cow<'_, str> {
     let end_of_lines = text.match_indices('\n').nth(lines - 1).map(|(at, _)| at);
     let end_of_chars = text.char_indices().nth(chars).map(|(at, _)| at);
     match end_of_lines.into_iter().chain(end_of_chars).min() {
@@ -97,6 +97,15 @@ pub fn source(change: &Change) -> String {
 
 fn was_applied(change: &Change) -> bool {
     !matches!(change.outcome.as_str(), "older" | "refused")
+}
+
+/// Who set the value that `field` has now, if the entry has a name.
+pub fn latest_actor(changes: &[Change], field: &str) -> Option<String> {
+    let mut set = changes
+        .iter()
+        .filter(|change| was_applied(change) && change.field == field);
+    let actor = set.next()?.actor.trim();
+    (!actor.is_empty()).then(|| actor.to_string())
 }
 
 /// The stored task and the names that its history speaks of.

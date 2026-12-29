@@ -1,5 +1,7 @@
 //! Small widgets that several parts of the window share. Their looks are in style.css.
 
+use std::cell::Cell;
+
 use gtk::prelude::*;
 use gtk::{accessible, glib, pango};
 use gtk4 as gtk;
@@ -29,6 +31,74 @@ pub fn clear(container: &gtk::Box) {
     }
 }
 
+pub fn children<W: IsA<gtk::Widget>>(container: &W) -> impl Iterator<Item = gtk::Widget> + use<W> {
+    let first = container.first_child();
+    std::iter::successors(first, |child| child.next_sibling())
+}
+
+/// Puts `child` into `list` right after `above`, or at the start. A child that is already in the
+/// list keeps the keyboard focus.
+pub fn place_after(list: &gtk::Box, child: &gtk::Widget, above: Option<&gtk::Widget>) {
+    if child.parent().as_ref() != Some(list.upcast_ref()) {
+        list.insert_child_after(child, above);
+        return;
+    }
+    let there = match above {
+        Some(above) => above.next_sibling(),
+        None => list.first_child(),
+    };
+    if there.as_ref() != Some(child) {
+        list.reorder_child_after(child, above);
+    }
+}
+
+/// Holds on to what is in view of a scrolled list while rows above it come, go or change.
+pub struct Anchor {
+    scroll: gtk::ScrolledWindow,
+    list: gtk::Box,
+    /// The rows from the first visible one on, with how far they are below the upper edge.
+    rows: Vec<(gtk::Widget, f64)>,
+}
+
+impl Anchor {
+    /// Call it before the change. There is nothing to hold in a list that is not scrolled.
+    pub fn new(scroll: &gtk::ScrolledWindow, list: &gtk::Box) -> Option<Self> {
+        let top = scroll.vadjustment().value();
+        if top <= 0.0 {
+            return None;
+        }
+        let rows = children(list).filter_map(|row| {
+            let bounds = row.compute_bounds(list)?;
+            let visible = f64::from(bounds.y() + bounds.height()) > top;
+            visible.then(|| (row, f64::from(bounds.y()) - top))
+        });
+        Some(Self {
+            scroll: scroll.clone(),
+            list: list.clone(),
+            rows: rows.collect(),
+        })
+    }
+
+    /// Call it after the change. The rows have no new places yet, so their heights are asked for.
+    pub fn settle(self) {
+        let in_list = |row: &gtk::Widget| row.parent().as_ref() == Some(self.list.upcast_ref());
+        let Some((anchor, below)) = self.rows.iter().find(|(row, _)| in_list(row)) else {
+            return;
+        };
+        let (width, mut y, mut total) = (self.list.width(), 0.0, 0.0);
+        for row in children(&self.list).filter(|row| row.should_layout()) {
+            if row == *anchor {
+                y = total;
+            }
+            total += f64::from(row.measure(gtk::Orientation::Vertical, width).1);
+        }
+        let at = self.scroll.vadjustment();
+        // The list may have become longer; the exact end is set when it gets its new size.
+        at.set_upper(at.upper().max(total));
+        at.set_value(y - below);
+    }
+}
+
 /// One line of text that is cut with an ellipsis where it doesn't fit.
 pub fn label(text: &str, class: &str) -> gtk::Label {
     let label = gtk::Label::new(Some(text));
@@ -46,6 +116,14 @@ pub fn paragraph(text: &str, class: &str) -> gtk::Label {
     label.set_wrap_mode(pango::WrapMode::WordChar);
     label.add_css_class(class);
     label
+}
+
+/// Text that wraps to the width of the panel and never asks for more.
+pub fn wrapped(text: &str, class: &str) -> gtk::Label {
+    let text = paragraph(text, class);
+    text.set_max_width_chars(1);
+    text.set_hexpand(true);
+    text
 }
 
 /// A button with an icon and no words. `name` is its tooltip and accessible name.
@@ -73,6 +151,26 @@ pub fn text_button(text: &str, class: &str) -> gtk::Button {
     button
 }
 
+pub fn set_button_text(button: &gtk::Button, text: &str) {
+    if let Some(face) = button.child().and_downcast::<gtk::Label>() {
+        face.set_text(text);
+    }
+}
+
+thread_local! {
+    static OPEN_POPOVERS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Whether one of the app's own popovers is open.
+pub fn has_open_popover() -> bool {
+    OPEN_POPOVERS.get() > 0
+}
+
+fn count_while_open(popover: &gtk::Popover) {
+    popover.connect_map(|_| OPEN_POPOVERS.set(OPEN_POPOVERS.get() + 1));
+    popover.connect_unmap(|_| OPEN_POPOVERS.set(OPEN_POPOVERS.get().saturating_sub(1)));
+}
+
 /// A button that opens `content` below or above it.
 pub fn popover_button(
     child: &impl IsA<gtk::Widget>,
@@ -83,6 +181,7 @@ pub fn popover_button(
     popover.set_has_arrow(false);
     popover.set_offset(0, 4);
     popover.set_child(Some(content));
+    count_while_open(&popover);
     let button = gtk::MenuButton::new();
     button.set_child(Some(child));
     button.set_popover(Some(&popover));
@@ -129,6 +228,7 @@ pub fn select(options: &[&str], selected: usize, name: &str) -> gtk::DropDown {
     announce(&select);
     select.connect_selected_item_notify(announce);
     if let Some(list) = select.last_child().and_downcast::<gtk::Popover>() {
+        count_while_open(&list);
         // Inside another popover, GTK gives the focus to that one's button when the list closes.
         let select = select.downgrade();
         list.connect_closed(move |_| {
@@ -207,6 +307,11 @@ pub fn chip(chip: &Chip) -> gtk::Box {
     let widget = hbox(5);
     widget.add_css_class("bb-chip");
     let text = match chip {
+        Chip::Unsaved => {
+            widget.add_css_class("bb-unsaved-chip");
+            widget.append(&icons::sized_icon(Icon::Compose, 12));
+            Some("Not saved".to_string())
+        }
         Chip::Priority(priority) => {
             widget.append(&icons::priority(*priority));
             None
@@ -238,7 +343,7 @@ pub fn chip(chip: &Chip) -> gtk::Box {
         widget.append(&label(&text, "bb-chip-text"));
     }
     // The words of a label or module chip say it all.
-    if matches!(chip, Chip::Priority(_) | Chip::Due { .. }) {
+    if !matches!(chip, Chip::Label { .. } | Chip::Module(_)) {
         widget.set_tooltip_text(Some(&chip_description(chip)));
     }
     widget
@@ -279,13 +384,7 @@ mod flow {
     impl ObjectImpl for ChipFlow {}
 
     fn children(widget: &gtk::Widget) -> impl Iterator<Item = gtk::Widget> {
-        let mut next = widget.first_child();
-        std::iter::from_fn(move || {
-            let child = next.take()?;
-            next = child.next_sibling();
-            Some(child)
-        })
-        .filter(|child| child.should_layout())
+        crate::widgets::children(widget).filter(|child| child.should_layout())
     }
 
     /// Hands `place` the rectangle of each child and returns the height of all rows.

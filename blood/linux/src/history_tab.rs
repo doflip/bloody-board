@@ -8,42 +8,49 @@ use gtk::{accessible, glib};
 use gtk4 as gtk;
 
 use crate::bridge::Change;
-use crate::history::{self, Now};
+use crate::draft::Settled;
+use crate::history;
 use crate::icons::{self, Icon};
 use crate::panel::Parts;
-use crate::state::Settled;
 use crate::ui::App;
-use crate::widgets::{self, label, paragraph, vbox};
+use crate::widgets::{self, Anchor, label, vbox, wrapped};
 
 /// So many entries at first, and again so many with each "Show older changes".
 const PAGE: usize = 100;
 
 pub struct HistoryList {
     pub root: gtk::ScrolledWindow,
-    rows: gtk::Box,
+    list: gtk::Box,
+    /// Shown instead of rows when there are none.
+    nothing: gtk::Box,
     older: gtk::Button,
-    /// The version of the data that was read, or none yet.
-    version: Cell<Option<u64>>,
-    changes: RefCell<Vec<Change>>,
-    offers: RefCell<Vec<bool>>,
-    /// The unsaved fields, which the buttons mention.
-    unsaved: RefCell<Vec<&'static str>>,
+    rows: RefCell<Vec<Row>>,
     shown: Cell<usize>,
+}
+
+struct Row {
+    root: gtk::Box,
+    change: Change,
+    /// What the button does, if there is one.
+    offer: RefCell<Option<String>>,
+    restore: gtk::Button,
 }
 
 impl HistoryList {
     pub fn new() -> Self {
-        let rows = gtk::Box::builder()
+        let list = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .accessible_role(gtk::AccessibleRole::List)
             .build();
-        rows.update_property(&[accessible::Property::Label("Changes, newest first")]);
+        list.update_property(&[accessible::Property::Label("Changes, newest first")]);
+        let nothing = vbox(0);
         let older = widgets::text_button("Show older changes", "bb-secondary");
         older.set_halign(gtk::Align::Start);
         older.set_visible(false);
         let content = vbox(6);
         content.add_css_class("bb-history");
-        content.append(&rows);
+        content.append(&nothing);
+        content.append(&list);
         content.append(&older);
         let root = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
@@ -52,13 +59,31 @@ impl HistoryList {
             .build();
         Self {
             root,
-            rows,
+            list,
+            nothing,
             older,
-            version: Cell::new(None),
-            changes: RefCell::default(),
-            offers: RefCell::default(),
-            unsaved: RefCell::default(),
+            rows: RefCell::default(),
             shown: Cell::new(PAGE),
+        }
+    }
+
+    fn show_nothing(&self, title: &str, hint: &str) {
+        widgets::clear(&self.nothing);
+        self.nothing.append(&nothing(title, hint));
+        self.nothing.set_visible(true);
+        self.list.set_visible(false);
+        self.older.set_visible(false);
+    }
+}
+
+impl Row {
+    fn show_offer(&self, offer: Option<String>) {
+        if *self.offer.borrow() != offer {
+            self.restore.set_visible(offer.is_some());
+            if let Some(what) = &offer {
+                icons::name_control(&self.restore, what);
+            }
+            self.offer.replace(offer);
         }
     }
 }
@@ -69,14 +94,6 @@ pub fn date_and_time(at: i64) -> String {
         .and_then(|at| at.format("%b %-d, %Y at %H:%M"))
         .map(|text| text.to_string())
         .unwrap_or_default()
-}
-
-/// Text that wraps to the width of the panel and never asks for more.
-fn wrapped(text: &str, class: &str) -> gtk::Label {
-    let text = paragraph(text, class);
-    text.set_max_width_chars(1);
-    text.set_hexpand(true);
-    text
 }
 
 fn nothing(title: &str, hint: &str) -> gtk::Box {
@@ -100,81 +117,82 @@ impl App {
                 return;
             };
             let list = &parts.history;
-            let last = list.rows.last_child();
             let from = list.shown.replace(list.shown.get() + PAGE);
-            app.add_rows(&parts, from);
+            app.update_history(&parts);
             // On to the first of the new ones that has a button.
-            let mut next = last.and_then(|row| row.next_sibling());
-            while let Some(row) = next {
-                if row.child_focus(gtk::DirectionType::TabForward) {
-                    return;
-                }
-                next = row.next_sibling();
+            let rows = list.rows.borrow();
+            if rows.iter().skip(from).any(|row| row.restore.grab_focus()) {
+                return;
             }
+            drop(rows);
             parts.focus_tab();
         });
     }
 
-    /// Reads and shows the history, unless it is what the list was made from.
+    /// Reads and shows the history. An entry that is in the list already stays as it is, except
+    /// for what its button offers.
     pub fn update_history(self: &Rc<Self>, parts: &Parts) {
         let list = &parts.history;
-        let version = self.state.borrow().data_version;
-        let unsaved = parts.unsaved();
-        if list.version.get() == Some(version) && *list.unsaved.borrow() == unsaved {
-            return;
-        }
-        list.unsaved.replace(unsaved);
-        let Some(bridge) = self.bridge_or_error() else {
-            return;
-        };
-        let read = bridge.task_history(&parts.content.task.id);
-        widgets::clear(&list.rows);
-        list.older.set_visible(false);
-        match read {
-            Ok(changes) => {
-                list.version.set(Some(version));
-                let offers = history::offers(&changes, parts.content.now());
-                list.changes.replace(changes);
-                list.offers.replace(offers);
-                if list.changes.borrow().is_empty() {
-                    list.rows.append(&nothing(
-                        "No changes yet",
-                        "Edits by you and by agents show up here, newest first.",
-                    ));
-                }
-                self.add_rows(parts, 0);
-            }
+        let changes = match self.task_changes(parts) {
+            Ok(changes) => changes,
             Err(err) => {
-                list.version.set(None);
-                list.rows.append(&nothing(
-                    "No history to show",
-                    "It could not be read from the data file.",
-                ));
+                if list.rows.borrow().is_empty() {
+                    let hint = "It could not be read from the data file.";
+                    list.show_nothing("No history to show", hint);
+                }
                 self.show_bridge_error(&err);
+                return;
             }
+        };
+        if changes.is_empty() {
+            let hint = "Edits by you and by agents show up here, newest first.";
+            list.show_nothing("No changes yet", hint);
+            return;
         }
-    }
+        list.nothing.set_visible(false);
+        list.list.set_visible(true);
 
-    /// Adds the rows from number `from` up to as many as should be shown.
-    fn add_rows(self: &Rc<Self>, parts: &Parts, from: usize) {
-        let list = &parts.history;
-        let (changes, offers) = (list.changes.borrow(), list.offers.borrow());
-        let unsaved = list.unsaved.borrow();
-        let entries = changes.iter().zip(offers.iter());
-        for (change, offered) in entries.take(list.shown.get()).skip(from) {
-            let row = self.change_row(change, *offered, parts.content.now(), &unsaved);
-            list.rows.append(&row);
+        let content = parts.content.borrow();
+        let (now, unsaved) = (content.now(), parts.unsaved());
+        let offers = history::offers(&changes, now);
+        let mut before = list.rows.take();
+        if let Some(newest) = before.first() {
+            // New entries push none out at the end.
+            let known = |change: &Change| change.change == newest.change.change;
+            let new = changes.iter().position(known).unwrap_or(0);
+            list.shown.set(list.shown.get() + new);
         }
+        let anchor = Anchor::new(&list.root, &list.list);
+        let mut rows = Vec::with_capacity(before.len());
+        let mut above = None;
+        for (change, offered) in changes.iter().zip(offers).take(list.shown.get()) {
+            let row = match before.iter().position(|row| row.change == *change) {
+                Some(at) => {
+                    // The order never changes, so those before it are gone.
+                    for gone in before.drain(..at) {
+                        list.list.remove(&gone.root);
+                    }
+                    before.remove(0)
+                }
+                None => self.change_row(change),
+            };
+            row.show_offer(offered.then(|| history::restore_text(change, now, &unsaved)));
+            let root = row.root.clone().upcast();
+            widgets::place_after(&list.list, &root, above.as_ref());
+            above = Some(root);
+            rows.push(row);
+        }
+        for gone in before {
+            list.list.remove(&gone.root);
+        }
+        list.rows.replace(rows);
         list.older.set_visible(changes.len() > list.shown.get());
+        if let Some(anchor) = anchor {
+            anchor.settle();
+        }
     }
 
-    fn change_row(
-        self: &Rc<Self>,
-        change: &Change,
-        offered: bool,
-        now: Now,
-        unsaved: &[&str],
-    ) -> gtk::Box {
+    fn change_row(self: &Rc<Self>, change: &Change) -> Row {
         let row = gtk::Box::builder()
             .spacing(8)
             .accessible_role(gtk::AccessibleRole::ListItem)
@@ -196,16 +214,19 @@ impl App {
         }
         text.append(&label(&date_and_time(change.at), "bb-change-time"));
         row.append(&text);
-        if offered {
-            let what = history::restore_text(change, now, unsaved);
-            let restore = widgets::icon_button(Icon::Restore, &what);
-            restore.set_valign(gtk::Align::Start);
-            let app = Rc::clone(self);
-            let (id, field) = (change.change.clone(), change.field.clone());
-            restore.connect_clicked(move |_| app.restore_value(&id, &field));
-            row.append(&restore);
+        let restore = widgets::icon_button(Icon::Restore, "");
+        restore.set_valign(gtk::Align::Start);
+        restore.set_visible(false);
+        let app = Rc::clone(self);
+        let (id, field) = (change.change.clone(), change.field.clone());
+        restore.connect_clicked(move |_| app.restore_value(&id, &field));
+        row.append(&restore);
+        Row {
+            root: row,
+            change: change.clone(),
+            offer: RefCell::new(None),
+            restore,
         }
-        row
     }
 
     fn restore_value(self: &Rc<Self>, change: &str, field: &str) {
@@ -218,14 +239,11 @@ impl App {
         }
         self.clear_error();
         self.panel.settle(Settled::Field(field.to_string()));
-        self.refresh_from_core();
+        self.refresh();
         if let Some(parts) = self.panel.parts() {
             // The new entry is at the top of the list, right below.
             parts.focus_tab();
-            self.window.announce(
-                &parts.content.now().sentence(field),
-                gtk::AccessibleAnnouncementPriority::Medium,
-            );
+            self.announce(&parts.content.borrow().now().sentence(field));
         }
     }
 }
@@ -247,9 +265,8 @@ fn show_all_button(
         open.set(!open.get());
         let whole = open.get().then(|| history::values(&change, true)).flatten();
         line.set_text(whole.as_deref().unwrap_or(&short));
-        if let Some(face) = button.child().and_downcast::<gtk::Label>() {
-            face.set_text(if open.get() { "Show less" } else { "Show all" });
-        }
+        let word = if open.get() { "Show less" } else { "Show all" };
+        widgets::set_button_text(button, word);
         button.update_state(&[accessible::State::Expanded(Some(open.get()))]);
     });
     button

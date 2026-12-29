@@ -1,9 +1,13 @@
 mod assets;
 mod board;
 mod bridge;
+mod closing;
+mod draft;
 mod history;
 mod history_tab;
 mod icons;
+mod live;
+mod notice;
 mod panel;
 mod sidebar;
 mod state;

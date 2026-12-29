@@ -27,6 +27,9 @@
 @define-color danger #FF909E;
 @define-color danger_ground #2B1216;
 @define-color danger_edge #C8485A;
+@define-color warn #F0A33A;
+@define-color warn_ground #241A0B;
+@define-color warn_edge #A8722A;
 
 window, popover, tooltip {
   font-family: "Inter Variable", "Inter", sans-serif;
@@ -171,6 +174,12 @@ button.bb-icon-button.bb-leads { min-height: 25px; }
   background-color: @danger_ground; border: 1px solid @danger_edge; border-radius: 2px; color: @danger;
 }
 .bb-error-word { font-weight: 700; }
+/* A warning: amber, an icon and a word. */
+.bb-notice-word { color: @warn; font-weight: 700; }
+.bb-kept {
+  margin: 12px 12px 0; padding: 6px 6px 6px 12px;
+  background-color: @warn_ground; border: 1px solid @warn_edge; border-radius: 2px;
+}
 .bb-empty { padding: 24px; }
 .bb-empty-title { font-size: 12.75pt; font-weight: 700; }
 .bb-empty-hint { color: @dim; }
@@ -191,6 +200,7 @@ button.bb-new-task:focus-visible { outline-offset: 0; }
 .bb-composer {
   margin: 4px; padding: 10px; background-color: @card; border: 1px solid @edge; border-radius: 2px;
 }
+.bb-composer-note { font-size: 9pt; color: @warn; }
 
 /* Cards. The ring sits in the 4 px around the face. */
 button.bb-card { padding: 4px; border-radius: 2px; }
@@ -215,6 +225,7 @@ button.bb-card:focus-visible { outline-offset: -2px; }
   background-color: @chip; border: 1px solid @chip_edge; border-radius: 2px; color: @chip_ink;
 }
 .bb-chip.bb-overdue { background-color: @danger_ground; border-color: @danger_edge; color: @danger; }
+.bb-chip.bb-unsaved-chip { background-color: @warn_ground; border-color: @warn_edge; color: @warn; }
 .bb-plain-chips .bb-chip { background-color: @ground; border-color: @chip_edge; color: @ink; }
 .bb-dot { min-width: 6px; min-height: 6px; border-radius: 3px; }
 .bb-priority-low { color: #9A9A9A; }
@@ -259,6 +270,22 @@ button.bb-card:focus-visible { outline-offset: -2px; }
 .bb-created { margin-top: 10px; font-size: 8.625pt; color: @dim; }
 .bb-panel-foot { padding: 8px 6px 0; }
 .bb-unsaved { font-size: 9pt; color: @dim; }
+.bb-notice {
+  margin: 4px 6px 8px; padding: 8px 9px;
+  background-color: @warn_ground; border: 1px solid @warn_edge; border-radius: 2px;
+}
+.bb-notice-text { font-size: 9.75pt; }
+.bb-clash { padding-right: 8px; }
+.bb-clash-field { font-size: 9pt; font-weight: 600; }
+.bb-clash-whose { min-width: 3.7em; font-size: 9pt; color: @dim; }
+.bb-clash-value { font-size: 9.75pt; }
+
+/* The question on closing */
+.bb-question { background-color: @popover; }
+.bb-question-content { padding: 16px; min-width: 380px; }
+.bb-question-title { font-size: 12.75pt; font-weight: 700; }
+.bb-question-item { font-weight: 600; }
+.bb-question-detail { font-size: 9.75pt; color: @dim; }
 
 /* History */
 .bb-history { padding: 0 6px 6px; }

@@ -8,8 +8,9 @@ use gtk::{gdk, glib};
 use gtk4 as gtk;
 
 use crate::board::Board;
-use crate::bridge::{Bridge, BridgeError, TaskStatus};
+use crate::bridge::{Bridge, BridgeError, Project, TaskStatus};
 use crate::icons::{self, Icon};
+use crate::live::Watch;
 use crate::panel::Panel;
 use crate::sidebar::Sidebar;
 use crate::state::{BoardState, format_bridge_error, format_project_header, format_version_stamp};
@@ -27,9 +28,13 @@ pub struct App {
     pub sidebar: Sidebar,
     pub board: Board,
     pub panel: Panel,
+    pub watch: Watch,
     page: gtk::Box,
     header: Header,
     error: ErrorBanner,
+    kept: KeptBanner,
+    /// Set while the question about unsaved text is open.
+    pub closing: Cell<bool>,
     empty: gtk::Box,
     narrow: Cell<bool>,
 }
@@ -37,6 +42,8 @@ pub struct App {
 struct Header {
     root: gtk::Box,
     mark: gtk::Box,
+    /// The project that `mark` shows.
+    marked: RefCell<Option<Project>>,
     name: gtk::Label,
     /// What is shown of the project.
     page: gtk::Box,
@@ -117,6 +124,7 @@ impl Header {
         Self {
             root,
             mark,
+            marked: RefCell::default(),
             name,
             page,
             menu,
@@ -155,6 +163,30 @@ impl ErrorBanner {
     }
 }
 
+/// Says that text which was typed into a task has no card any more, and leads to it.
+struct KeptBanner {
+    root: gtk::Box,
+    text: gtk::Label,
+    show: gtk::Button,
+}
+
+impl KeptBanner {
+    fn new() -> Self {
+        let root = hbox(10);
+        root.set_visible(false);
+        root.add_css_class("bb-kept");
+        let icon = icons::icon(Icon::Alert);
+        icon.add_css_class("bb-notice-word");
+        root.append(&icon);
+        let text = widgets::paragraph("", "bb-kept-text");
+        text.set_hexpand(true);
+        root.append(&text);
+        let show = widgets::text_button("Show my text", "bb-secondary");
+        root.append(&show);
+        Self { root, text, show }
+    }
+}
+
 pub fn build_window(
     application: &gtk::Application,
     bridge: Result<Bridge, BridgeError>,
@@ -170,6 +202,7 @@ pub fn build_window(
     window.add_css_class("bb-window");
 
     let app = Rc::new(App {
+        watch: Watch::new(&bridge),
         bridge,
         state: RefCell::new(BoardState::default()),
         window: window.clone(),
@@ -179,6 +212,8 @@ pub fn build_window(
         page: vbox(0),
         header: Header::new(),
         error: ErrorBanner::new(),
+        kept: KeptBanner::new(),
+        closing: Cell::new(false),
         empty: vbox(10),
         narrow: Cell::new(false),
     });
@@ -187,6 +222,7 @@ pub fn build_window(
     app.page.append(&app.header.root);
     app.page.append(&app.board.toolbar);
     app.page.append(&app.error.root);
+    app.page.append(&app.kept.root);
     app.page.append(&app.board.scroll);
     app.page.append(&app.empty);
     app.fill_empty_page();
@@ -202,8 +238,10 @@ pub fn build_window(
     app.connect_board();
     app.connect_keys();
     app.watch_width();
+    app.watch_store();
+    app.ask_before_closing();
 
-    app.refresh_from_core();
+    app.refresh();
     window
 }
 
@@ -211,9 +249,14 @@ impl App {
     fn connect_header(self: &Rc<Self>) {
         let header = &self.header;
         let app = Rc::clone(self);
-        self.error
-            .dismiss
-            .connect_clicked(move |_| app.clear_error());
+        self.error.dismiss.connect_clicked(move |_| {
+            app.watch.dismiss_failure();
+            app.clear_error();
+        });
+        let app = Rc::clone(self);
+        self.kept
+            .show
+            .connect_clicked(move |_| app.show_gone_edits());
         let app = Rc::clone(self);
         header.add_lane.connect_clicked(move |_| {
             app.header.menu_pages.set_visible_child_name("lane");
@@ -229,7 +272,14 @@ impl App {
             .connect_clicked(move |_| app.handle_create_lane());
         if let Some(popover) = header.menu.popover() {
             let pages = header.menu_pages.clone();
-            popover.connect_show(move |_| pages.set_visible_child_name("menu"));
+            let app = Rc::clone(self);
+            popover.connect_show(move |_| {
+                pages.set_visible_child_name("menu");
+                let version = app.state.borrow().data_version;
+                app.header
+                    .data_version
+                    .set_text(&format!("data v{version}"));
+            });
         }
     }
 
@@ -288,6 +338,10 @@ impl App {
 
     pub fn set_error(&self, message: impl Into<String>) {
         let message = message.into();
+        if self.state.borrow().error.as_ref() == Some(&message) {
+            // A screen reader need not say it again.
+            return;
+        }
         self.error.text.set_text(&message);
         self.error.root.set_visible(true);
         self.state.borrow_mut().error = Some(message);
@@ -297,7 +351,18 @@ impl App {
         self.set_error(format_bridge_error(error));
     }
 
+    /// Takes `message` back if it is the one that is shown.
+    pub fn withdraw_error(&self, message: &str) {
+        if self.state.borrow().error.as_deref() == Some(message) {
+            self.clear_error();
+        }
+    }
+
+    /// Clears what the last action said. That the data file can't be used stays until it can.
     pub fn clear_error(&self) {
+        if let Some(standing) = self.watch.standing_failure() {
+            return self.set_error(standing);
+        }
         self.state.borrow_mut().error = None;
         self.error.text.set_text("");
         self.error.root.set_visible(false);
@@ -311,23 +376,9 @@ impl App {
             .ok()
     }
 
-    // Reading and showing
+    // Showing
 
-    pub fn refresh_from_core(self: &Rc<Self>) {
-        if let Some(bridge) = self.bridge_or_error() {
-            let result = self.state.borrow_mut().refresh_from(bridge);
-            if let Err(err) = result {
-                self.show_bridge_error(&err);
-            }
-        }
-        self.render_header();
-        self.render_sidebar();
-        self.render_board();
-        self.render_panel();
-        self.update_project_key_preview();
-    }
-
-    fn render_header(&self) {
+    pub fn render_header(&self) {
         let state = self.state.borrow();
         let header = &self.header;
         let project = state.active_project();
@@ -336,14 +387,14 @@ impl App {
         self.board.toolbar.set_visible(project.is_some());
         self.board.scroll.set_visible(project.is_some());
         self.empty.set_visible(project.is_none());
-        header
-            .data_version
-            .set_text(&format!("data v{}", state.data_version));
         let summary = format_project_header(project);
         header.name.set_tooltip_text(Some(&summary));
-        widgets::clear(&header.mark);
-        if let Some(project) = project {
-            header.mark.append(&widgets::project_mark(project, 20));
+        if header.marked.borrow().as_ref() != project {
+            widgets::clear(&header.mark);
+            if let Some(project) = project {
+                header.mark.append(&widgets::project_mark(project, 20));
+            }
+            header.marked.replace(project.cloned());
         }
         let name = project.map_or("No project", |project| &project.name);
         header.name.set_text(name);
@@ -384,30 +435,68 @@ impl App {
     // Opening things
 
     pub fn open_project(self: &Rc<Self>, id: &str) {
-        {
-            let mut state = self.state.borrow_mut();
-            if state.selected_project_id.as_deref() != Some(id) {
-                state.selected_project_id = Some(id.to_string());
-                state.selected_task_id = None;
-            }
+        if self.state.borrow().selected_project_id.as_deref() != Some(id) {
+            self.leave_task();
+            self.state.borrow_mut().selected_project_id = Some(id.to_string());
         }
         self.clear_error();
-        self.refresh_from_core();
+        self.refresh();
     }
 
     pub fn open_task(self: &Rc<Self>, id: &str) {
-        self.state.borrow_mut().selected_task_id = Some(id.to_string());
         self.clear_error();
-        self.mark_selected_card();
+        if self
+            .panel
+            .parts()
+            .is_some_and(|parts| parts.task_id() == id)
+        {
+            return;
+        }
+        self.leave_task();
+        self.state.borrow_mut().selected_task_id = Some(id.to_string());
         self.render_panel();
+        self.render_board();
     }
 
     pub fn close_task(self: &Rc<Self>) {
-        let closed = self.state.borrow_mut().selected_task_id.take();
-        self.mark_selected_card();
+        let closed = self.panel.parts().map(|parts| parts.task_id());
+        self.leave_task();
         self.render_panel();
+        self.render_board();
         if let Some(id) = closed {
             self.focus_card(&id);
+        }
+    }
+
+    /// The unsaved edits of closed tasks that have no card to open them with.
+    pub fn show_kept_notice(&self) {
+        let edits = self.unsaved_edits();
+        let open = self.panel.parts().map(|parts| parts.task_id());
+        let gone: Vec<String> = edits
+            .iter()
+            .filter(|kept| kept.is_gone() && open.as_deref() != Some(kept.task_id()))
+            .map(|kept| kept.task_name())
+            .collect();
+        self.kept.root.set_visible(!gone.is_empty());
+        let text = match gone.as_slice() {
+            [] => return,
+            [one] => format!("{one} is no longer on the board, but your unsaved text is kept."),
+            more => format!(
+                "{} tasks with unsaved text are no longer on the board. The text is kept.",
+                more.len()
+            ),
+        };
+        self.kept.text.set_text(&text);
+    }
+
+    fn show_gone_edits(self: &Rc<Self>) {
+        let edits = self.unsaved_edits();
+        let open = self.panel.parts().map(|parts| parts.task_id());
+        let next = edits
+            .iter()
+            .find(|kept| kept.is_gone() && open.as_deref() != Some(kept.task_id()));
+        if let Some(kept) = next {
+            self.open_gone_task(kept.task_id());
         }
     }
 
@@ -428,7 +517,7 @@ impl App {
                 header.lane_name.set_text("");
                 header.menu.popdown();
                 self.clear_error();
-                self.refresh_from_core();
+                self.refresh();
             }
             Err(err) => self.show_bridge_error(&err),
         }
