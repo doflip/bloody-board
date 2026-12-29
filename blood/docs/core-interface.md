@@ -62,8 +62,9 @@ declarations are implementation work; the semantics are normative.
 
 A missing entity is `.None` (`Option<T>`), not an empty record or a sentinel id. Fallible core
 operations declare `fails { Error }`. `Error` has a stable `kind` and a human-readable `message`;
-optional `id`/`field` context may be included. Errors must not contain claim keys or other
-secrets.
+optional `id`/`field` context may be included. A checked save refused over competing edits adds
+`conflict { fields, current }`: the wire names of all conflicting fields and the task as stored
+(section 4.3). Errors must not contain claim keys or other secrets.
 
 The bridge error kinds are:
 
@@ -248,12 +249,27 @@ the adapter with `provide`. No operation takes a GTK object or opens a database 
 | --- | --- |
 | Query | `tasks(project_id) -> Vec<Task>` in lane order; `task(id) -> Option<Task>` including archived; `archived_tasks(project_id) -> Vec<Task>` newest archived first. |
 | Create | `create_task(lane_id, title, at_top: bool) -> Task`: allocate the next project number, inherit the lane status, and insert at the requested end of the lane. |
-| Edit | `update_task(task) -> Task` for full editable-record saves; `update_task_from(base, edited) -> Task` applies only fields changed from `base` to the current stored task, preserving unrelated concurrent edits. |
+| Edit | `update_task(task) -> Task` for full editable-record saves; `update_task_from(base, edited) -> Task` applies only fields changed from `base` to the current stored task, preserving unrelated concurrent edits; `update_task_checked(base, edited) -> Task` does the same but refuses to overwrite a competing edit (below). |
 | Move | `move_task(id, lane_id, index) -> Task`: atomically change lane/order and derive status; `set_task_status(id, status)` moves to the first lane with that status or fails if none exists. |
 | Labels | `labels(project_id)`, `create_label`, `update_label`, `delete_label`, and `set_task_labels(task_id, label_ids)`. Deleting a label removes its assignments but retains history. |
 | Modules | `modules(project_id)`, `create_module`, `update_module`, `set_module_archived`, and `delete_module`. Deleting a module leaves tasks unassigned. |
 | Archive | `archive_task(id)` hides rather than deletes, ends any live claim, removes sidebar pins when pins are implemented, and retains history; `restore_task(id)` returns it to its previous lane. |
 | Hard delete | `delete_task(id)` is reserved for explicit OpenBoard parity and is not exposed to agents or the initial Linux UI. Archive is the normal operation. |
+
+`update_task_checked` checks `title`, `notes`, `priority`, `due_date`, `label_ids`, `kind`, and
+`module_id`, comparing expected values inside the writing transaction; there is no task revision.
+A field conflicts when both the caller and the store changed it from `base`, to different values.
+Titles are compared trimmed and label ids as a set, ignoring order and duplicates. If any field
+conflicts, nothing is written and the error is `conflict` with `id`, every conflicting field in the
+order above, and the current task. Validation, not-found, immutable-field, and unsupported-field
+errors take precedence. As with `update_task_from`, a lane move or archive made after `base` was
+read is kept and the edit applies to the moved or archived task.
+
+A lost commit race is rechecked on a fresh snapshot, up to three attempts in all; after that the
+error is `conflict` without field context, and nothing was written. To keep the caller's values
+after a field conflict, send `current` as the new `base`, and as `edited` a copy of `current` with
+all of the caller's own changes applied again (not only the conflicting ones). The retry is checked
+in the same way.
 
 A move into Done stamps `completed_at`; a move out of Done clears it. A task cannot be moved
 between projects. All label/module/lane references are checked in the same transaction as the
@@ -380,6 +396,13 @@ The kind is one of the stable values in section 3.1. Unknown methods and malform
 are `bad_call`; they must not silently fall back to another implementation. Domain records use
 the field names and lowercase enum values above. Optional arguments may be omitted or null where
 the operation documentation permits it.
+
+`update_task_checked` takes the same arguments as `update_task_from` (`base`, `task`). Only its
+field conflict adds members to the error object; every other error has just `kind` and `message`:
+
+```json
+{"error": {"kind": "conflict", "message": "...", "id": "task-1", "fields": ["title"], "current": {"...": "full task record"}}}
+```
 
 The initial GTK method set covers projects, lanes, tasks, labels, modules, history/restoration,
 and `data_version`. Hard deletes, claims, search, links/evidence, cycles/pins/attachments,

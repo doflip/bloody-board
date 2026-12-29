@@ -206,6 +206,23 @@ priv struct WireErrorEnvelope {
     priv error: WireErrorDetail
 }
 
+// Kept separate so that every other error keeps exactly the two members above.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WireConflictDetail {
+    priv kind: str
+    priv message: str
+    priv id: str
+    priv fields: Vec<str>
+    priv current: WireTask
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WireConflictEnvelope {
+    priv error: WireConflictDetail
+}
+
 priv fn project_to_wire(value: Project) -> WireProject {
     WireProject {
         id: value.id.clone(),
@@ -578,6 +595,17 @@ priv fn success_json(encoded: str) -> str {
 }
 
 priv fn error_json(error: Error) -> str {
+    if error.conflict is .Some(conflict) {
+        return std.json.encode(WireConflictEnvelope {
+            error: WireConflictDetail {
+                kind: error_kind_text(error.kind),
+                message: error.message.clone(),
+                id: conflict.current.id.clone(),
+                fields: conflict.fields.clone(),
+                current: task_to_wire(conflict.current),
+            },
+        })
+    }
     std.json.encode(WireErrorEnvelope {
         error: WireErrorDetail {
             kind: error_kind_text(error.kind),
@@ -706,6 +734,11 @@ priv fn dispatch(method: str, args: CallArgs) -> str needs { Storage, std.sys.Cl
             let base = task_arg(args.base, "base")?
             let edited = task_arg(args.task, "task")?
             std.json.encode(task_to_wire(update_task_from(base, edited)?))
+        },
+        "update_task_checked" => {
+            let base = task_arg(args.base, "base")?
+            let edited = task_arg(args.task, "task")?
+            std.json.encode(task_to_wire(update_task_checked(base, edited)?))
         },
         "move_task" => {
             let id = required_text_arg(args.id, "id")?
@@ -934,5 +967,41 @@ test "bridge dispatch uses the real MVP store and preserves preview versions" {
             .Ok(_) => assert false,
         }
         assert parse_call_args("{not json").is_err()
+    }
+}
+
+priv fn bridge_test_failure(method: str, args: str) -> str needs { Storage, std.sys.Clock } fails { Error } {
+    let decoded = parse_call_args(args)?
+    match try dispatch(method, decoded) {
+        .Ok(_) => fail bridge_bad("The call succeeded."),
+        .Err(error) => error_json(error),
+    }
+}
+
+test "bridge checked save adds context to field conflicts only" {
+    provide { Storage.Memory, std.sys.Clock.Fixed } {
+        let project = create_project(NewProject { name: "Website" })?
+        let lane = lanes(project.id)?[1].clone()
+        let base = create_task(lane.id, "Initial", false)?
+        let base_json = std.json.encode(task_to_wire(base))
+        let mine = std.json.encode(task_to_wire(Task { title: "Mine", ..base.clone() }))
+
+        let saved_args: CallArgs = std.json.decode("{\"base\":${base_json},\"task\":${mine}}")?
+        assert dispatch("update_task_checked", saved_args)?.contains("\"title\":\"Mine\"")
+
+        let theirs = update_task(Task { title: "Theirs", ..base.clone() })?
+        let current = std.json.encode(task_to_wire(theirs))
+        let conflict = bridge_test_failure("update_task_checked", "{\"base\":${base_json},\"task\":${mine}}")?
+        let expected = "{\"error\":{\"kind\":\"conflict\",\"message\":\"Task ${base.id} was changed by another writer: title.\",\"id\":\"${base.id}\",\"fields\":[\"title\"],\"current\":${current}}}"
+        assert conflict == expected
+
+        // Every other error keeps exactly kind and message, even when Error carries an id.
+        let blank = std.json.encode(task_to_wire(Task { title: " ", ..base.clone() }))
+        assert bridge_test_failure("update_task_checked", "{\"base\":${base_json},\"task\":${blank}}")? ==
+            "{\"error\":{\"kind\":\"invalid_input\",\"message\":\"Task title cannot be empty.\"}}"
+        assert bridge_test_failure("archive_task", "{\"id\":\"missing\"}")? ==
+            "{\"error\":{\"kind\":\"not_found\",\"message\":\"Task missing was not found.\"}}"
+        assert error_json(bridge_error(.Conflict, "Lost.")) ==
+            "{\"error\":{\"kind\":\"conflict\",\"message\":\"Lost.\"}}"
     }
 }

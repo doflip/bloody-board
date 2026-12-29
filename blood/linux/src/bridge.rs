@@ -200,6 +200,13 @@ pub struct Task {
 pub struct BridgeError {
     pub kind: String,
     pub message: String,
+    // Context of a checked-save field conflict; empty for every other error.
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub fields: Vec<String>,
+    #[serde(default)]
+    pub current: Option<Box<Task>>,
 }
 
 impl BridgeError {
@@ -207,6 +214,9 @@ impl BridgeError {
         Self {
             kind: kind.into(),
             message: message.into(),
+            id: None,
+            fields: Vec::new(),
+            current: None,
         }
     }
 }
@@ -416,6 +426,18 @@ impl Bridge {
             task: &'a Task,
         }
         self.call_typed("update_task_from", Some(&Args { base, task: edited }))
+    }
+
+    /// Like `update_task_from`, but refuses with `kind == "conflict"` and `current` set rather
+    /// than overwriting another writer's edit to the same field.
+    #[cfg_attr(not(test), allow(dead_code))] // The GTK editor switches to this in BB-25/BB-26.
+    pub fn update_task_checked(&self, base: &Task, edited: &Task) -> Result<Task, BridgeError> {
+        #[derive(Serialize)]
+        struct Args<'a> {
+            base: &'a Task,
+            task: &'a Task,
+        }
+        self.call_typed("update_task_checked", Some(&Args { base, task: edited }))
     }
 
     pub fn move_task(&self, id: &str, lane_id: &str, index: u32) -> Result<Task, BridgeError> {
@@ -752,6 +774,47 @@ mod tests {
         assert_eq!(blank_task_err.kind, "invalid_input");
 
         assert_eq!(bridge.data_version().unwrap(), version);
+    }
+
+    #[test]
+    fn update_task_checked_reports_field_conflicts_and_keeps_mine() {
+        let bridge = Bridge::open("").expect("open in-memory core");
+        let project = bridge.create_project("Checked", None).unwrap();
+        let lanes = bridge.lanes(&project.id).unwrap();
+        let base = bridge.create_task(&lanes[1].id, "Initial", false).unwrap();
+
+        let mut theirs = base.clone();
+        theirs.notes = "Theirs".to_string();
+        let theirs = bridge.update_task_checked(&base, &theirs).unwrap();
+        let version = bridge.data_version().unwrap();
+
+        let mut mine = base.clone();
+        mine.title = "Renamed".to_string();
+        mine.notes = "Mine".to_string();
+        let conflict = bridge.update_task_checked(&base, &mine).unwrap_err();
+        assert_eq!(conflict.kind, "conflict", "{conflict}");
+        assert_eq!(conflict.id.as_deref(), Some(base.id.as_str()));
+        assert_eq!(conflict.fields, vec!["notes"]);
+        assert_eq!(conflict.current.as_deref(), Some(&theirs));
+        assert_eq!(bridge.data_version().unwrap(), version);
+
+        // Keep mine: apply the same edits to the reported task.
+        let current = *conflict.current.unwrap();
+        let mut keep_mine = current.clone();
+        keep_mine.title = mine.title.clone();
+        keep_mine.notes = mine.notes.clone();
+        let saved = bridge.update_task_checked(&current, &keep_mine).unwrap();
+        assert_eq!(saved.title, "Renamed");
+        assert_eq!(saved.notes, "Mine");
+
+        // Other errors carry no conflict context.
+        let mut blank = saved.clone();
+        blank.title = " ".to_string();
+        let invalid = bridge.update_task_checked(&saved, &blank).unwrap_err();
+        assert_eq!(invalid.kind, "invalid_input", "{invalid}");
+        assert_eq!(invalid.id, None);
+        assert!(invalid.fields.is_empty());
+        assert_eq!(invalid.current, None);
     }
 
     #[test]

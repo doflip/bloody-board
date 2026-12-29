@@ -58,12 +58,21 @@ pub enum ErrorKind {
     Panic
 }
 
+/// Context of a refused checked save: every field (wire name) edited differently by the caller and
+/// another writer, plus the task as currently stored.
+@derive(Eq, Show)
+pub struct TaskConflict {
+    pub fields: Vec<str>
+    pub current: Task
+}
+
 @derive(Eq, Show)
 pub struct Error {
     pub kind: ErrorKind
     pub message: str
     pub id: Option<str> = .None
     pub field: Option<str> = .None
+    pub conflict: Option<TaskConflict> = .None
 }
 
 @derive(Eq, Show)

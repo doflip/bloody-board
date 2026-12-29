@@ -978,6 +978,60 @@ priv fn update_task_from_snapshot(mut snapshot: Snapshot, base: Task, edited: Ta
     save_task_snapshot(mut snapshot, current, base, edited, true)?
 }
 
+/// Labels are a set: order and repeats carry no meaning, and an adapter may not keep the order.
+priv fn label_set(ids: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in ids {
+        if !out.contains(id) { out.push(id.clone()) }
+    }
+    out.sort()
+    out
+}
+
+/// Both writers changed the field from `base`, and to different values.
+priv fn edits_collide<T: Eq>(base: T, mine: T, stored: T) -> bool {
+    mine != base && stored != base && mine != stored
+}
+
+priv fn update_task_checked_snapshot(mut snapshot: Snapshot, base: Task, edited: Task) -> Task fails { Error } {
+    let current = require_task(snapshot, edited.id)?
+    if base.id != current.id { fail store_invalid("Task identity cannot be changed.") }
+
+    // Compare titles as they would be stored and labels as sets.
+    let base_title = base.title.trim()
+    let title = edited.title.trim()
+    let base_labels = label_set(base.label_ids)
+    let labels = label_set(edited.label_ids)
+    let fields: Vec<str> = []
+    if edits_collide(base_title, title, current.title.trim()) { fields.push("title") }
+    if edits_collide(base.notes, edited.notes, current.notes) { fields.push("notes") }
+    if edits_collide(base.priority, edited.priority, current.priority) { fields.push("priority") }
+    if edits_collide(base.due_date, edited.due_date, current.due_date) { fields.push("due_date") }
+    if edits_collide(base_labels, labels, label_set(current.label_ids)) { fields.push("label_ids") }
+    if edits_collide(base.kind, edited.kind, current.kind) { fields.push("kind") }
+    if edits_collide(base.module_id, edited.module_id, current.module_id) { fields.push("module_id") }
+
+    // An equivalent spelling of the base value is not an edit, so it must keep the stored value.
+    let changes = Task {
+        title: if title == base_title { base.title.clone() } else { edited.title.clone() },
+        label_ids: if labels == base_labels { base.label_ids.clone() } else { edited.label_ids.clone() },
+        ..edited.clone()
+    }
+    // Saving first lets validation errors take precedence. It writes only to the transaction's
+    // private snapshot, which storage_mutate discards if this function then fails.
+    let saved = save_task_snapshot(mut snapshot, current, base, changes, true)?
+    if !fields.is_empty() {
+        let names = std.text.join(fields, ", ")
+        fail Error {
+            kind: .Conflict,
+            message: "Task ${current.id} was changed by another writer: ${names}.",
+            id: Option.Some(current.id.clone()),
+            conflict: Option.Some(TaskConflict { fields, current }),
+        }
+    }
+    saved
+}
+
 priv fn set_task_labels_snapshot(mut snapshot: Snapshot, id: str, label_ids: Vec<str>) -> Task fails { Error } {
     let current = require_task(snapshot, id)?
     let normalized_ids = normalize_task_labels(current.project_id, label_ids, snapshot.labels)?
@@ -1132,6 +1186,26 @@ pub fn update_task(edited: Task) -> Task needs { Storage } fails { Error } {
 
 pub fn update_task_from(base: Task, edited: Task) -> Task needs { Storage } fails { Error } {
     storage_mutate { mut snapshot => try update_task_from_snapshot(mut snapshot, base, edited) }?
+}
+
+priv const CHECKED_SAVE_ATTEMPTS: u32 = 3
+
+/// Like `update_task_from`, but fails with `.Conflict` and `Error.conflict` instead of overwriting
+/// another writer's edit to a field the caller also changed. A lost commit race is checked again
+/// on a fresh snapshot; a `.Conflict` without `Error.conflict` means the attempts ran out.
+pub fn update_task_checked(base: Task, edited: Task) -> Task needs { Storage } fails { Error } {
+    loop (attempt: u32 = 1) {
+        let result = try storage_mutate { mut snapshot => try update_task_checked_snapshot(mut snapshot, base, edited) }
+        match result {
+            .Ok(saved) => return saved,
+            .Err(error) => {
+                if error.kind != .Conflict || error.conflict is .Some || attempt >= CHECKED_SAVE_ATTEMPTS {
+                    fail error
+                }
+                continue(attempt + 1)
+            },
+        }
+    }
 }
 
 pub fn move_task(id: str, lane_id: str, index: u32) -> Task needs { Storage, std.sys.Clock } fails { Error } {

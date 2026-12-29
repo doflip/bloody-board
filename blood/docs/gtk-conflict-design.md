@@ -330,8 +330,9 @@ have run for this design-only task.
 
 1. Should conflict resolution be strictly per field, or may the UX offer a confirmed whole-panel
    **Keep mine** / **Use theirs** action? The design recommends per-field rows with atomic batches.
-2. Does the later core prefer expected field values or an opaque task revision? Expected field values
-   are the lower-schema-change recommendation; the async Blood ABI decision may affect this choice.
+2. **Resolved (BB-32):** expected field values, not an opaque task revision. They need no new
+   persistent task column and unrelated remote edits do not conflict. See `update_task_checked` in
+   `core-interface.md` section 4.3.
 3. Should unsubmitted lane-composer text persist across application restarts? This design preserves it
    across refreshes but does not auto-create a task or choose a new UI-draft persistence format.
 4. What debounce interval and explicit Save shortcut should be used? Existing Ctrl+S behavior should

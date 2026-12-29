@@ -1,0 +1,431 @@
+namespace bloody_board_core
+
+priv const CHECKED_FIELDS: [str; 7] = ["title", "notes", "priority", "due_date", "label_ids", "kind", "module_id"]
+
+priv struct CheckedFixture {
+    task: Task
+    todo: str
+    done: str
+    labels: Vec<str>
+    modules: Vec<str>
+}
+
+priv fn checked_fixture() -> CheckedFixture needs { Storage, std.sys.Clock } fails { Error } {
+    let project = create_project(NewProject { name: "Checked" })?
+    let todo = store_test_lane(project.id, .Todo)?
+    let done = store_test_lane(project.id, .Done)?
+    let first = create_label(project.id, "First", "blue")?
+    let second = create_label(project.id, "Second", "red")?
+    let alpha = create_module(project.id, "Alpha", "")?
+    let beta = create_module(project.id, "Beta", "")?
+    CheckedFixture {
+        task: create_task(todo.id, "Initial", false)?,
+        todo: todo.id.clone(),
+        done: done.id.clone(),
+        labels: [first.id.clone(), second.id.clone()],
+        modules: [alpha.id.clone(), beta.id.clone()],
+    }
+}
+
+/// `task` with one field set to one of two values that differ from a fresh task's and each other.
+priv fn with_field(fixture: CheckedFixture, task: Task, field: str, which: u64) -> Task {
+    let out = task.clone()
+    let first = which == 0
+    if field == "title" { out.title = if first { "Mine" } else { "Theirs" } }
+    if field == "notes" { out.notes = if first { "My notes" } else { "Their notes" } }
+    if field == "priority" { out.priority = if first { Priority.High } else { Priority.Low } }
+    if field == "due_date" { out.due_date = Option.Some(if first { "2027-01-01" } else { "2027-02-02" }) }
+    if field == "label_ids" { out.label_ids = [fixture.labels[which].clone()] }
+    if field == "kind" { out.kind = if first { TaskKind.Bug } else { TaskKind.Feature } }
+    if field == "module_id" { out.module_id = Option.Some(fixture.modules[which].clone()) }
+    out
+}
+
+priv fn stored_task(id: str) -> Task needs { Storage } fails { Error } {
+    require_task(storage_snapshot()?, id)?
+}
+
+/// Asserts a field conflict that wrote nothing, and returns its context.
+priv fn refused_save(base: Task, edited: Task) -> TaskConflict needs { Storage } fails { Error } {
+    let before = storage_snapshot()?
+    match try update_task_checked(base, edited) {
+        .Ok(_) => fail store_error(.Storage, "The checked save did not conflict."),
+        .Err(error) => {
+            assert error.kind == .Conflict
+            assert error.id == Option.Some(base.id.clone())
+            assert storage_snapshot()? == before
+            let .Some(conflict) = error.conflict else {
+                fail store_error(.Storage, "The conflict carried no field context.")
+            }
+            assert conflict.current == require_task(before, base.id)?
+            conflict.clone()
+        },
+    }
+}
+
+priv fn refused_kind(base: Task, edited: Task) -> ErrorKind needs { Storage } fails { Error } {
+    let before = storage_snapshot()?
+    match try update_task_checked(base, edited) {
+        .Ok(_) => fail store_error(.Storage, "The checked save succeeded."),
+        .Err(error) => {
+            assert error.conflict is .None
+            assert storage_snapshot()? == before
+            error.kind
+        },
+    }
+}
+
+test "checked save refuses a same-field edit of every editable field" {
+    for field in CHECKED_FIELDS {
+        provide { Storage.Memory, std.sys.Clock.Fixed } {
+            let fixture = checked_fixture()?
+            let base = fixture.task.clone()
+            let _theirs = update_task(with_field(fixture, base, field, 1))?
+            let conflict = refused_save(base, with_field(fixture, base, field, 0))?
+            assert conflict.fields.len() == 1
+            assert conflict.fields[0] == field
+        }
+    }
+}
+
+test "checked save lists every conflicting field in wire order" {
+    provide { Storage.Memory, std.sys.Clock.Fixed } {
+        let fixture = checked_fixture()?
+        let base = fixture.task.clone()
+        let theirs = base.clone()
+        let mine = base.clone()
+        for field in CHECKED_FIELDS {
+            theirs = with_field(fixture, theirs, field, 1)
+            mine = with_field(fixture, mine, field, 0)
+        }
+        let _ = update_task(theirs)?
+        let conflict = refused_save(base, mine)?
+        assert conflict.fields.len() == CHECKED_FIELDS.len()
+        for i in 0..CHECKED_FIELDS.len() { assert conflict.fields[i] == CHECKED_FIELDS[i] }
+    }
+}
+
+test "checked save writes none of a batch that contains a conflict" {
+    provide { Storage.Memory, std.sys.Clock.Fixed } {
+        let fixture = checked_fixture()?
+        let base = fixture.task.clone()
+        let _ = update_task(Task { title: "Theirs", ..base.clone() })?
+        let version = data_version()?
+        let conflict = refused_save(base, Task { title: "Mine", notes: "Clean edit", ..base.clone() })?
+        assert conflict.fields.len() == 1
+        assert conflict.fields[0] == "title"
+        assert stored_task(base.id)?.notes == ""
+        assert data_version()? == version
+    }
+}
+
+test "checked save merges unrelated edits and accepts convergence" {
+    provide { Storage.Memory, std.sys.Clock.Fixed } {
+        let fixture = checked_fixture()?
+        let base = fixture.task.clone()
+        let theirs = update_task(Task { notes: "Theirs", ..base.clone() })?
+        let merged = update_task_checked(base, Task { title: "Mine", ..base.clone() })?
+        assert merged.title == "Mine"
+        assert merged.notes == theirs.notes
+
+        for field in CHECKED_FIELDS {
+            let start = stored_task(base.id)?
+            let same = with_field(fixture, start, field, 0)
+            let _ = update_task(same)?
+            let version = data_version()?
+            let converged = update_task_checked(start, same)?
+            assert converged == stored_task(base.id)?
+            assert data_version()? == version
+        }
+    }
+}
+
+test "checked save compares titles and labels as stored" {
+    provide { Storage.Memory, std.sys.Clock.Fixed } {
+        let fixture = checked_fixture()?
+        let first = fixture.labels[0].clone()
+        let second = fixture.labels[1].clone()
+        let base = set_task_labels(fixture.task.id, [first.clone()])?
+
+        // Both writers end on the same stored values through different spellings.
+        let _ = update_task(Task { title: "Same", label_ids: [second.clone()], ..base.clone() })?
+        let converged = update_task_checked(base, Task {
+            title: "  Same  ",
+            label_ids: [second.clone(), second.clone()],
+            ..base.clone()
+        })?
+        assert converged.title == "Same"
+        assert converged.label_ids.len() == 1
+
+        // A respelling of the base value is not an edit, so the other writer's value stays.
+        let kept = update_task_checked(base, Task {
+            title: "  Initial  ",
+            label_ids: [first.clone(), first.clone()],
+            notes: "Mine",
+            ..base.clone()
+        })?
+        assert kept.title == "Same"
+        assert kept.label_ids == [second.clone()]
+        assert kept.notes == "Mine"
+    }
+}
+
+test "checked save ignores label order" {
+    provide { Storage.Memory, std.sys.Clock.Fixed } {
+        let fixture = checked_fixture()?
+        let first = fixture.labels[0].clone()
+        let second = fixture.labels[1].clone()
+        let forward: Vec<str> = [first.clone(), second.clone()]
+        let backward: Vec<str> = [second.clone(), first.clone()]
+
+        // Both writers choose the same labels in a different order.
+        let base = fixture.task.clone()
+        let _ = update_task(Task { label_ids: forward.clone(), ..base.clone() })?
+        let same = update_task_checked(base, Task { label_ids: backward.clone(), ..base.clone() })?
+        assert same.label_ids.len() == 2
+
+        // Reordering the base labels is not an edit, so the other writer's labels stay.
+        let start = update_task(Task { label_ids: forward.clone(), ..base.clone() })?
+        let _ = update_task(Task { label_ids: [first.clone()], ..start.clone() })?
+        let kept = update_task_checked(start, Task { label_ids: backward.clone(), ..start.clone() })?
+        assert kept.label_ids == [first.clone()]
+    }
+}
+
+test "checked save clears notes due date and module and detects clearing conflicts" {
+    for field in ["notes", "due_date", "module_id"] {
+        provide { Storage.Memory, std.sys.Clock.Fixed } {
+            let fixture = checked_fixture()?
+            let base = update_task(with_field(fixture, fixture.task, field, 0))?
+            let empty = Task {
+                notes: if field == "notes" { "" } else { base.notes.clone() },
+                due_date: if field == "due_date" { Option.None } else { base.due_date.clone() },
+                module_id: if field == "module_id" { Option.None } else { base.module_id.clone() },
+                ..base.clone()
+            }
+
+            // Clearing against an unrelated edit succeeds.
+            let _ = update_task(Task { title: "Theirs", ..base.clone() })?
+            let cleared = update_task_checked(base, empty)?
+            assert cleared == Task { title: "Theirs", ..empty.clone() }
+
+            // An untouched field stays cleared.
+            let untouched = update_task_checked(base, Task { priority: .High, ..base.clone() })?
+            assert untouched.notes == empty.notes
+            assert untouched.due_date == empty.due_date
+            assert untouched.module_id == empty.module_id
+
+            // Clearing against a change to the same field conflicts, and so does the reverse.
+            let _ = update_task(Task { title: "Theirs", ..base.clone() })?
+            let _ = update_task(with_field(fixture, stored_task(base.id)?, field, 1))?
+            let conflict = refused_save(base, empty)?
+            assert conflict.fields.len() == 1
+            assert conflict.fields[0] == field
+
+            let _ = update_task(Task { title: "Theirs", ..empty.clone() })?
+            let reverse = refused_save(base, with_field(fixture, base, field, 1))?
+            assert reverse.fields.len() == 1
+            assert reverse.fields[0] == field
+        }
+    }
+}
+
+test "keep mine rebases on the reported task and still checks it" {
+    provide { Storage.Memory, std.sys.Clock.Fixed } {
+        let fixture = checked_fixture()?
+        let base = fixture.task.clone()
+        let _ = update_task(Task { title: "Theirs", notes: "Their notes", ..base.clone() })?
+        let first = refused_save(base, Task { title: "Mine", ..base.clone() })?
+
+        let rebased = first.current.clone()
+        let mine = Task { title: "Mine", ..rebased.clone() }
+        let _ = update_task(Task { title: "Third", ..rebased.clone() })?
+        let again = refused_save(rebased, mine)?
+        assert again.fields.len() == 1
+        assert again.current.title == "Third"
+
+        let latest = again.current.clone()
+        let saved = update_task_checked(latest, Task { title: "Mine", ..latest.clone() })?
+        assert saved.title == "Mine"
+        assert saved.notes == "Their notes"
+    }
+}
+
+test "checked save reports rule violations as themselves even beside a concurrent edit" {
+    provide { Storage.Memory, std.sys.Clock.Fixed } {
+        let fixture = checked_fixture()?
+        let base = fixture.task.clone()
+        let theirs = base.clone()
+        for field in CHECKED_FIELDS { theirs = with_field(fixture, theirs, field, 1) }
+        let _ = update_task(theirs)?
+
+        assert refused_kind(base, Task { title: "   ", ..base.clone() })? == .InvalidInput
+        assert refused_kind(base, Task { due_date: Option.Some("2027-02-30"), ..base.clone() })? == .InvalidInput
+        assert refused_kind(base, Task { label_ids: ["missing"], ..base.clone() })? == .InvalidInput
+        assert refused_kind(base, Task { module_id: Option.Some("missing"), ..base.clone() })? == .NotFound
+        assert refused_kind(base, Task { lane_id: fixture.done.clone(), ..base.clone() })? == .InvalidInput
+        assert refused_kind(base, Task { agent: "other", ..base.clone() })? == .Unsupported
+        assert refused_kind(Task { id: "other", ..base.clone() }, base)? == .InvalidInput
+        assert refused_kind(base, Task { id: "missing", ..base.clone() })? == .NotFound
+    }
+}
+
+test "checked save keeps a concurrent move and archive like update_task_from" {
+    provide { Storage.Memory, std.sys.Clock.Fixed } {
+        let fixture = checked_fixture()?
+        let base = fixture.task.clone()
+        let _ = move_task(base.id, fixture.done, 0)?
+        let archived = archive_task(base.id)?
+        let mine = Task { title: "Mine", ..base.clone() }
+        let saved = update_task_checked(base, mine)?
+        assert saved == Task { title: "Mine", ..archived.clone() }
+        assert update_task_from(base, mine)? == saved
+    }
+}
+
+test "update_task_from still overwrites a concurrent same-field edit" {
+    provide { Storage.Memory, std.sys.Clock.Fixed } {
+        let fixture = checked_fixture()?
+        let base = fixture.task.clone()
+        let _ = update_task(Task { title: "Theirs", ..base.clone() })?
+        assert update_task_from(base, Task { title: "Mine", ..base.clone() })?.title == "Mine"
+    }
+}
+
+/// Drives a competing writer into the window between a transaction's begin and its commit.
+priv struct Race {
+    task_id: str
+    field: str
+    rivals: u64
+    attempts: u64 = 0
+}
+
+priv layer Storage.Racing(race: std.sync.Shared<std.sync.Mutex<Race>>): Storage needs { Storage } {
+    fn open(location: str) -> StorageHandle fails { Error } { Storage.open(location)? }
+
+    fn read(handle: StorageHandle) -> Snapshot fails { Error } { Storage.read(handle)? }
+
+    fn begin(handle: StorageHandle) -> StorageTransaction fails { Error } {
+        let transaction = Storage.begin(handle)?
+        let (task_id, field, number, compete) = race.with_mutex { mut current =>
+            current.attempts += 1
+            let compete = current.attempts <= current.rivals
+            (current.task_id.clone(), current.field.clone(), current.attempts, compete)
+        }
+        if compete {
+            let rival = Storage.begin(handle)?
+            for item in mut rival.snapshot.tasks {
+                if item.id == task_id {
+                    if field == "title" { item.title = "Rival ${number}" }
+                    if field == "notes" { item.notes = "Rival ${number}" }
+                }
+            }
+            let _ = Storage.commit(move rival)?
+        }
+        transaction
+    }
+
+    fn commit(move transaction: StorageTransaction) -> u64 fails { Error } {
+        Storage.commit(move transaction)?
+    }
+
+    fn rollback(move transaction: StorageTransaction) { Storage.rollback(move transaction) }
+
+    fn data_version(handle: StorageHandle) -> u64 fails { Error } { Storage.data_version(handle)? }
+
+    fn close(move handle: StorageHandle) { Storage.close(move handle) }
+}
+
+priv struct Raced {
+    result: Result<Task, Error>
+    attempts: u64
+}
+
+/// Saves `edited` while `rivals` consecutive transactions each lose to a write of `field`.
+priv fn raced_save(base: Task, edited: Task, field: str, rivals: u64, checked: bool) -> Raced needs { Storage } {
+    let race: std.sync.Shared<std.sync.Mutex<Race>> = std.sync.Shared.new_mutex(Race {
+        task_id: base.id.clone(),
+        field: field.clone(),
+        rivals,
+    })
+    let result = provide { Storage.Racing(race) } {
+        if checked { try update_task_checked(base, edited) } else { try update_task_from(base, edited) }
+    }
+    let attempts = race.with_mutex { mut current => current.attempts }
+    std.sync.Shared.release_mutex<Race>(move race)
+    Raced { result, attempts }
+}
+
+test "a lost commit race is retried and unrelated writes are merged" {
+    for rivals in [1u64, 2] {
+        provide { Storage.Memory, std.sys.Clock.Fixed } {
+            let base = checked_fixture()?.task
+            let raced = raced_save(base, Task { title: "Mine", ..base.clone() }, "notes", rivals, true)
+            assert raced.attempts == rivals + 1
+            let saved = raced.result?
+            assert saved.title == "Mine"
+            assert saved.notes == "Rival ${rivals}"
+            assert stored_task(base.id)? == saved
+        }
+    }
+}
+
+test "a lost commit race against the same field becomes a field conflict" {
+    provide { Storage.Memory, std.sys.Clock.Fixed } {
+        let base = checked_fixture()?.task
+        let version = data_version()?
+        let raced = raced_save(base, Task { title: "Mine", notes: "Clean edit", ..base.clone() }, "title", 1, true)
+        assert raced.attempts == 2
+        match raced.result {
+            .Ok(_) => assert false,
+            .Err(error) => {
+                assert error.kind == .Conflict
+                let .Some(conflict) = error.conflict else { fail store_error(.Storage, "No field context.") }
+                assert conflict.fields.len() == 1
+                assert conflict.fields[0] == "title"
+                assert conflict.current.title == "Rival 1"
+            },
+        }
+        assert stored_task(base.id)?.notes == ""
+        assert data_version()? == version + 1
+    }
+}
+
+test "checked save gives up after a fixed number of lost races without field context" {
+    provide { Storage.Memory, std.sys.Clock.Fixed } {
+        let base = checked_fixture()?.task
+        let version = data_version()?
+        let raced = raced_save(base, Task { title: "Mine", ..base.clone() }, "notes", 100, true)
+        assert raced.attempts == 3
+        match raced.result {
+            .Ok(_) => assert false,
+            .Err(error) => {
+                assert error.kind == .Conflict
+                assert error.conflict is .None
+                assert error.id is .None
+            },
+        }
+        assert stored_task(base.id)?.title == "Initial"
+        assert data_version()? == version + 3
+    }
+}
+
+test "only the checked save retries and it never retries a field conflict" {
+    provide { Storage.Memory, std.sys.Clock.Fixed } {
+        let base = checked_fixture()?.task
+        let unchecked = raced_save(base, Task { title: "Mine", ..base.clone() }, "notes", 1, false)
+        assert unchecked.attempts == 1
+        match unchecked.result {
+            .Ok(_) => assert false,
+            .Err(error) => assert error.kind == .Conflict,
+        }
+
+        let _ = update_task(Task { title: "Theirs", ..base.clone() })?
+        let refused = raced_save(base, Task { title: "Mine", ..base.clone() }, "notes", 0, true)
+        assert refused.attempts == 1
+        match refused.result {
+            .Ok(_) => assert false,
+            .Err(error) => assert error.conflict is .Some,
+        }
+    }
+}
