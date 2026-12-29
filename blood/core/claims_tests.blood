@@ -341,12 +341,12 @@ test "claims of other programs and of two at once" {
     }
 }
 
-priv fn bridge_answer(method: str, id: str, more: str) -> str needs { Storage, std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn bridge_answer(method: str, id: str, more: str) -> str needs { Storage, std.sys.Clock, std.sys.Random, Git } fails { Error } {
     dispatch(method, parse_call_args("{\"id\":\"${id}\"${more}}")?)?
 }
 
 test "the bridge takes claims as OpenBoard's does and answers without the key" {
-    provide { Storage.Memory, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { Storage.Memory, std.sys.Clock.Fixed, std.sys.Random.Fixed, Git.Absent } {
         let id = claims_fixture()?.task.id
         let made = bridge_answer("claim_task", id, ",\"agent\":\"Claude\",\"claim\":\"my-key\",\"force\":null")?
         assert made == std.json.encode(task_to_wire(stored_task(id)?)) && !made.contains("claim") && !made.contains("my-key")

@@ -126,6 +126,14 @@ pub fn sign() -> gtk::Label {
     sign
 }
 
+/// Why what a form holds was refused. It is only there while there is something to say.
+pub fn problem() -> gtk::Label {
+    let problem = paragraph("", "bb-problem");
+    problem.set_max_width_chars(34);
+    problem.set_visible(false);
+    problem
+}
+
 /// Text that wraps to the width of the panel and never asks for more.
 pub fn wrapped(text: &str, class: &str) -> gtk::Label {
     let text = paragraph(text, class);
@@ -214,6 +222,19 @@ pub fn popover_button(
 
 pub fn primary_popover_button(text: &str, content: &impl IsA<gtk::Widget>) -> gtk::MenuButton {
     popover_button(&button_face(text), "bb-primary", content)
+}
+
+/// An item of a menu in a popover.
+pub fn menu_item(icon: Option<Icon>, text: &str) -> gtk::Button {
+    let item = gtk::Button::new();
+    item.add_css_class("bb-menu-item");
+    let row = hbox(10);
+    if let Some(icon) = icon {
+        row.append(&icons::icon(icon));
+    }
+    row.append(&label(text, "bb-option"));
+    item.set_child(Some(&row));
+    item
 }
 
 /// The box of a form in a popover, with its heading.

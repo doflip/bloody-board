@@ -12,6 +12,7 @@ use crate::agent::{AgentRow, agent_name};
 use crate::bridge::{
     Bridge, BridgeError, Change, Label, Lane, Module, Priority, Project, Task, TaskKind,
 };
+use crate::commits::CommitRows;
 use crate::draft::{self, Draft, Edit, Field, Gone, NotSaved, Settled, list_fields};
 use crate::history::{self, Now};
 use crate::history_tab::{HistoryList, date_and_time};
@@ -70,6 +71,8 @@ pub enum What {
     Unlink(String),
     /// Hands the task back from this agent.
     Release(String),
+    /// Links this commit, or none if it is empty.
+    Commit(String),
 }
 
 struct Save {
@@ -143,6 +146,7 @@ pub struct Parts {
     pub history: HistoryList,
     pub links: LinksPage,
     pub blockers: Blockers,
+    pub commit: CommitRows,
     pub agent: AgentRow,
     notice: Notice,
     head: Head,
@@ -202,6 +206,8 @@ pub struct Content {
     lanes: Vec<Lane>,
     labels: Vec<Label>,
     modules: Vec<Module>,
+    /// The project's Git repository on this computer, if it has one.
+    pub repository: String,
 }
 
 impl Content {
@@ -212,6 +218,7 @@ impl Content {
             lanes: state.lanes.clone(),
             labels: state.labels.clone(),
             modules: state.modules.clone(),
+            repository: state.repository.clone(),
         };
         // Not shown here, and it changes whenever a card is added or moved above this one.
         content.project.sort_order = 0;
@@ -407,6 +414,7 @@ impl Parts {
         head.labels.show(label_chips(task, &content.labels));
         head.module
             .show(module_chip(task, &content.modules).into_iter().collect());
+        self.commit.show(task);
         self.show_agent(task);
         let claim = match task.agent_session.holds() {
             true => format!(" This ends the claim of {}.", agent_name(task)),
@@ -729,7 +737,8 @@ impl App {
                 module_chip(task, &content.modules),
             );
             let agent = (task.agent.clone(), task.agent_session);
-            (content.project.clone(), chips, agent)
+            let commit = (task.commit_id.clone(), task.commit_date.clone());
+            (content.project.clone(), chips, agent, commit)
         };
         let same_head = head(&parts.content.borrow()) == head(&content);
         parts.fill(edit, &content.lanes);
@@ -912,6 +921,9 @@ impl App {
         rows.append(&property(Icon::Calendar, "Due date", &due_box));
         let module = ChipRow::new(Icon::Cube, "Module");
         rows.append(&module.row);
+        let commit = CommitRows::new();
+        rows.append(&commit.commit);
+        rows.append(&commit.committed);
         let agent = AgentRow::new();
         rows.append(&agent.root);
 
@@ -1017,6 +1029,7 @@ impl App {
             history,
             links,
             blockers,
+            commit,
             agent,
             notice,
             head: Head {
@@ -1047,6 +1060,7 @@ impl App {
         parts.fill(edit, &parts.content.borrow().lanes);
         parts.show_content();
         parts.show_claim_end();
+        self.connect_commit(&parts);
         self.connect_agent(&parts);
         self.connect_history(&parts);
         self.connect_links(&parts);
@@ -1569,6 +1583,10 @@ impl App {
         let item = format!("Restore {}", history::field_name(&field));
         let item = (request.name.clone(), item);
         let underway = self.underway(Some(item), SignAt::Task(request.task_id.clone()));
+        let underway = match field.as_str() {
+            "commit ID" => underway.asking_git(),
+            _ => underway,
+        };
         let app = Rc::clone(self);
         glib::spawn_future_local(async move {
             let id = request.task_id.clone();

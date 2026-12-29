@@ -720,6 +720,7 @@ priv fn load_state(mut db: bsqlite.Database, path: str) -> StoredState needs { s
     load_groups(mut db, path, mut snapshot)?
     load_tasks(mut db, path, mut snapshot)?
     load_links(mut db, path, mut snapshot)?
+    load_repositories(mut db, path, mut snapshot)?
     // Another program may have added rows whose ids or numbers our counters have not reached.
     advance_id_counters(mut snapshot)
     StoredState { snapshot, commit_tokens }
@@ -869,6 +870,13 @@ priv fn load_links(mut db: bsqlite.Database, path: str, mut snapshot: Snapshot) 
     }
 }
 
+priv fn load_repositories(mut db: bsqlite.Database, path: str, mut snapshot: Snapshot) needs { std.sys.Fs } fails { FileFault } {
+    let rows = query_rows(mut db, path, "SELECT project_id, path FROM project_repository ORDER BY project_id")?
+    for i in 0..rows.len() {
+        snapshot.repositories.push(ProjectRepository { project_id: cell_text(rows, path, i, 0)?, path: cell_text(rows, path, i, 1)? })
+    }
+}
+
 // ---- writing ----------------------------------------------------------------------------------
 
 /// The SQL for one table. `?1` is the id in every statement, and the parameters of `insert` and
@@ -913,6 +921,12 @@ priv const TASK_SQL: TableSql = TableSql {
     insert: "INSERT INTO task (id, project_id, lane_id, number, title, notes, status, priority, due_date, sort_order, created_at, completed_at, kind, cycle_id, module_id, archived_at, agent, agent_session, commit_id, commit_date) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
     update: "UPDATE task SET project_id = ?2, lane_id = ?3, number = ?4, title = ?5, notes = ?6, status = ?7, priority = ?8, due_date = ?9, sort_order = ?10, created_at = ?11, completed_at = ?12, kind = ?13, cycle_id = ?14, module_id = ?15, archived_at = ?16, agent = ?17, agent_session = ?18, commit_id = ?19, commit_date = ?20 WHERE id = ?1",
     delete: "DELETE FROM task WHERE id = ?1",
+}
+
+priv const REPOSITORY_SQL: TableSql = TableSql {
+    insert: "INSERT INTO project_repository (project_id, path) VALUES (?1, ?2)",
+    update: "UPDATE project_repository SET path = ?2 WHERE project_id = ?1",
+    delete: "DELETE FROM project_repository WHERE project_id = ?1",
 }
 
 priv const LINK_SQL: TableSql = TableSql {
@@ -1144,6 +1158,8 @@ priv fn write_difference(mut db: bsqlite.Database, path: str, base: Snapshot, ne
     count += write_claim_keys(mut db, path, base, next)?
     count += write_task_labels(mut db, path, base.tasks, next.tasks)?
     count += write_changed(mut db, path, LINK_SQL, base.links, next.links, { r => r.id.clone() }, { r => link_values(r) })?
+    count += write_changed(mut db, path, REPOSITORY_SQL, base.repositories, next.repositories, { r => r.project_id.clone() }, { r => [text_value(r.project_id), text_value(r.path)] })?
+    count += delete_missing(mut db, path, REPOSITORY_SQL, base.repositories, next.repositories, { r => r.project_id.clone() })?
     count += delete_missing(mut db, path, LINK_SQL, base.links, next.links, { r => r.id.clone() })?
     count += delete_missing(mut db, path, TASK_SQL, base.tasks, next.tasks, { r => r.id.clone() })?
     count += delete_missing(mut db, path, LANE_SQL, base.lanes, next.lanes, { r => r.id.clone() })?

@@ -214,7 +214,7 @@ priv fn deleted_link_entry(stamp: HistoryStamp, link: ItemLink, project_id: str)
 }
 
 /// The entries for one task, in the order OpenBoard writes them. Core has no operation yet that
-/// changes a task's commit or cycle.
+/// changes a task's cycle.
 priv fn task_edits(mut out: Vec<HistoryStep>, before: Snapshot, after: Snapshot, old: Task, new: Task, stamp: HistoryStamp) {
     if old.title != new.title { out.push(HistoryStep.AddText(task_entry(stamp, new, "title", old.title, new.title))) }
     if old.notes != new.notes { out.push(HistoryStep.AddText(task_entry(stamp, new, "notes", old.notes, new.notes))) }
@@ -226,6 +226,12 @@ priv fn task_edits(mut out: Vec<HistoryStep>, before: Snapshot, after: Snapshot,
     }
     if old.due_date != new.due_date {
         out.push(HistoryStep.Add(task_entry(stamp, new, "due date", old.due_date ?? "", new.due_date ?? "")))
+    }
+    if old.commit_id != new.commit_id {
+        out.push(HistoryStep.Add(task_entry(stamp, new, "commit ID", old.commit_id ?? "", new.commit_id ?? "")))
+    }
+    if old.commit_date != new.commit_date {
+        out.push(HistoryStep.Add(task_entry(stamp, new, "commit date", old.commit_date ?? "", new.commit_date ?? "")))
     }
     // A deleted module or label leaves its tasks without an entry of their own; its own entry says it.
     let old_module: Option<Module> = if old.module_id is .Some(id) { find_module(after.modules, id) } else { Option.None }
@@ -518,23 +524,25 @@ priv fn history_json(snapshot: Snapshot, entries: Vec<HistoryEntry>) -> std.json
 
 /// Makes the value that `entry` set the value again, through the same functions as any other edit.
 /// This is the only place that knows what can be restored: `can_restore` runs it on a copy.
-priv fn restore_entry(mut snapshot: Snapshot, entry: HistoryEntry, at: i64) -> () fails { Error } {
+/// `found` is for a commit; see `edited_commit`.
+priv fn restore_entry(mut snapshot: Snapshot, entry: HistoryEntry, at: i64, found: Option<FoundCommit>) -> () fails { Error } {
     match entry.log {
-        .Task => restore_task_entry(mut snapshot, entry, at)?,
+        .Task => restore_task_entry(mut snapshot, entry, at, found)?,
         .Item => restore_item_entry(mut snapshot, entry, at)?,
     }
 }
 
+/// A list doesn't ask Git for every commit in it: with a repository to look in, one can be restored.
 priv fn can_restore(context: Snapshot, entry: HistoryEntry) -> bool {
     let trial = context.clone()
-    (try restore_entry(mut trial, entry, entry.at)).is_ok()
+    match try restore_entry(mut trial, entry, entry.at, Option.None) { .Ok(_) => true, .Err(error) => error.lookup is .Some }
 }
 
 /// The entry the other way round, so that restoring it brings back the value it replaced. Only for a
 /// task's own values, and not for a change from elsewhere that never took effect.
 priv fn undo_of(entry: HistoryEntry) -> HistoryEntry fails { Error } {
     let has_value = match entry.field {
-        "title" | "notes" | "type" | "priority" | "due date" | "module" | "labels" | "status" => entry.log == .Task,
+        "title" | "notes" | "type" | "priority" | "due date" | "commit ID" | "module" | "labels" | "status" => entry.log == .Task,
         _ => false,
     }
     if !has_value || entry.outcome == "older" || entry.outcome == "refused" {
@@ -572,6 +580,7 @@ priv fn restore_context(snapshot: Snapshot, project_id: str, task_id: str) -> Sn
         modules: modules_from_snapshot(snapshot, project_id),
         cycles: snapshot.cycles.clone(),
         tasks,
+        repositories: snapshot.repositories.clone(),
         ..Snapshot.empty()
     }
 }
@@ -592,25 +601,29 @@ priv fn raw_text(entry: HistoryEntry) -> Option<str> {
 
 priv fn gone_error(item: str) -> Error { store_invalid("That ${item} isn't here any more.") }
 
-priv fn restore_task_entry(mut snapshot: Snapshot, entry: HistoryEntry, at: i64) -> () fails { Error } {
+priv fn restore_task_entry(mut snapshot: Snapshot, entry: HistoryEntry, at: i64, found: Option<FoundCommit>) -> () fails { Error } {
     let task = require_task(snapshot, entry.item_id)?
     let text = raw_text(entry) ?? entry.new_value.clone()
     match entry.field {
-        "title" => { let _ = update_task_snapshot(mut snapshot, Task { title: text, ..task.clone() })? },
-        "notes" => { let _ = update_task_snapshot(mut snapshot, Task { notes: text, ..task.clone() })? },
+        "title" => { let _ = update_task_snapshot(mut snapshot, Task { title: text, ..task.clone() }, Option.None)? },
+        "notes" => { let _ = update_task_snapshot(mut snapshot, Task { notes: text, ..task.clone() }, Option.None)? },
         "due date" => {
             let due_date: Option<str> = if text.is_empty() { Option.None } else { Option.Some(text) }
-            let _ = update_task_snapshot(mut snapshot, Task { due_date, ..task.clone() })?
+            let _ = update_task_snapshot(mut snapshot, Task { due_date, ..task.clone() }, Option.None)?
         },
-        "type" => { let _ = update_task_snapshot(mut snapshot, Task { kind: restored_kind(entry)?, ..task.clone() })? },
+        "commit ID" => {
+            let commit_id: Option<str> = if text.is_empty() { Option.None } else { Option.Some(text) }
+            let _ = update_task_snapshot(mut snapshot, Task { commit_id, ..task.clone() }, found)?
+        },
+        "type" => { let _ = update_task_snapshot(mut snapshot, Task { kind: restored_kind(entry)?, ..task.clone() }, Option.None)? },
         "priority" => {
-            let _ = update_task_snapshot(mut snapshot, Task { priority: restored_priority(entry)?, ..task.clone() })?
+            let _ = update_task_snapshot(mut snapshot, Task { priority: restored_priority(entry)?, ..task.clone() }, Option.None)?
         },
         "module" => {
             let here: Vec<(str, str)> = []
             for item in modules_from_snapshot(snapshot, task.project_id) { here.push((item.id.clone(), item.name.clone())) }
             let module_id = restored_id(entry, "module", here)?
-            let _ = update_task_snapshot(mut snapshot, Task { module_id, ..task.clone() })?
+            let _ = update_task_snapshot(mut snapshot, Task { module_id, ..task.clone() }, Option.None)?
         },
         "status" => {
             let here: Vec<(str, str)> = []
@@ -626,7 +639,6 @@ priv fn restore_task_entry(mut snapshot: Snapshot, entry: HistoryEntry, at: i64)
         // Another device deleted the task; OpenBoard keeps it here, archived.
         "restored" | "deleted" => { let _ = restore_task_snapshot(mut snapshot, task.id)? },
         "cycle" => fail store_unsupported("Cycles"),
-        "commit ID" => fail store_unsupported("Commit links"),
         _ => fail store_invalid("A '${entry.field}' entry has nothing to restore."),
     }
 }
@@ -895,22 +907,26 @@ pub fn project_history(project_id: str) -> Vec<HistoryChange> needs { Storage } 
 
 /// Brings back the value a history entry set, or the item whose deletion it records. This is a new
 /// edit with its own entry; the old entry stays.
-pub fn restore_change(change: str) -> () needs { Storage, std.sys.Clock } fails { Error } {
+pub fn restore_change(change: str) -> () needs { Storage, std.sys.Clock, Git } fails { Error } {
     apply_stored(change, false)?
 }
 
 /// Brings back the value that a task's history entry replaced, whatever happened since. Like
 /// `restore_change`, it is a new edit.
-pub fn undo_change(change: str) -> () needs { Storage, std.sys.Clock } fails { Error } {
+pub fn undo_change(change: str) -> () needs { Storage, std.sys.Clock, Git } fails { Error } {
     apply_stored(change, true)?
 }
 
-priv fn apply_stored(change: str, undo: bool) -> () needs { Storage, std.sys.Clock } fails { Error } {
+priv fn apply_stored(change: str, undo: bool) -> () needs { Storage, std.sys.Clock, Git } fails { Error } {
+    with_commits { found => try apply_stored_with(change, undo, found) }?
+}
+
+priv fn apply_stored_with(change: str, undo: bool, found: Option<FoundCommit>) -> () needs { Storage, std.sys.Clock } fails { Error } {
     let (log, seq) = parse_change(change)?
     let at = std.time.wall_ns() / 1000000
     storage_transact { mut transaction =>
         let before = transaction.snapshot.clone()
-        let result = try restore_stored(mut transaction, change, log, seq, undo, at)
+        let result = try restore_stored(mut transaction, change, log, seq, undo, at, found)
         if result is .Ok(_) {
             // Not `record_edits`: a restored text is no typing, and merging it could remove an entry.
             for step in edit_history(before, transaction.snapshot, HistoryStamp { actor: transaction.actor.clone(), at }) {
@@ -921,10 +937,10 @@ priv fn apply_stored(change: str, undo: bool) -> () needs { Storage, std.sys.Clo
     }?
 }
 
-priv fn restore_stored(mut transaction: StorageTransaction, change: str, log: HistoryLog, seq: i64, undo: bool, at: i64) -> ()
+priv fn restore_stored(mut transaction: StorageTransaction, change: str, log: HistoryLog, seq: i64, undo: bool, at: i64, found: Option<FoundCommit>) -> ()
     needs { Storage } fails { Error } {
     let entries = Storage.history(transaction.handle, HistoryQuery.One(log, seq))?.entries
     if entries.is_empty() { fail store_not_found("History entry", change) }
     let entry = if undo { undo_of(entries[0])? } else { entries[0].clone() }
-    restore_entry(mut transaction.snapshot, entry, at)?
+    restore_entry(mut transaction.snapshot, entry, at, found)?
 }

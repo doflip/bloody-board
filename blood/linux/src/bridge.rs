@@ -610,6 +610,25 @@ impl Bridge {
         self.call_typed("delete_item_link", Some(&Args { id }))
     }
 
+    /// The project's Git repository on this computer. Empty without one.
+    pub fn project_repository(&self, project_id: &str) -> Result<String, BridgeError> {
+        #[derive(Serialize)]
+        struct Args<'a> {
+            project_id: &'a str,
+        }
+        self.call_typed("project_repository", Some(&Args { project_id }))
+    }
+
+    /// Links the project to the working tree that `path` is in, or to none if it is empty.
+    pub fn set_project_repository(&self, project_id: &str, path: &str) -> Result<(), BridgeError> {
+        #[derive(Serialize)]
+        struct Args<'a> {
+            project_id: &'a str,
+            path: &'a str,
+        }
+        self.call_typed("set_project_repository", Some(&Args { project_id, path }))
+    }
+
     /// The open tasks of a project that an open task blocks.
     pub fn blocked_task_ids(&self, project_id: &str) -> Result<Vec<String>, BridgeError> {
         #[derive(Serialize)]

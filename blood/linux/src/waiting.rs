@@ -14,8 +14,9 @@ use crate::ui::App;
 
 /// Most answers come sooner, and then nothing is shown.
 pub const NOTICEABLE: Duration = Duration::from_millis(300);
-/// By then only a lock can be the reason.
+/// By then only a lock can be the reason, or Git.
 const LONG: Duration = Duration::from_millis(1500);
+const LOCKED: &str = "Another program is using the data file.";
 
 /// Says what the app waits for, until it is dropped.
 pub struct Waiting {
@@ -26,6 +27,15 @@ pub struct Waiting {
 impl Waiting {
     /// `say` gets the words to show, and nothing at the end.
     pub fn new(doing: &str, say: impl Fn(&str) + 'static) -> Self {
+        Self::because(doing, || LOCKED, say)
+    }
+
+    /// `why` is asked for the reason once it takes long.
+    pub fn because(
+        doing: &str,
+        why: impl Fn() -> &'static str + 'static,
+        say: impl Fn(&str) + 'static,
+    ) -> Self {
         let timer = Rc::new(Cell::new(None));
         let say: Rc<dyn Fn(&str)> = Rc::new(say);
         let (words, next, tell) = (format!("{doing}…"), Rc::clone(&timer), Rc::clone(&say));
@@ -34,7 +44,7 @@ impl Waiting {
             let fired = Rc::clone(&next);
             let second = glib::timeout_add_local_once(LONG - NOTICEABLE, move || {
                 fired.take();
-                tell(&format!("{words} Another program is using the data file."));
+                tell(&format!("{words} {}", why()));
             });
             next.set(Some(second));
         });
@@ -67,6 +77,7 @@ struct Change {
     item: Option<(String, String)>,
     place: SignAt,
     sign: RefCell<String>,
+    asks_git: Cell<bool>,
 }
 
 /// The changes that are not over yet.
@@ -83,6 +94,12 @@ pub struct Underway {
 }
 
 impl Underway {
+    /// Says that the core has to ask Git for this one. All changes after it wait for that too.
+    pub fn asking_git(self) -> Self {
+        self.change.asks_git.set(true);
+        self
+    }
+
     /// Has the core write something and returns its answer. If that takes long, the window says so.
     /// An error that was shown before gives way to that, or to the success.
     pub async fn write<T, E, J>(&self, doing: &str, job: J) -> Result<T, E>
@@ -109,7 +126,8 @@ impl Underway {
                 app.show_signs();
             }
         };
-        let waiting = Waiting::new(doing, say);
+        let app = Rc::clone(&self.app);
+        let waiting = Waiting::because(doing, move || app.why_changes_wait(), say);
         let answer = self.app.core.write(job).await;
         drop(waiting);
         if answer.is_ok() {
@@ -137,11 +155,25 @@ impl App {
             item,
             place,
             sign: RefCell::default(),
+            asks_git: Cell::new(false),
         });
         self.changes.list.borrow_mut().push(Rc::clone(&change));
         Underway {
             app: Rc::clone(self),
             change,
+        }
+    }
+
+    pub fn why_changes_wait(&self) -> &'static str {
+        match self
+            .changes
+            .list
+            .borrow()
+            .iter()
+            .any(|it| it.asks_git.get())
+        {
+            true => "Git or another program is still busy.",
+            false => LOCKED,
         }
     }
 
@@ -167,6 +199,16 @@ impl App {
             self.changes.waiting.borrow_mut().push(over);
             let _ = wait.await;
         }
+    }
+
+    /// Moves the sign of a form in this popover to the header when the popover closes.
+    pub fn show_signs_after(self: &Rc<Self>, popover: &gtk::Popover) {
+        let app = Rc::downgrade(self);
+        popover.connect_closed(move |_| {
+            if let Some(app) = app.upgrade() {
+                glib::idle_add_local_once(move || app.show_signs());
+            }
+        });
     }
 
     /// Shows each sign in its place, or in the header if its place can't be seen.

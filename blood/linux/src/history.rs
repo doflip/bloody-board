@@ -4,13 +4,22 @@ use std::borrow::Cow;
 
 use crate::agent::agent_name;
 use crate::bridge::{Change, Label, Lane, Module, Priority, Task, TaskStatus};
+use crate::commits::commit_time;
 use crate::links;
-use crate::state::short_date;
+use crate::state::{short_commit, short_date};
 
 /// The fields whose old values can be set again from the panel. Whatever else the core could
 /// restore (an archived task, for one) has no button.
-const RESTORABLE: [&str; 8] = [
-    "title", "notes", "type", "priority", "due date", "module", "labels", "status",
+const RESTORABLE: [&str; 9] = [
+    "title",
+    "notes",
+    "type",
+    "priority",
+    "due date",
+    "commit ID",
+    "module",
+    "labels",
+    "status",
 ];
 
 /// A value longer than this is shortened in the list.
@@ -54,7 +63,8 @@ fn shown_value<'a>(field: &str, value: &'a str) -> Cow<'a, str> {
         }
         // Evidence and the names of agents can come from any program.
         "links" | "agent" => links::shown(value, usize::MAX).into(),
-        "commit ID" => value.chars().take(7).collect::<String>().into(),
+        "commit ID" => short_commit(value).into(),
+        "commit date" => commit_time(value).into(),
         _ => value.into(),
     }
 }
@@ -142,6 +152,7 @@ impl Now<'_> {
             "priority" if task.priority == Priority::NoPriority => "No priority".to_string(),
             "priority" => task.priority.label().to_string(),
             "due date" => task.due_date.clone().unwrap_or_default(),
+            "commit ID" => task.commit_id.clone().unwrap_or_default(),
             "module" => {
                 let mut modules = self.modules.iter();
                 let module = modules.find(|module| Some(&module.id) == task.module_id.as_ref());
@@ -423,6 +434,7 @@ mod tests {
             ("type", "Bug"),
             ("priority", "High"),
             ("due date", "2026-11-17"),
+            ("commit ID", "43a191b"),
             ("labels", "Bug"),
             ("status", "Done"),
         ] {
@@ -442,7 +454,8 @@ mod tests {
             ("restored", ""),
             ("agent", "codex"),
             ("claim", "key"),
-            ("commit ID", "43a191b"),
+            ("commit ID", ""),
+            ("commit date", "2026-12-06T10:00:00+02:00"),
         ] {
             assert!(!offered(own(field, value)), "{field}");
         }

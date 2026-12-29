@@ -122,6 +122,8 @@ popover listview > row:focus-visible, button.bb-menu-item:focus-visible {
   outline: 2px solid @ink; outline-offset: -2px;
 }
 .bb-form { padding: 8px 12px 10px; min-width: 260px; }
+.bb-form-text { font-size: 9pt; color: @dim; }
+.bb-problem { font-size: 9pt; color: @danger; }
 .bb-key-preview { font-size: 8.25pt; color: @dim; }
 .bb-about { margin-top: 4px; padding: 10px 10px 6px; border-top: 1px solid @chip_edge; min-width: 260px; }
 .bb-version { font-size: 8.25pt; color: @dim; }
@@ -272,7 +274,8 @@ button.bb-card:focus-visible { outline-offset: -2px; }
 .bb-property { min-height: 49px; border-bottom: 1px solid @rule; }
 .bb-property entry { min-width: 110px; }
 .bb-property dropdown > button { min-width: 130px; }
-.bb-agent { font-size: 9.75pt; }
+.bb-chip.bb-commit { background-color: @chip; font-weight: 700; }
+.bb-agent, .bb-committed { font-size: 9.75pt; }
 .bb-agent-end { font-size: 9pt; color: @dim; }
 .bb-notes-heading { margin: 14px 0 8px; font-size: 9pt; font-weight: 600; }
 .bb-notes textview { padding: 6px 5px; }

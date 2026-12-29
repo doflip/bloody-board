@@ -244,7 +244,7 @@ test "a search sees every edit at once whoever made it" {
 }
 
 test "the bridge answers a search and refuses a call without its arguments" {
-    provide { Storage.Memory, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { Storage.Memory, std.sys.Clock.Fixed, std.sys.Random.Fixed, Git.Absent } {
         let project = create_project(NewProject { name: "Website" })?
         let task = create_task(store_test_lane(project.id, .Todo)?.id, "Header", false)?
         let module = create_module(project.id, "Header work", "")?

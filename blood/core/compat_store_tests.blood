@@ -82,7 +82,7 @@ priv fn compat_domain_view() -> DomainView needs { Storage } fails { Error } {
 
 /// Seed a rich multi-project store exercising active/archived projects, custom lanes, labels,
 /// active/archived modules, active/done/archived tasks, priorities, kinds, notes, due dates.
-priv fn seed_rich_store() -> Vec<Project> needs { Storage, std.sys.Clock } fails { Error } {
+priv fn seed_rich_store() -> Vec<Project> needs { Storage, std.sys.Clock, Git } fails { Error } {
     let website = create_project(NewProject {
         name: "Website",
         key: "WEB",

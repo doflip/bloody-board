@@ -13,6 +13,7 @@ use crate::bridge::{Bridge, BridgeError, EXPECTED_ABI_VERSION, Project, TaskStat
 use crate::icons::{self, Icon};
 use crate::live::Watch;
 use crate::panel::Panel;
+use crate::repository::{self, RepositoryForm};
 use crate::search::{Search, is_search_key};
 use crate::sidebar::Sidebar;
 use crate::state::{BoardState, format_bridge_error, format_project_header, format_version_stamp};
@@ -47,7 +48,7 @@ pub struct App {
     pub under_search: gtk::Box,
     pub watch: Watch,
     page: gtk::Box,
-    header: Header,
+    pub header: Header,
     error: ErrorBanner,
     kept: TextBanner,
     unsent: TextBanner,
@@ -57,7 +58,7 @@ pub struct App {
     narrow: Cell<bool>,
 }
 
-struct Header {
+pub struct Header {
     root: gtk::Box,
     mark: gtk::Box,
     /// The project that `mark` shows.
@@ -65,8 +66,9 @@ struct Header {
     name: gtk::Label,
     /// What is shown of the project.
     page: gtk::Box,
-    menu: gtk::MenuButton,
-    menu_pages: gtk::Stack,
+    pub menu: gtk::MenuButton,
+    pub menu_pages: gtk::Stack,
+    pub repository: RepositoryForm,
     add_lane: gtk::Button,
     data_version: gtk::Label,
     lane_name: gtk::Entry,
@@ -83,15 +85,12 @@ struct ErrorBanner {
 
 impl Header {
     fn new(sign: &gtk::Label) -> Self {
-        // The menu of the project, and in its place the form for a lane once that is chosen.
+        // The menu of the project, and in its place a form once that is chosen.
         let menu_page = vbox(0);
-        let add_lane = gtk::Button::new();
-        add_lane.add_css_class("bb-menu-item");
-        let row = hbox(10);
-        row.append(&icons::icon(Icon::Plus));
-        row.append(&label("Add a lane", "bb-option"));
-        add_lane.set_child(Some(&row));
+        let add_lane = widgets::menu_item(Some(Icon::Plus), "Add a lane");
         menu_page.append(&add_lane);
+        let repository = RepositoryForm::new();
+        menu_page.append(&repository.item);
         let about = vbox(2);
         about.add_css_class("bb-about");
         about.append(&label("Bloody Board", "bb-section"));
@@ -126,6 +125,7 @@ impl Header {
         menu_pages.set_vhomogeneous(false);
         menu_pages.add_named(&menu_page, Some("menu"));
         menu_pages.add_named(&lane_form, Some("lane"));
+        menu_pages.add_named(&repository.root, Some(repository::PAGE));
         let menu = widgets::popover_button(&icons::icon(Icon::Dots), "bb-icon-button", &menu_pages);
         icons::name_control(&menu, "Project menu");
 
@@ -152,6 +152,7 @@ impl Header {
             page,
             menu,
             menu_pages,
+            repository,
             add_lane,
             data_version,
             lane_name,
@@ -325,6 +326,7 @@ impl App {
         self.unsent
             .discard
             .connect_clicked(move |_| app.discard_unsent());
+        self.connect_repository();
         let app = Rc::clone(self);
         header.add_lane.connect_clicked(move |_| {
             app.header.menu_pages.set_visible_child_name("lane");
@@ -339,6 +341,7 @@ impl App {
             .create_lane
             .connect_clicked(move |_| app.handle_create_lane());
         if let Some(popover) = header.menu.popover() {
+            self.show_signs_after(&popover);
             let pages = header.menu_pages.clone();
             let app = Rc::clone(self);
             popover.connect_show(move |_| {
@@ -453,6 +456,7 @@ impl App {
         let project = state.active_project();
         header.page.set_visible(project.is_some());
         header.add_lane.set_sensitive(project.is_some());
+        header.repository.item.set_sensitive(project.is_some());
         self.board.toolbar.set_visible(project.is_some());
         self.board.scroll.set_visible(project.is_some());
         self.empty

@@ -178,10 +178,9 @@ Deleting a module leaves its tasks unassigned; archiving does not.
 | `agent` | `str` | Last/normalized agent name; empty when never claimed. |
 | `agent_session` | `AgentSession` | Ownership state, managed only by claim operations. |
 
-`cycle_id`, `commit_id`, and `commit_date` are reserved compatibility fields for later OpenBoard
-features. They do not acquire behavior in the MVP. `commit_id`, when implemented, is a full
-resolved Git object id and `commit_date` is Git's ISO-8601 committer timestamp with timezone;
-neither is a task-completion timestamp.
+`commit_id` is the full id of a Git commit and `commit_date` is Git's ISO 8601 committer timestamp
+with its offset; a task has both or neither (section 4.6). Neither is a task-completion timestamp.
+`cycle_id` is a reserved compatibility field for a later OpenBoard feature and has no behavior yet.
 
 The claim key is internal ownership state, not a public `Task` field. It must never appear in
 task JSON, history, OpenBoard exports, errors, logs, or GTK state. Only the Blood operation
@@ -289,13 +288,13 @@ the adapter with `provide`. No operation takes a GTK object or opens a database 
 | Archive | `archive_task(id)` hides rather than deletes, ends any live claim, removes sidebar pins when pins are implemented, and retains history; `restore_task(id)` returns it to its previous lane. |
 | Hard delete | `delete_task(id)` is reserved for explicit OpenBoard parity and is not exposed to agents or the initial Linux UI. Archive is the normal operation. |
 
-`update_task_checked` checks `title`, `notes`, `priority`, `due_date`, `label_ids`, `kind`, and
-`module_id`, comparing expected values inside the writing transaction; there is no task revision.
+`update_task_checked` checks `title`, `notes`, `priority`, `due_date`, `label_ids`, `kind`, `module_id`,
+and `commit_id`, comparing expected values inside the writing transaction; there is no task revision.
 A field conflicts when both the caller and the store changed it from `base`, to different values.
 Titles are compared trimmed and label ids as a set, ignoring order and duplicates. If any field
 conflicts, nothing is written and the error is `conflict` with `id`, every conflicting field in the
 order above, and the current task. Validation, not-found, immutable-field, and unsupported-field
-errors take precedence. `agent` and `agent_session` are ignored by all three operations, as in
+errors take precedence, also those of Git. `agent` and `agent_session` are ignored by all three operations, as in
 OpenBoard: a save never changes a claim, not even one made after the copy was read. As with `update_task_from`, a lane move or archive made after `base` was
 read is kept and the edit applies to the moved or archived task.
 
@@ -343,7 +342,7 @@ same moment can't make a copy or a loop. It refuses, with OpenBoard's messages:
 
 Restoring sets the entry's `new_value`, as in OpenBoard; undoing sets its `old_value`, whatever
 happened since. Only undoing reaches the value a task began with, because no entry set that one. It
-works for a task's `title`, `notes`, `type`, `priority`, `due date`, `module`, `labels`, and
+works for a task's `title`, `notes`, `type`, `priority`, `due date`, `commit ID`, `module`, `labels`, and
 `status` entries, except those with the outcome `older` or `refused`, which never took effect;
 anything else is `invalid_input`. What follows holds for both.
 
@@ -363,8 +362,11 @@ removes the latest entry, as it can in OpenBoard. It passes the usual validation
   restored nor undone, as in OpenBoard.
 - Errors: a `change` that is not `t<seq>` or `e<seq>` is `invalid_input`, and one with no entry is
   `not_found`. A target that is gone (or, for `deleted`, already here) and an entry with nothing to
-  restore, such as `created` or `agent`, are `invalid_input`. A task's `cycle` and `commit ID` entries
-  and other kinds of item are `unsupported`.
+  restore, such as `created`, `agent`, or `commit date`, are `invalid_input`. A task's `cycle` entries and
+  other kinds of item are `unsupported`.
+- A `commit ID` is looked up again like any other change of it (section 4.6), and its time comes with it.
+  Unlinking needs no Git. `restorable` and `undoable` don't ask Git: they are true if the project has a
+  repository to look in, and the call can still fail if the commit is not there.
 
 Claims (BB-10, `claims.blood`) work as in OpenBoard, with its messages. Each operation checks and
 changes the claim in one transaction that holds the store's write lock from before its read, so two
@@ -423,6 +425,44 @@ This is OpenBoard's search, with two differences. OpenBoard also matches the nam
 points); there are no attachments here yet. And the two small forms of the Greek sigma (`σ`, `ς`) count
 as one letter: Blood's `std` has no lower case that depends on the place in a word, so OpenBoard's rule
 can't be followed. This finds all that OpenBoard finds, and also a word typed with the other form.
+
+### 4.6 Git repositories and commits
+
+| Operation | Contract |
+| --- | --- |
+| `project_repository(project_id) -> Option<str>` | The top folder of the project's local working tree. |
+| `set_project_repository(project_id, path?)` | Link the project to the working tree that `path` is in; an empty path or none unlinks it. Tasks keep their commits. No history entry. |
+| `commit_details(project_id, id) -> CommitDetails` | What Git says about a commit: `id`, `repository`, `text` (`git show --stat`), and `github_url` if the remote `origin` is on GitHub. |
+| `set_task_commit(task, commit_id?) -> Task` | `update_task_from` with only the commit changed. |
+| `update_task_preserving_commit(task) -> Task` | `update_task` that leaves the commit alone. |
+
+`update_task`, `update_task_from`, and `update_task_checked` take a changed `commit_id` too. It is 4 to 64
+hex digits that name one commit in the project's repository, and is saved as the full id with Git's time.
+Empty or null clears both. `commit_date` can't be changed by itself (`invalid_input`). A commit that stays
+the same needs neither the repository nor Git. The changes are the history entries `commit ID` and
+`commit date`. What Git refuses is `invalid_input`, and its message never has the path in it.
+
+The repository path belongs to this computer: it is in the data file, but never in an export, a history
+entry, an error, or an import. A `Replace` import removes it, as in OpenBoard, and `Merge` keeps it.
+
+Git (`git.blood`) is the installed `git`, started without a shell, a pager, replaced objects, hooks, or
+any `GIT_*` variable of the environment. In addition to OpenBoard's protections:
+
+- Git runs while no transaction is open. An operation that needs a commit fails with the question, Git is
+  asked, and the operation runs again. If the project's repository has changed meanwhile, Git is asked
+  anew, up to three times in all; then it is `conflict`. OpenBoard holds the write lock while Git runs.
+- A command that takes longer than 10 seconds is stopped with all that it started.
+- Nothing is fetched: `GIT_NO_LAZY_FETCH=1` and no allowed protocol. In a partial clone a commit whose
+  parts are missing can be linked but may have no details.
+- Newer versions of Git write UTC as `Z`. It is saved as `+00:00`. OpenBoard refuses those commits.
+- The text of `commit_details` ends after 256 KiB, with a line that says so. A path or an answer that is
+  not UTF-8 is an error.
+- A folder without a working tree has its own message. OpenBoard has the one about commits there too.
+- If someone else has linked the same commit already, linking it changes nothing. OpenBoard says then that
+  timestamps are read-only.
+
+A program that must not start others provides `Git.Absent`: what needs Git is `unsupported` there. The
+browser trial does.
 
 ## 5. Storage-adapter boundary
 
@@ -609,9 +649,23 @@ A missing `id`, `agent` of `claim_task`, or `session`, and an unknown `session` 
 only calls `release_task`, with the agent that it shows, so that a claim that another agent has made
 meanwhile stays. It never claims.
 
+The Git methods (section 4.6) are:
+
+| Method | Arguments | `ok` value | Errors |
+| --- | --- | --- | --- |
+| `project_repository` | `{"project_id": str}` | the path, or an empty text | `not_found` |
+| `set_project_repository` | `{"project_id": str, "path": str or null}` | `null` | `invalid_input`, `not_found` |
+| `commit_details` | `{"project_id": str, "id": str}` | `{"id", "repository", "text": str, "github_url": str or null}` | `invalid_input`, `not_found` |
+| `set_task_commit` | `{"task": Task, "commit_id": str or null}` | the `Task` | as for `update_task_from` |
+| `update_task_preserving_commit` | `{"task": Task}` | the `Task` | as for `update_task` |
+
+Every argument is required, also a null one. `update_task` with a `task` that has no member `commit_id`
+keeps the commit, as in OpenBoard; null clears it. A call that asks Git can take 10 seconds or more, so it
+never belongs on a thread that draws.
+
 The GTK method set covers projects, lanes, tasks, labels, modules, history/restoration, search,
-links/evidence, releasing claims, and `data_version`. Hard deletes, cycles/pins/attachments,
-connectors, Git resolution, and import/export execution are not GTK methods yet. They remain
+links/evidence, releasing claims, repositories and commits, and `data_version`. Hard deletes,
+cycles/pins/attachments, connectors, and import/export execution are not GTK methods yet. They remain
 separate follow-up interfaces.
 
 ### 6.3 Lifecycle, threading, and versioning
@@ -734,8 +788,9 @@ For this document and the initial MVP, the following are non-goals:
   retiring the reference implementation (BB-17 through BB-19).
 - Implementing GTK widgets, board/task views, themes, rendering, native UI engine selection, or
   full Linux frontend parity (BB-7, BB-14, and BB-15).
-- Implementing cycles, pins, attachments, connectors/sync, or Git repository/commit behavior (BB-13 and
-  related later work). Search was added by BB-11 (section 4.5), links and evidence by BB-12, claims by BB-10 (section 4.4).
+- Implementing cycles, pins, attachments, or connectors/sync. Search was added by BB-11 (section 4.5),
+  links and evidence by BB-12, claims by BB-10 (section 4.4), Git repositories and commits by BB-13
+  (section 4.6).
 - Changing packaging, installation, release, account/cloud, analytics, or sync infrastructure.
 
 These are scope boundaries, not permission to lose data or break an operation that a later phase

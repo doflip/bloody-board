@@ -178,7 +178,11 @@ impl App {
 
     async fn save_and_close(self: &Rc<Self>, question: &gtk::Window, sign: gtk::Label) {
         let app = Rc::clone(self);
-        let waiting = Waiting::new("Saving", move |words| {
+        let why = {
+            let app = Rc::clone(self);
+            move || app.why_changes_wait()
+        };
+        let waiting = Waiting::because("Saving", why, move |words| {
             show_sign(&sign, words);
             if !words.is_empty() {
                 app.announce(words);

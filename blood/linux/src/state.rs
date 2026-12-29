@@ -16,6 +16,8 @@ pub struct BoardState {
     pub tasks: Vec<Task>,
     /// The ids of the tasks that an unfinished one blocks.
     pub blocked: HashSet<String>,
+    /// The project's Git repository on this computer. Empty without one.
+    pub repository: String,
     pub selected_task_id: Option<String>,
     pub data_version: u64,
     pub error: Option<String>,
@@ -69,13 +71,14 @@ impl BoardState {
         let wanted = projects.iter().find(|p| Some(p.id.as_str()) == project_id);
         let selected_project_id = wanted.or(projects.first()).map(|p| p.id.clone());
 
-        let (lanes, labels, modules, tasks, blocked) = match &selected_project_id {
+        let (lanes, labels, modules, tasks, blocked, repository) = match &selected_project_id {
             Some(id) => (
                 bridge.lanes(id)?,
                 bridge.labels(id)?,
                 bridge.modules(id)?,
                 bridge.tasks(id)?,
                 bridge.blocked_task_ids(id)?.into_iter().collect(),
+                bridge.project_repository(id)?,
             ),
             None => Default::default(),
         };
@@ -88,6 +91,7 @@ impl BoardState {
             modules,
             tasks,
             blocked,
+            repository,
             selected_task_id: None,
             data_version,
             error: None,
@@ -138,6 +142,11 @@ impl BoardState {
 
 pub fn display_task_id(project_key: &str, number: i64) -> String {
     format!("{project_key}-{number}")
+}
+
+/// As Git shortens an id.
+pub fn short_commit(id: &str) -> String {
+    id.chars().take(7).collect()
 }
 
 pub fn format_version_stamp(app_version: &str, abi_version: u32, blood_build: &str) -> String {

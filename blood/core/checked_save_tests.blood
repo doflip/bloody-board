@@ -46,7 +46,7 @@ priv fn stored_task(id: str) -> Task needs { Storage } fails { Error } {
 }
 
 /// Asserts a field conflict that wrote nothing, and returns its context.
-priv fn refused_save(base: Task, edited: Task) -> TaskConflict needs { Storage, std.sys.Clock } fails { Error } {
+priv fn refused_save(base: Task, edited: Task) -> TaskConflict needs { Storage, std.sys.Clock, Git } fails { Error } {
     let before = storage_snapshot()?
     match try update_task_checked(base, edited) {
         .Ok(_) => fail store_error(.Storage, "The checked save did not conflict."),
@@ -63,7 +63,7 @@ priv fn refused_save(base: Task, edited: Task) -> TaskConflict needs { Storage, 
     }
 }
 
-priv fn refused_kind(base: Task, edited: Task) -> ErrorKind needs { Storage, std.sys.Clock } fails { Error } {
+priv fn refused_kind(base: Task, edited: Task) -> ErrorKind needs { Storage, std.sys.Clock, Git } fails { Error } {
     let before = storage_snapshot()?
     match try update_task_checked(base, edited) {
         .Ok(_) => fail store_error(.Storage, "The checked save succeeded."),
@@ -345,7 +345,7 @@ priv struct Raced {
 }
 
 /// Saves `edited` while `rivals` consecutive transactions each lose to a write of `field`.
-priv fn raced_save(base: Task, edited: Task, field: str, rivals: u64, checked: bool) -> Raced needs { Storage, std.sys.Clock } {
+priv fn raced_save(base: Task, edited: Task, field: str, rivals: u64, checked: bool) -> Raced needs { Storage, std.sys.Clock, Git } {
     let race: std.sync.Shared<std.sync.Mutex<Race>> = std.sync.Shared.new_mutex(Race {
         task_id: base.id.clone(),
         field: field.clone(),
@@ -361,7 +361,7 @@ priv fn raced_save(base: Task, edited: Task, field: str, rivals: u64, checked: b
 
 test "a lost commit race is retried and unrelated writes are merged" {
     for rivals in [1u64, 2] {
-        provide { Storage.Memory, std.sys.Clock.Fixed } {
+        provide { Storage.Memory, std.sys.Clock.Fixed, Git.Absent } {
             let base = checked_fixture()?.task
             let raced = raced_save(base, Task { title: "Mine", ..base.clone() }, "notes", rivals, true)
             assert raced.attempts == rivals + 1
@@ -374,7 +374,7 @@ test "a lost commit race is retried and unrelated writes are merged" {
 }
 
 test "a lost commit race against the same field becomes a field conflict" {
-    provide { Storage.Memory, std.sys.Clock.Fixed } {
+    provide { Storage.Memory, std.sys.Clock.Fixed, Git.Absent } {
         let base = checked_fixture()?.task
         let version = data_version()?
         let raced = raced_save(base, Task { title: "Mine", notes: "Clean edit", ..base.clone() }, "title", 1, true)
@@ -395,7 +395,7 @@ test "a lost commit race against the same field becomes a field conflict" {
 }
 
 test "checked save gives up after a fixed number of lost races without field context" {
-    provide { Storage.Memory, std.sys.Clock.Fixed } {
+    provide { Storage.Memory, std.sys.Clock.Fixed, Git.Absent } {
         let base = checked_fixture()?.task
         let version = data_version()?
         let raced = raced_save(base, Task { title: "Mine", ..base.clone() }, "notes", 100, true)
@@ -414,7 +414,7 @@ test "checked save gives up after a fixed number of lost races without field con
 }
 
 test "only the checked save retries and it never retries a field conflict" {
-    provide { Storage.Memory, std.sys.Clock.Fixed } {
+    provide { Storage.Memory, std.sys.Clock.Fixed, Git.Absent } {
         let base = checked_fixture()?.task
         let unchecked = raced_save(base, Task { title: "Mine", ..base.clone() }, "notes", 1, false)
         assert unchecked.attempts == 1

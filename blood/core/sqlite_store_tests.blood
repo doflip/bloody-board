@@ -6,7 +6,7 @@ namespace bloody_board_core
 priv const ADAPTERS: [bool; 2] = [false, true]
 
 /// What a data file needs, apart from a clock.
-priv bundle TestHost = { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live }
+priv bundle TestHost = { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, Git.Absent }
 
 /// A data file in its own temporary folder.
 priv linear struct TestFile {

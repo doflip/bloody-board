@@ -3,9 +3,10 @@ namespace bloody_board_core
 // The core operations, the Storage service they go through, and the memory adapter. The adapter in
 // this file ignores the location passed to open; sqlite_store.blood has the one that uses a file.
 //
-// Later-phase capabilities (cycles/pins/attachments and Git) are not implemented by this file. The
+// Later-phase capabilities (cycles/pins/attachments) are not implemented by this file. The
 // unsupported operation below gives the bridge an explicit error instead of a false success.
-// history.blood records what the operations here change; claims.blood has the ones for agents.
+// history.blood records what the operations here change; claims.blood has the ones for agents, and
+// git.blood the ones for repositories and commits.
 
 @derive(Eq, Show)
 pub struct TaskSequence {
@@ -26,6 +27,8 @@ pub struct Snapshot {
     pub links: Vec<ItemLink> = []
     /// The keys of the claims; see claims.blood. They are secret.
     priv claims: Vec<ClaimKey> = []
+    /// Where the projects' repositories are on this computer; see git.blood.
+    priv repositories: Vec<ProjectRepository> = []
     pub sequences: Vec<TaskSequence> = []
     pub next_project_id: u64 = 1
     pub next_lane_id: u64 = 1
@@ -1058,20 +1061,19 @@ priv fn reject_task_immutable_changes(current: Task, reference: Task, edited: Ta
         edited.archived_at != reference.archived_at {
         fail store_invalid("Task lane, ordering, completion, and archive fields require dedicated operations.")
     }
-    if edited.cycle_id != reference.cycle_id || edited.commit_id != reference.commit_id ||
-        edited.commit_date != reference.commit_date {
-        fail store_unsupported("Git and cycle fields")
-    }
+    if edited.cycle_id != reference.cycle_id { fail store_unsupported("Cycle fields") }
 }
 
 /// Saves the edited fields over `current`. The agent fields are ignored, as in OpenBoard: the copy may
-/// be older than a claim, and only the operations in claims.blood change one.
+/// be older than a claim, and only the operations in claims.blood change one. `found` is for a changed
+/// commit; see `edited_commit`.
 priv fn save_task_snapshot(
     mut snapshot: Snapshot,
     current: Task,
     base: Task,
     edited: Task,
     patch: bool,
+    found: Option<FoundCommit>,
 ) -> Task fails { Error } {
     reject_task_immutable_changes(current, base, edited)?
     let title = if patch && edited.title == base.title { current.title.clone() } else { edited.title.clone() }
@@ -1097,6 +1099,15 @@ priv fn save_task_snapshot(
         .None => Option.None,
     }
     let normalized = normalize_task(merged, lane, snapshot.labels, module)?
+    // Last, so that Git isn't asked for an edit that is refused anyway. The id and the time go together.
+    if !patch || edited.commit_id != base.commit_id || edited.commit_date != base.commit_date {
+        // Someone else may have linked the same commit already. Its time wasn't edited then.
+        let same = patch && edited.commit_id != base.commit_id && edited.commit_id == current.commit_id
+        let date = if same { current.commit_date.clone() } else { edited.commit_date.clone() }
+        let (commit_id, commit_date) = edited_commit(snapshot, current, edited.commit_id, date, found)?
+        normalized.commit_id = commit_id
+        normalized.commit_date = commit_date
+    }
     let task_at = task_index(snapshot, current.id)
     if task_at is .None { fail store_not_found("Task", current.id) }
     let at = task_at.unwrap_or(0)
@@ -1104,15 +1115,15 @@ priv fn save_task_snapshot(
     normalized
 }
 
-priv fn update_task_snapshot(mut snapshot: Snapshot, edited: Task) -> Task fails { Error } {
+priv fn update_task_snapshot(mut snapshot: Snapshot, edited: Task, found: Option<FoundCommit>) -> Task fails { Error } {
     let current = require_task(snapshot, edited.id)?
-    save_task_snapshot(mut snapshot, current, current, edited, false)?
+    save_task_snapshot(mut snapshot, current, current, edited, false, found)?
 }
 
-priv fn update_task_from_snapshot(mut snapshot: Snapshot, base: Task, edited: Task) -> Task fails { Error } {
+priv fn update_task_from_snapshot(mut snapshot: Snapshot, base: Task, edited: Task, found: Option<FoundCommit>) -> Task fails { Error } {
     let current = require_task(snapshot, edited.id)?
     if base.id != current.id { fail store_invalid("Task identity cannot be changed.") }
-    save_task_snapshot(mut snapshot, current, base, edited, true)?
+    save_task_snapshot(mut snapshot, current, base, edited, true, found)?
 }
 
 /// Labels are a set: order and repeats carry no meaning, and an adapter may not keep the order.
@@ -1130,7 +1141,7 @@ priv fn edits_collide<T: Eq>(base: T, mine: T, stored: T) -> bool {
     mine != base && stored != base && mine != stored
 }
 
-priv fn update_task_checked_snapshot(mut snapshot: Snapshot, base: Task, edited: Task) -> Task fails { Error } {
+priv fn update_task_checked_snapshot(mut snapshot: Snapshot, base: Task, edited: Task, found: Option<FoundCommit>) -> Task fails { Error } {
     let current = require_task(snapshot, edited.id)?
     if base.id != current.id { fail store_invalid("Task identity cannot be changed.") }
 
@@ -1156,7 +1167,14 @@ priv fn update_task_checked_snapshot(mut snapshot: Snapshot, base: Task, edited:
     }
     // Saving first lets validation errors take precedence. It writes only to the transaction's
     // private snapshot, which storage_mutate discards if this function then fails.
-    let saved = save_task_snapshot(mut snapshot, current, base, changes, true)?
+    let saved = save_task_snapshot(mut snapshot, current, base, changes, true, found)?
+    // Which commit the caller means is known only now.
+    if saved.commit_id == base.commit_id && current.commit_id != base.commit_id {
+        saved.commit_id = current.commit_id.clone()
+        saved.commit_date = current.commit_date.clone()
+        if task_index(snapshot, saved.id) is .Some(at) { snapshot.tasks[at] = saved.clone() }
+    }
+    if edits_collide(base.commit_id, saved.commit_id, current.commit_id) { fields.push("commit_id") }
     if !fields.is_empty() {
         let names = std.text.join(fields, ", ")
         fail Error {
@@ -1173,7 +1191,7 @@ priv fn set_task_labels_snapshot(mut snapshot: Snapshot, id: str, label_ids: Vec
     let current = require_task(snapshot, id)?
     let normalized_ids = normalize_task_labels(current.project_id, label_ids, snapshot.labels)?
     let edited = Task { label_ids: normalized_ids, ..current.clone() }
-    update_task_snapshot(mut snapshot, edited)?
+    update_task_snapshot(mut snapshot, edited, Option.None)?
 }
 
 priv fn archive_task_snapshot(mut snapshot: Snapshot, id: str, at: i64) -> Task fails { Error } {
@@ -1317,12 +1335,12 @@ pub fn create_task(lane_id: str, title: str, at_top: bool) -> Task needs { Stora
     storage_mutate { mut snapshot => try create_task_snapshot(mut snapshot, lane_id, title, at_top, at) }?
 }
 
-pub fn update_task(edited: Task) -> Task needs { Storage, std.sys.Clock } fails { Error } {
-    storage_mutate { mut snapshot => try update_task_snapshot(mut snapshot, edited) }?
+pub fn update_task(edited: Task) -> Task needs { Storage, std.sys.Clock, Git } fails { Error } {
+    with_commits { found => try storage_mutate { mut snapshot => try update_task_snapshot(mut snapshot, edited, found) } }?
 }
 
-pub fn update_task_from(base: Task, edited: Task) -> Task needs { Storage, std.sys.Clock } fails { Error } {
-    storage_mutate { mut snapshot => try update_task_from_snapshot(mut snapshot, base, edited) }?
+pub fn update_task_from(base: Task, edited: Task) -> Task needs { Storage, std.sys.Clock, Git } fails { Error } {
+    with_commits { found => try storage_mutate { mut snapshot => try update_task_from_snapshot(mut snapshot, base, edited, found) } }?
 }
 
 priv const CHECKED_SAVE_ATTEMPTS: u32 = 3
@@ -1330,13 +1348,17 @@ priv const CHECKED_SAVE_ATTEMPTS: u32 = 3
 /// Like `update_task_from`, but fails with `.Conflict` and `Error.conflict` instead of overwriting
 /// another writer's edit to a field the caller also changed. A lost commit race is checked again
 /// on a fresh snapshot; a `.Conflict` without `Error.conflict` means the attempts ran out.
-pub fn update_task_checked(base: Task, edited: Task) -> Task needs { Storage, std.sys.Clock } fails { Error } {
+pub fn update_task_checked(base: Task, edited: Task) -> Task needs { Storage, std.sys.Clock, Git } fails { Error } {
+    with_commits { found => try save_checked(base, edited, found) }?
+}
+
+priv fn save_checked(base: Task, edited: Task, found: Option<FoundCommit>) -> Task needs { Storage, std.sys.Clock } fails { Error } {
     loop (attempt: u32 = 1) {
-        let result = try storage_mutate { mut snapshot => try update_task_checked_snapshot(mut snapshot, base, edited) }
+        let result = try storage_mutate { mut snapshot => try update_task_checked_snapshot(mut snapshot, base, edited, found) }
         match result {
             .Ok(saved) => return saved,
             .Err(error) => {
-                if error.kind != .Conflict || error.conflict is .Some || attempt >= CHECKED_SAVE_ATTEMPTS {
+                if error.kind != .Conflict || error.conflict is .Some || error.lookup is .Some || attempt >= CHECKED_SAVE_ATTEMPTS {
                     fail error
                 }
                 continue(attempt + 1)

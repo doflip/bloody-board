@@ -22,6 +22,7 @@ pub enum Icon {
     Calendar,
     Clock,
     Close,
+    Commit,
     Compose,
     Cube,
     Dots,
@@ -53,6 +54,9 @@ impl Icon {
             }
             Icon::Clock => "M8 2A6 6 0 1 1 8 14A6 6 0 1 1 8 2Z M8 4.6L8 8L10.4 9.6",
             Icon::Close => "M3.6 3.6L12.4 12.4 M12.4 3.6L3.6 12.4",
+            Icon::Commit => {
+                "M8 5.4A2.6 2.6 0 1 1 8 10.6A2.6 2.6 0 1 1 8 5.4Z M1.8 8L5.4 8 M10.6 8L14.2 8"
+            }
             Icon::Compose => {
                 "M8.6 2.8L3.6 2.8Q2.6 2.8 2.6 3.8L2.6 12.4Q2.6 13.4 3.6 13.4L12.2 13.4\
                  Q13.2 13.4 13.2 12.4L13.2 7.6 M13.6 2.4L7 9"
@@ -325,6 +329,7 @@ mod tests {
             Icon::Calendar,
             Icon::Clock,
             Icon::Close,
+            Icon::Commit,
             Icon::Compose,
             Icon::Cube,
             Icon::Dots,

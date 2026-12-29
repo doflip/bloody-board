@@ -56,7 +56,7 @@ priv fn close_core_store(move store: CoreStore) needs { std.sys.Fs } {
 }
 
 priv fn call_core_store(store: CoreStore, method: str, args: CallArgs) -> str
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Git } fails { Error } {
     match store {
         .Memory(state) => provide { Storage.Bridge(state) } { dispatch(method, args)? },
         .File(state) => provide { FileStorage(state) } { dispatch(method, args)? },
@@ -246,6 +246,15 @@ priv struct WireLink {
     priv target_item: Option<str>
     priv target_ref: Option<str>
     priv created_at: i64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WireCommitDetails {
+    priv id: str
+    priv repository: str
+    priv text: str
+    priv github_url: Option<str>
 }
 
 @derive(std.Json)
@@ -613,6 +622,8 @@ priv struct CallArgs {
     priv claim: Option<str> = .None
     priv force: Option<bool> = .None
     priv session: Option<str> = .None
+    priv path: Option<str> = .None
+    priv commit_id: Option<str> = .None
 }
 
 priv fn required_text_arg(value: Option<str>, field: str) -> str fails { Error } {
@@ -721,21 +732,35 @@ priv fn nullable_args(method: str) -> Vec<str> {
         "item_links" => ["task_id"],
         "create_item_link" => ["target_item", "target_ref"],
         "blocked_task_ids" => ["project_id"],
+        "set_project_repository" => ["path"],
+        "set_task_commit" => ["commit_id"],
         _ => [],
     }
 }
 
-/// The arguments of a call. A decoded `CallArgs` no longer says whether a null was given.
-priv fn parse_call(method: str, raw: str) -> Result<CallArgs, Error> {
+/// A method and its arguments.
+priv struct Call {
+    priv method: str
+    priv args: CallArgs
+}
+
+/// Decodes a call. The decoded `CallArgs` no longer says whether a null was given or nothing.
+priv fn parse_call(method: str, raw: str) -> Result<Call, Error> {
+    let name = method.clone()
     let nullable = nullable_args(method)
-    if !nullable.is_empty() {
+    if !nullable.is_empty() || method == "update_task" {
         if (try std.json.Value.parse(raw)) is .Ok(given) {
-            for name in nullable {
-                if given.get_view(name) is .None { return .Err(bridge_bad("Missing argument '${name}'.")) }
+            for field in nullable {
+                if given.get_view(field) is .None { return .Err(bridge_bad("Missing argument '${field}'.")) }
+            }
+            // As in OpenBoard, a task without the member is from a caller that knows nothing of commits,
+            // while null unlinks.
+            if method == "update_task" && given.get_view("task") is .Some(task) && task.get_view("commit_id") is .None {
+                name = "update_task_preserving_commit"
             }
         }
     }
-    parse_call_args(raw)
+    match parse_call_args(raw) { .Ok(args) => .Ok(Call { method: name, args }), .Err(error) => .Err(error) }
 }
 
 priv fn success_json(encoded: str) -> str {
@@ -774,16 +799,14 @@ priv fn later_method(method: str) -> bool {
         "delete_cycle", "pins", "pin_item", "unpin_item", "move_pin", "export_json",
         "export_project_json", "import_json", "back_up_attachments", "restore_attachments",
         "export_bundle", "export_project_bundle", "import_bundle", "import_external",
-        "project_repository", "set_project_repository", "commit_details",
-        "update_task_preserving_commit", "set_task_commit", "save_project_labels",
-        "save_project_settings",
+        "save_project_labels", "save_project_settings",
     ] {
         if method == candidate { return true }
     }
     false
 }
 
-priv fn dispatch(method: str, args: CallArgs) -> str needs { Storage, std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn dispatch(method: str, args: CallArgs) -> str needs { Storage, std.sys.Clock, std.sys.Random, Git } fails { Error } {
     if later_method(method) { fail bridge_unsupported(method) }
     match method {
         "data_version" => std.json.encode(data_version()?),
@@ -878,6 +901,14 @@ priv fn dispatch(method: str, args: CallArgs) -> str needs { Storage, std.sys.Cl
         "update_task" => {
             let edited = task_arg(args.task, "task")?
             std.json.encode(task_to_wire(update_task(edited)?))
+        },
+        "update_task_preserving_commit" => {
+            let edited = task_arg(args.task, "task")?
+            std.json.encode(task_to_wire(update_task_preserving_commit(edited)?))
+        },
+        "set_task_commit" => {
+            let edited = task_arg(args.task, "task")?
+            std.json.encode(task_to_wire(set_task_commit(edited, args.commit_id)?))
         },
         "update_task_from" => {
             let base = task_arg(args.base, "base")?
@@ -1012,6 +1043,25 @@ priv fn dispatch(method: str, args: CallArgs) -> str needs { Storage, std.sys.Cl
             "null"
         },
         "blocked_task_ids" => std.json.encode(blocked_task_ids(args.project_id)?),
+        // As in OpenBoard, empty for a project without one.
+        "project_repository" => {
+            let project_id = required_text_arg(args.project_id, "project_id")?
+            std.json.encode(project_repository(project_id)? ?? "")
+        },
+        "set_project_repository" => {
+            set_project_repository(required_text_arg(args.project_id, "project_id")?, args.path)?
+            "null"
+        },
+        "commit_details" => {
+            let project_id = required_text_arg(args.project_id, "project_id")?
+            let found = commit_details(project_id, required_text_arg(args.id, "id")?)?
+            std.json.encode(WireCommitDetails {
+                id: found.id.clone(),
+                repository: found.repository.clone(),
+                text: found.text.clone(),
+                github_url: found.github_url.clone(),
+            })
+        },
         _ => fail bridge_bad("Unknown store method '${method}'."),
     }
 }
@@ -1088,7 +1138,7 @@ pub fn core_call(
     method: Option<std.ffi.CStr>,
     arguments_json: Option<std.ffi.CStr>,
 ) -> Option<std.ffi.CStr> {
-    provide { std.mem.Arena, Text, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+    provide { std.mem.Arena, Text, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.sys.SystemEnv, Git.Local } {
         let .Some(current) = store else { return call_bad("The store is not open.") }
         let method_text = match c_text(method) {
             .Ok(.Some(text)) => text,
@@ -1100,13 +1150,13 @@ pub fn core_call(
             .Err(e) => return call_error_value(e),
         }
         if later_method(method_text) { return call_error_value(bridge_unsupported(method_text)) }
-        let args = match parse_call(method_text, raw_args) {
+        let call = match parse_call(method_text, raw_args) {
             .Ok(value) => value,
             .Err(e) => return call_error_value(e),
         }
         let taken = std.hot.try_box_take<CoreStore>(current.raw)
         let .Some(opened) = move taken else { return call_bad("The store handle is invalid or closed.") }
-        let answer = match try call_core_store(opened, method_text, args) {
+        let answer = match try call_core_store(opened, call.method, call.args) {
             .Ok(value) => success_json(value),
             .Err(e) => error_json(e),
         }
@@ -1140,7 +1190,7 @@ test "ABI version" {
 }
 
 test "bridge dispatch uses the real MVP store and preserves preview versions" {
-    provide { Storage.Memory, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { Storage.Memory, std.sys.Clock.Fixed, std.sys.Random.Fixed, Git.Absent } {
         let created_args: CallArgs = std.json.decode("{\"name\":\"Website\"}")?
         let created = dispatch("create_project", created_args)?
         assert created.contains("\"key\":\"WEB\"")
@@ -1160,7 +1210,7 @@ test "bridge dispatch uses the real MVP store and preserves preview versions" {
     }
 }
 
-priv fn bridge_test_failure(method: str, args: str) -> str needs { Storage, std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn bridge_test_failure(method: str, args: str) -> str needs { Storage, std.sys.Clock, std.sys.Random, Git } fails { Error } {
     let decoded = parse_call_args(args)?
     match try dispatch(method, decoded) {
         .Ok(_) => fail bridge_bad("The call succeeded."),
@@ -1169,7 +1219,7 @@ priv fn bridge_test_failure(method: str, args: str) -> str needs { Storage, std.
 }
 
 test "bridge checked save adds context to field conflicts only" {
-    provide { Storage.Memory, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { Storage.Memory, std.sys.Clock.Fixed, std.sys.Random.Fixed, Git.Absent } {
         let project = create_project(NewProject { name: "Website" })?
         let lane = lanes(project.id)?[1].clone()
         let base = create_task(lane.id, "Initial", false)?

@@ -46,7 +46,7 @@ priv fn refused_link(kind: LinkKind, source: str, target_item: Option<str>, targ
     match result { .Ok(_) => "", .Err(error) => error.message.clone() }
 }
 
-priv fn refused_restore(change: str) -> str needs { Storage, std.sys.Clock } fails { Error } {
+priv fn refused_restore(change: str) -> str needs { Storage, std.sys.Clock, Git } fails { Error } {
     let before = history_state("project-1")?
     let result = try restore_change(change)
     assert_unchanged(before, "project-1")?
@@ -337,7 +337,7 @@ test "links of another program and of two at once" {
 }
 
 test "the bridge takes and returns links as OpenBoard's does" {
-    provide { Storage.Memory, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { Storage.Memory, std.sys.Clock.Fixed, std.sys.Random.Fixed, Git.Absent } {
         let f = link_fixture()?
         let args = "{\"source_item\":\"${f.a.id}\",\"kind\":\"blocks\",\"target_item\":\"${f.b.id}\",\"target_ref\":null}"
         let made = dispatch("create_item_link", parse_call_args(args)?)?

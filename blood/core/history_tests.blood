@@ -568,7 +568,7 @@ test "restorable and undoable are what happens for every kind of entry" {
         // Without these the loop above would prove little.
         let undone: Vec<str> = ["task created false", "task title true", "task title false", "task notes true", "task type true", "task type false",
             "task priority true", "task due date true", "task module true", "task labels true", "task status true", "task status false",
-            "task archived false", "task restored false", "task deleted false", "task cycle false", "task commit ID false",
+            "task archived false", "task restored false", "task deleted false", "task cycle false", "task commit ID true",
             "project name false", "lane deleted false", "label name false", "module description false"]
         let restored: Vec<str> = ["task created false", "task title true", "task title false", "task status true", "task status false",
             "task labels true", "task labels false", "task module true", "task deleted true", "task deleted false",

@@ -73,6 +73,8 @@ pub struct Error {
     pub id: Option<str> = .None
     pub field: Option<str> = .None
     pub conflict: Option<TaskConflict> = .None
+    /// The commit to look up before trying again; see git.blood. No caller outside gets one.
+    priv lookup: Option<CommitLookup> = .None
 }
 
 @derive(Eq, Show)
@@ -160,9 +162,10 @@ pub struct Task {
     pub completed_at: Option<i64> = .None
     pub label_ids: Vec<str> = []
     pub kind: TaskKind = .Task
-    // Reserved opaque compatibility fields; no cycle or Git behavior is implemented here.
+    /// Reserved opaque compatibility field; no cycle behavior is implemented here.
     pub cycle_id: Option<str> = .None
     pub module_id: Option<str> = .None
+    /// The full id of a Git commit, and Git's time for it. See git.blood.
     pub commit_id: Option<str> = .None
     pub commit_date: Option<str> = .None
     pub archived_at: Option<i64> = .None

@@ -980,6 +980,8 @@ priv fn apply_openboard_document(
         snapshot.cycles = []
         snapshot.links = []
         snapshot.claims = []
+        // A path belongs to the project that goes, not to the one in the file with the same id.
+        snapshot.repositories = []
         snapshot.sequences = []
         snapshot.next_project_id = 1
         snapshot.next_lane_id = 1
