@@ -621,16 +621,6 @@ priv fn link_is_well_formed(link: ItemLink) -> bool {
     }
 }
 
-priv fn normalize_imported_agent(value: str) -> str {
-    let name = std.text.ascii_lower_str(value.trim())
-    if name.is_empty() || name.len() > 32 { return "" }
-    for i in 0..name.len() {
-        let c = name.byte(i)
-        if !std.text.is_ascii_alnum(c) && c != '.' && c != '-' && c != '_' { return "" }
-    }
-    name.clone()
-}
-
 priv fn parse_task(value: std.json.Value, version: u64) -> Task fails { Error } {
     ensure_unique_keys(value, "OpenBoard task")?
     // Cycle and commit fields are opaque compatibility payloads, not cycle or Git behavior.
@@ -638,7 +628,8 @@ priv fn parse_task(value: std.json.Value, version: u64) -> Task fails { Error } 
     let imported_commit_date = nullable_string(value, "commit_date")?
     // Commit metadata is validated on every version when present, as OpenBoard's validate does.
     validate_commit_metadata(imported_commit_id, imported_commit_date)?
-    let imported_agent = normalize_imported_agent(optional_string(value, "agent", "")?)
+    // A name that is none is dropped, and the claim with it.
+    let imported_agent = normalize_agent(optional_string(value, "agent", "")?) ?? ""
     let imported_session = parse_agent_session_field(value)?
     let agent = if version >= 9 { imported_agent } else { "" }
     let agent_session: AgentSession = if version >= 9 { imported_session } else { .Absent }
@@ -941,11 +932,11 @@ priv fn lane_is_done(lanes: Vec<Lane>, lane_id: str) -> bool {
 /// (including store-only tasks whose lane was retyped to Done by a merge).
 priv fn clear_finished_task_claims(mut snapshot: Snapshot) {
     let lanes = snapshot.lanes.clone()
-    for task in mut snapshot.tasks {
-        if task.agent_session != .Absent {
-            if task.archived_at is .Some || task.status == .Done || lane_is_done(lanes, task.lane_id) {
-                task.agent_session = .Absent
-            }
+    for i in 0..snapshot.tasks.len() {
+        let task = snapshot.tasks[i].clone()
+        if task.agent_session == .Absent { continue }
+        if task.archived_at is .Some || task.status == .Done || lane_is_done(lanes, task.lane_id) {
+            set_agent(mut snapshot, i, task.agent, .Absent, "")
         }
     }
 }
@@ -988,6 +979,7 @@ priv fn apply_openboard_document(
         snapshot.modules = []
         snapshot.cycles = []
         snapshot.links = []
+        snapshot.claims = []
         snapshot.sequences = []
         snapshot.next_project_id = 1
         snapshot.next_lane_id = 1
@@ -1132,7 +1124,8 @@ priv fn apply_openboard_document(
         } else {
             task.commit_date.clone()
         }
-        let agent = if live_claim || (version < 9 && existing is .Some) {
+        let keeps_agent = live_claim || (version < 9 && existing is .Some)
+        let agent = if keeps_agent {
             match existing.clone() {
                 .Some(saved) => saved.agent.clone(),
                 .None => "",
@@ -1140,7 +1133,7 @@ priv fn apply_openboard_document(
         } else {
             task.agent.clone()
         }
-        let agent_session: AgentSession = if live_claim || (version < 9 && existing is .Some) {
+        let agent_session: AgentSession = if keeps_agent {
             match existing.clone() {
                 .Some(saved) => saved.agent_session,
                 .None => .Absent,
@@ -1182,7 +1175,11 @@ priv fn apply_openboard_document(
         }
         let normalized = import_unwrap(try normalize_task(candidate, lane, snapshot.labels, module))?
         match task_index(snapshot, normalized.id) {
-            .Some(at) => snapshot.tasks[at] = normalized,
+            .Some(at) => {
+                // A claim that is live here keeps its key: its agent is still at work.
+                if !keeps_agent { set_claim_key(mut snapshot, normalized.id, "") }
+                snapshot.tasks[at] = normalized
+            },
             .None => snapshot.tasks.push(normalized),
         }
     }

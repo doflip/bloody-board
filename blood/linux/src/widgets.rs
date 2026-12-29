@@ -365,6 +365,18 @@ pub fn chip(chip: &Chip) -> gtk::Box {
                 _ => short_date(date),
             })
         }
+        Chip::Agent { name, blocked } => {
+            widget.append(&icons::sized_icon(Icon::Spark, 12));
+            let text = hbox(0);
+            text.append(&label(name, "bb-chip-text"));
+            if *blocked {
+                widget.add_css_class("bb-agent-blocked");
+                // A long name is cut, and this never is.
+                text.append(&gtk::Label::new(Some(" · Blocked")));
+            }
+            widget.append(&text);
+            None
+        }
     };
     if let Some(text) = text {
         widget.append(&label(&text, "bb-chip-text"));

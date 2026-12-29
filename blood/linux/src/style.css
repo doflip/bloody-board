@@ -30,6 +30,10 @@
 @define-color warn #F0A33A;
 @define-color warn_ground #241A0B;
 @define-color warn_edge #A8722A;
+/* An agent that can't go on */
+@define-color stuck #F0C064;
+@define-color stuck_ground #2B2110;
+@define-color stuck_edge #97732C;
 
 window, popover, tooltip {
   font-family: "Inter Variable", "Inter", sans-serif;
@@ -228,6 +232,7 @@ button.bb-card:focus-visible { outline-offset: -2px; }
 }
 .bb-chip.bb-alarm { background-color: @danger_ground; border-color: @danger_edge; color: @danger; }
 .bb-chip.bb-unsaved-chip { background-color: @warn_ground; border-color: @warn_edge; color: @warn; }
+.bb-chip.bb-agent-blocked { background-color: @stuck_ground; border-color: @stuck_edge; color: @stuck; }
 .bb-plain-chips .bb-chip { background-color: @ground; border-color: @chip_edge; color: @ink; }
 .bb-dot { min-width: 6px; min-height: 6px; border-radius: 3px; }
 .bb-priority-low { color: #9A9A9A; }
@@ -267,6 +272,8 @@ button.bb-card:focus-visible { outline-offset: -2px; }
 .bb-property { min-height: 49px; border-bottom: 1px solid @rule; }
 .bb-property entry { min-width: 110px; }
 .bb-property dropdown > button { min-width: 130px; }
+.bb-agent { font-size: 9.75pt; }
+.bb-agent-end { font-size: 9pt; color: @dim; }
 .bb-notes-heading { margin: 14px 0 8px; font-size: 9pt; font-weight: 600; }
 .bb-notes textview { padding: 6px 5px; }
 .bb-created { margin-top: 10px; font-size: 8.625pt; color: @dim; }

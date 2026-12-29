@@ -32,12 +32,24 @@ impl App {
 
     async fn close_or_ask(self: &Rc<Self>) {
         // What was saved a moment before is no reason for a question.
+        let before = self.state.borrow().error.clone();
         let _ = glib::future_with_timeout(NOTICEABLE, self.changes_over()).await;
         let unsaved = self.unsaved_items();
         if unsaved.is_empty() && !self.is_changing() {
-            self.window.destroy();
+            self.close_unless_failed(before);
         } else {
             self.show_question(&unsaved);
+        }
+    }
+
+    /// Closes the window, unless a change that it waited for has failed since the error was `before`.
+    /// The window says why, and closes when it is asked again.
+    fn close_unless_failed(&self, before: Option<String>) {
+        let error = self.state.borrow().error.clone();
+        if error.is_some() && error != before {
+            self.closing.set(false);
+        } else {
+            self.window.destroy();
         }
     }
 
@@ -172,6 +184,7 @@ impl App {
                 app.announce(words);
             }
         });
+        let before = self.state.borrow().error.clone();
         self.save_everything();
         self.changes_over().await;
         drop(waiting);
@@ -181,7 +194,7 @@ impl App {
         }
         question.close();
         if self.unsaved_items().is_empty() && !self.is_changing() {
-            self.window.destroy();
+            self.close_unless_failed(before);
         } else {
             self.show_first_unsaved().await;
         }

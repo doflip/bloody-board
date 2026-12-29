@@ -609,6 +609,10 @@ priv struct CallArgs {
     priv kind: Option<str> = .None
     priv target_item: Option<str> = .None
     priv target_ref: Option<str> = .None
+    priv agent: Option<str> = .None
+    priv claim: Option<str> = .None
+    priv force: Option<bool> = .None
+    priv session: Option<str> = .None
 }
 
 priv fn required_text_arg(value: Option<str>, field: str) -> str fails { Error } {
@@ -763,7 +767,7 @@ priv fn error_json(error: Error) -> str {
 
 priv fn later_method(method: str) -> bool {
     for candidate in [
-        "delete_project", "delete_task", "claim_task", "release_task", "set_agent_session",
+        "delete_project", "delete_task",
         "attachments", "add_attachment", "remove_attachment", "attachment_path",
         "outside_links", "outside_link", "connect_task", "set_outside_state", "disconnect_task",
         "connector_state", "set_connector_state", "cycles", "create_cycle", "update_cycle",
@@ -779,7 +783,7 @@ priv fn later_method(method: str) -> bool {
     false
 }
 
-priv fn dispatch(method: str, args: CallArgs) -> str needs { Storage, std.sys.Clock } fails { Error } {
+priv fn dispatch(method: str, args: CallArgs) -> str needs { Storage, std.sys.Clock, std.sys.Random } fails { Error } {
     if later_method(method) { fail bridge_unsupported(method) }
     match method {
         "data_version" => std.json.encode(data_version()?),
@@ -908,6 +912,21 @@ priv fn dispatch(method: str, args: CallArgs) -> str needs { Storage, std.sys.Cl
         "restore_task" => {
             let id = required_text_arg(args.id, "id")?
             std.json.encode(task_to_wire(restore_task(id)?))
+        },
+        // As in OpenBoard, no answer has the key: a caller that needs one gives its own as `claim`.
+        "claim_task" => {
+            let id = required_text_arg(args.id, "id")?
+            let agent = required_text_arg(args.agent, "agent")?
+            std.json.encode(task_to_wire(claim_task(id, agent, args.claim, args.force ?? false)?.task))
+        },
+        "release_task" => {
+            let id = required_text_arg(args.id, "id")?
+            std.json.encode(task_to_wire(release_task(id, args.agent, args.claim)?))
+        },
+        "set_agent_session" => {
+            let id = required_text_arg(args.id, "id")?
+            let session = agent_from_wire(required_text_arg(args.session, "session")?)?
+            std.json.encode(task_to_wire(set_agent_session(id, session, args.agent, args.claim)?))
         },
         "labels" => {
             let project_id = required_text_arg(args.project_id, "project_id")?
@@ -1121,7 +1140,7 @@ test "ABI version" {
 }
 
 test "bridge dispatch uses the real MVP store and preserves preview versions" {
-    provide { Storage.Memory, std.sys.Clock.Fixed } {
+    provide { Storage.Memory, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let created_args: CallArgs = std.json.decode("{\"name\":\"Website\"}")?
         let created = dispatch("create_project", created_args)?
         assert created.contains("\"key\":\"WEB\"")
@@ -1133,7 +1152,7 @@ test "bridge dispatch uses the real MVP store and preserves preview versions" {
         let listed_args: CallArgs = std.json.decode("{\"include_archived\":false}")?
         let listed = dispatch("projects", listed_args)?
         assert listed.contains("Website")
-        match try dispatch("claim_task", CallArgs {}) {
+        match try dispatch("pin_item", CallArgs {}) {
             .Err(error) => assert error.kind == .Unsupported,
             .Ok(_) => assert false,
         }
@@ -1141,7 +1160,7 @@ test "bridge dispatch uses the real MVP store and preserves preview versions" {
     }
 }
 
-priv fn bridge_test_failure(method: str, args: str) -> str needs { Storage, std.sys.Clock } fails { Error } {
+priv fn bridge_test_failure(method: str, args: str) -> str needs { Storage, std.sys.Clock, std.sys.Random } fails { Error } {
     let decoded = parse_call_args(args)?
     match try dispatch(method, decoded) {
         .Ok(_) => fail bridge_bad("The call succeeded."),
@@ -1150,7 +1169,7 @@ priv fn bridge_test_failure(method: str, args: str) -> str needs { Storage, std.
 }
 
 test "bridge checked save adds context to field conflicts only" {
-    provide { Storage.Memory, std.sys.Clock.Fixed } {
+    provide { Storage.Memory, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let project = create_project(NewProject { name: "Website" })?
         let lane = lanes(project.id)?[1].clone()
         let base = create_task(lane.id, "Initial", false)?

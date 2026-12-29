@@ -214,7 +214,7 @@ priv fn deleted_link_entry(stamp: HistoryStamp, link: ItemLink, project_id: str)
 }
 
 /// The entries for one task, in the order OpenBoard writes them. Core has no operation yet that
-/// changes a task's commit, cycle or claim.
+/// changes a task's commit or cycle.
 priv fn task_edits(mut out: Vec<HistoryStep>, before: Snapshot, after: Snapshot, old: Task, new: Task, stamp: HistoryStamp) {
     if old.title != new.title { out.push(HistoryStep.AddText(task_entry(stamp, new, "title", old.title, new.title))) }
     if old.notes != new.notes { out.push(HistoryStep.AddText(task_entry(stamp, new, "notes", old.notes, new.notes))) }
@@ -248,6 +248,9 @@ priv fn task_edits(mut out: Vec<HistoryStep>, before: Snapshot, after: Snapshot,
             }))
         }
     }
+    // A claim comes before the move that it makes, and the end of one after the move that causes it.
+    let claimed = agent_session_holds(new.agent_session)
+    if claimed { agent_edit(mut out, old, new, stamp) }
     if old.lane_id != new.lane_id {
         out.push(HistoryStep.Add(HistoryEntry {
             old_raw: json_string(old.lane_id).encode(),
@@ -255,10 +258,30 @@ priv fn task_edits(mut out: Vec<HistoryStep>, before: Snapshot, after: Snapshot,
             ..task_entry(stamp, new, "status", lane_name(before, old.lane_id), lane_name(after, new.lane_id))
         }))
     }
+    if !claimed { agent_edit(mut out, old, new, stamp) }
     if (old.archived_at is .Some) != (new.archived_at is .Some) {
         let field = if new.archived_at is .Some { "archived" } else { "restored" }
         out.push(HistoryStep.Add(task_entry(stamp, new, field, "", "")))
     }
+}
+
+/// A new key alone, when an agent takes over from another session of the same name, is no change that
+/// people see.
+priv fn agent_edit(mut out: Vec<HistoryStep>, old: Task, new: Task, stamp: HistoryStamp) {
+    if old.agent != new.agent || old.agent_session != new.agent_session {
+        out.push(HistoryStep.Add(task_entry(stamp, new, "agent", agent_value(old), agent_value(new))))
+    }
+}
+
+/// `claude · Working`, or the name alone when no session is left.
+priv fn agent_value(task: Task) -> str {
+    let session = match task.agent_session {
+        .Absent => return task.agent.clone(),
+        .Working => "Working",
+        .Blocked => "Blocked",
+        .Idle => "Idle",
+    }
+    if task.agent.is_empty() { "" } else { "${task.agent} · ${session}" }
 }
 
 priv fn lane_name(snapshot: Snapshot, id: str) -> str {
@@ -536,14 +559,11 @@ priv fn can_undo(context: Snapshot, entry: HistoryEntry) -> bool {
 }
 
 /// The part of `snapshot` that restoring an entry can depend on, so that trying is cheap: no tasks
-/// but the entry's own and those an agent holds, which refuse to move. `can_restore_link` looks at the
-/// whole snapshot instead.
+/// but the entry's own. `can_restore_link` looks at the whole snapshot instead.
 priv fn restore_context(snapshot: Snapshot, project_id: str, task_id: str) -> Snapshot {
     let tasks: Vec<Task> = []
     for item in snapshot.tasks {
-        if item.id == task_id || (item.project_id == project_id && agent_session_holds(item.agent_session)) {
-            tasks.push(item.clone())
-        }
+        if item.id == task_id { tasks.push(item.clone()) }
     }
     Snapshot {
         projects: snapshot.projects.clone(),

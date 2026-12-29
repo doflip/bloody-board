@@ -184,8 +184,8 @@ resolved Git object id and `commit_date` is Git's ISO-8601 committer timestamp w
 neither is a task-completion timestamp.
 
 The claim key is internal ownership state, not a public `Task` field. It must never appear in
-ordinary task JSON, OpenBoard exports, logs, or GTK state. A claim credential is returned only by
-the authorized agent-facing claim operation described in section 4.4.
+task JSON, history, OpenBoard exports, errors, logs, or GTK state. Only the Blood operation
+`claim_task` returns it (section 4.4).
 
 #### Link
 
@@ -295,7 +295,8 @@ A field conflicts when both the caller and the store changed it from `base`, to 
 Titles are compared trimmed and label ids as a set, ignoring order and duplicates. If any field
 conflicts, nothing is written and the error is `conflict` with `id`, every conflicting field in the
 order above, and the current task. Validation, not-found, immutable-field, and unsupported-field
-errors take precedence. As with `update_task_from`, a lane move or archive made after `base` was
+errors take precedence. `agent` and `agent_session` are ignored by all three operations, as in
+OpenBoard: a save never changes a claim, not even one made after the copy was read. As with `update_task_from`, a lane move or archive made after `base` was
 read is kept and the edit applies to the moved or archived task.
 
 A lost commit race is rechecked on a fresh snapshot, up to three attempts in all; after that the
@@ -336,9 +337,9 @@ same moment can't make a copy or a loop. It refuses, with OpenBoard's messages:
 | `project_history(project_id) -> Vec<Change>` | History of the project and its lanes, labels, modules, and cycles (and removed tasks and links), newest first. |
 | `restore_change(change: ChangeId)` | Make the value the entry set the value again, or bring back what it deleted, as a new edit; a failure writes nothing. |
 | `undo_change(change: ChangeId)` | Make the value the entry replaced the value again, as a new edit; a failure writes nothing. Not in OpenBoard. |
-| `claim_task(id, agent, claim?, force?) -> ClaimResult` | Atomically check ownership, move to the first In Progress lane when needed, and return a session-specific claim credential. |
-| `release_task(id, agent?, claim?) -> Task` | Release only the matching session when credentials are supplied; leave the task in its lane and make it idle. |
-| `set_agent_session(id, session, agent?, claim?) -> Task` | Change a held task between working and blocked only for the matching owner. |
+| `claim_task(id, agent, claim?, force) -> ClaimResult` | Give the task to an agent, move it to the top of the first In Progress lane unless it is in one, and return the key of the claim. |
+| `release_task(id, agent?, claim?) -> Task` | End the claim: the task stays in its lane, the agent's name stays, and the session is idle. Releasing a task that nobody holds changes nothing. |
+| `set_agent_session(id, session, agent?, claim?) -> Task` | Change a held task between working and blocked. |
 
 Restoring sets the entry's `new_value`, as in OpenBoard; undoing sets its `old_value`, whatever
 happened since. Only undoing reaches the value a task began with, because no entry set that one. It
@@ -362,19 +363,37 @@ removes the latest entry, as it can in OpenBoard. It passes the usual validation
   restored nor undone, as in OpenBoard.
 - Errors: a `change` that is not `t<seq>` or `e<seq>` is `invalid_input`, and one with no entry is
   `not_found`. A target that is gone (or, for `deleted`, already here) and an entry with nothing to
-  restore, such as `created`, are `invalid_input`. A task's `cycle` and `commit ID` entries, other
-  kinds of item, and moving a task an agent holds are `unsupported`.
+  restore, such as `created` or `agent`, are `invalid_input`. A task's `cycle` and `commit ID` entries
+  and other kinds of item are `unsupported`.
 
-Claims are part of the eventual core contract (BB-10), but are not GTK operations. A claim is
-refused for archived or Done tasks and while another agent session holds the task, unless an
-explicit force operation is intentionally provided. Two sessions with the same agent name have
-different credentials. Done/archive/lane-retyping ends a live claim. Release leaves the last
-agent name for display but clears the credential. Claims in imported files never become live
-credentials; exported files contain no claim keys.
+Claims (BB-10, `claims.blood`) work as in OpenBoard, with its messages. Each operation checks and
+changes the claim in one transaction that holds the store's write lock from before its read, so two
+programs that claim at the same moment can't both get the task.
 
-`ClaimResult` contains the saved public task and a one-time `claim` value at the agent boundary.
-The credential is not included in subsequent task reads or exports. No Rattleboard CLI/MCP
-protocol is implied by these core operations.
+- An agent name is trimmed, put in lower case, and has 1 to 32 letters, digits, `.`, `-`, or `_`. A
+  key has 1 to 64 of these characters, and its letters keep their case. Anything else is `invalid_input`.
+- `claim_task` is refused for a task that is archived or done, for one whose project has no In Progress
+  lane, and while another agent holds it. Two sessions with the same name are told apart by their keys.
+  `force` takes the task over, with a new key.
+- `claim` is the key of a claim to go on with, or the key that a new claim gets. Without it the new
+  claim gets a random UUID from the operating system's source.
+- `release_task` and `set_agent_session` check what they are given: `agent` must be the one that holds
+  the task, and `claim` its key. A person releases without a key.
+- A claim from before there were keys has none, and every session of the same agent can go on with it.
+- A claim ends when its task gets done or archived, whatever does it: a move, a status, an archive, a lane
+  that is retyped or deleted, a restored or undone change, or an import. The name stays, the session is
+  empty, and the key is deleted. Moving between open lanes keeps the claim.
+- Each change that can be seen adds an `agent` entry such as `codex · Working` to the history: before the
+  `status` entry when an agent claims, after it when a task gets done, and before `archived`. These
+  entries can be neither restored nor undone. A new key alone adds none.
+- A claim in an imported file becomes idle, and a claim that is live in the store keeps its key. Exports
+  have no keys.
+
+`ClaimResult` has the saved `task` and the `claim`, which is empty for a claim without a key that went on
+unchanged. Over the C ABI `claim_task` returns the task alone, as OpenBoard's does (section 6.2). A
+program that claims over the C ABI therefore makes its own key, from a cryptographically sound source of
+random numbers, and passes it as `claim`: if the call succeeds, that is the key, except that a claim that
+goes on unchanged keeps the one it had. No Rattleboard CLI/MCP protocol is implied by these core operations.
 
 ### 4.5 Search
 
@@ -578,10 +597,22 @@ field conflict adds members to the error object; every other error has just `kin
 {"error": {"kind": "conflict", "message": "...", "id": "task-1", "fields": ["title"], "current": {"...": "full task record"}}}
 ```
 
+The claim methods (section 4.4) are:
+
+| Method | Arguments | `ok` value | Errors |
+| --- | --- | --- | --- |
+| `claim_task` | `{"id": str, "agent": str, "claim"?: str or null, "force"?: bool or null}` | the `Task`, without the key | `invalid_input`, `not_found` |
+| `release_task` | `{"id": str, "agent"?: str or null, "claim"?: str or null}` | the `Task` | `invalid_input`, `not_found` |
+| `set_agent_session` | `{"id": str, "session": str, "agent"?: str or null, "claim"?: str or null}` | the `Task` | `invalid_input`, `not_found` |
+
+A missing `id`, `agent` of `claim_task`, or `session`, and an unknown `session` are `bad_call`. The GTK app
+only calls `release_task`, with the agent that it shows, so that a claim that another agent has made
+meanwhile stays. It never claims.
+
 The GTK method set covers projects, lanes, tasks, labels, modules, history/restoration, search,
-links/evidence, and `data_version`. Hard deletes, claims, cycles/pins/attachments,
+links/evidence, releasing claims, and `data_version`. Hard deletes, cycles/pins/attachments,
 connectors, Git resolution, and import/export execution are not GTK methods yet. They remain
-separate follow-up interfaces. In particular, the GTK app does not claim tasks.
+separate follow-up interfaces.
 
 ### 6.3 Lifecycle, threading, and versioning
 
@@ -635,8 +666,7 @@ behavior, including:
 - editable-field patch behavior so an editor does not overwrite unrelated concurrent changes;
 - history with its merging of consecutive text edits, actor/outcome metadata, and restoration as a
   new edit;
-- claim ownership/session rules when claims are implemented, without changing surrounding agent
-  tools.
+- claim ownership/session rules, without changing surrounding agent tools.
 
 Compatibility is tested at the domain/API level, not by requiring Blood's physical storage to
 match OpenBoard's SQLite schema.
@@ -705,9 +735,7 @@ For this document and the initial MVP, the following are non-goals:
 - Implementing GTK widgets, board/task views, themes, rendering, native UI engine selection, or
   full Linux frontend parity (BB-7, BB-14, and BB-15).
 - Implementing cycles, pins, attachments, connectors/sync, or Git repository/commit behavior (BB-13 and
-  related later work). Search was added by BB-11 (section 4.5), links and evidence by BB-12.
-- Implementing claims in this change (BB-10); their interface is recorded here so later work does
-  not invent incompatible semantics.
+  related later work). Search was added by BB-11 (section 4.5), links and evidence by BB-12, claims by BB-10 (section 4.4).
 - Changing packaging, installation, release, account/cloud, analytics, or sync infrastructure.
 
 These are scope boundaries, not permission to lose data or break an operation that a later phase
@@ -726,7 +754,7 @@ Subsequent implementation must add tests for:
 5. Atomic ordering/status changes, history restoration, archive/restore, and claim ownership when
    those features are implemented.
 
-An open decision for the supervisor and follow-up tasks is whether a separate agent/CLI bridge is
-needed for claims and other non-GTK operations. The OpenBoard JSON version and extension policy is defined in
+An open decision for the supervisor and follow-up tasks is whether a separate agent/CLI program is
+needed to claim tasks and for other operations that the app does not have. The OpenBoard JSON version and extension policy is defined in
 [`openboard-json-policy.md`](openboard-json-policy.md), with remaining implementation deltas
 tracked for BB-45 and BB-21. They do not block this interface document.

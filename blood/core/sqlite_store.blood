@@ -802,7 +802,7 @@ priv fn load_groups(mut db: bsqlite.Database, path: str, mut snapshot: Snapshot)
 }
 
 priv fn load_tasks(mut db: bsqlite.Database, path: str, mut snapshot: Snapshot) needs { std.sys.Fs } fails { FileFault } {
-    let rows = query_rows(mut db, path, "SELECT id, project_id, lane_id, number, title, notes, status, priority, due_date, sort_order, created_at, completed_at, kind, cycle_id, module_id, archived_at, agent, agent_session, commit_id, commit_date FROM task ORDER BY project_id, lane_id, sort_order, id")?
+    let rows = query_rows(mut db, path, "SELECT id, project_id, lane_id, number, title, notes, status, priority, due_date, sort_order, created_at, completed_at, kind, cycle_id, module_id, archived_at, agent, agent_session, commit_id, commit_date, agent_claim FROM task ORDER BY project_id, lane_id, sort_order, id")?
     let index: Map<str, u64> = Map.new<str, u64>()
     let highest: Map<str, i64> = Map.new<str, i64>()
     for i in 0..rows.len() {
@@ -814,6 +814,8 @@ priv fn load_tasks(mut db: bsqlite.Database, path: str, mut snapshot: Snapshot) 
         let kind = cell_text(rows, path, i, 12)?
         let session = cell_text(rows, path, i, 17)?
         index.insert(id.clone(), i)
+        let key = cell_text(rows, path, i, 20)?
+        if !key.is_empty() { snapshot.claims.push(ClaimKey { task_id: id.clone(), key }) }
         if number > (highest.lookup_str(project_id) ?? 0) { highest.insert(project_id.clone(), number) }
         snapshot.tasks.push(Task {
             id,
@@ -1111,6 +1113,21 @@ priv fn write_task_labels(mut db: bsqlite.Database, path: str, base: Vec<Task>, 
     count
 }
 
+/// Sets and clears the keys of claims, which `task_values` leaves out.
+priv fn write_claim_keys(mut db: bsqlite.Database, path: str, base: Snapshot, next: Snapshot) -> u64 needs { std.sys.Fs } fails { FileFault } {
+    if base.claims == next.claims { return 0 }
+    let stored = claim_keys(base)
+    let wanted = claim_keys(next)
+    let count: u64 = 0
+    for task in next.tasks {
+        let key = wanted.lookup_str(task.id) ?? ""
+        if key == (stored.lookup_str(task.id) ?? "") { continue }
+        write_row(mut db, path, "UPDATE task SET agent_claim = ?2 WHERE id = ?1", [text_value(task.id), text_value(key)])?
+        count += 1
+    }
+    count
+}
+
 /// Writes the difference between `base` and `next`, and returns the number of rows written. Rows are
 /// added before the rows that refer to them, and removed after: a task that leaves a deleted lane has
 /// moved by the time the lane goes, so the delete does not cascade to it.
@@ -1124,6 +1141,7 @@ priv fn write_difference(mut db: bsqlite.Database, path: str, base: Snapshot, ne
     count += write_changed(mut db, path, LABEL_SQL, base.labels, next.labels, { r => r.id.clone() }, { r => label_values(r) })?
     count += write_changed(mut db, path, LANE_SQL, base.lanes, next.lanes, { r => r.id.clone() }, { r => lane_values(r) })?
     count += write_changed(mut db, path, TASK_SQL, base.tasks, next.tasks, { r => r.id.clone() }, { r => task_values(r) })?
+    count += write_claim_keys(mut db, path, base, next)?
     count += write_task_labels(mut db, path, base.tasks, next.tasks)?
     count += write_changed(mut db, path, LINK_SQL, base.links, next.links, { r => r.id.clone() }, { r => link_values(r) })?
     count += delete_missing(mut db, path, LINK_SQL, base.links, next.links, { r => r.id.clone() })?

@@ -264,7 +264,6 @@ test "checked save reports rule violations as themselves even beside a concurren
         assert refused_kind(base, Task { label_ids: ["missing"], ..base.clone() })? == .InvalidInput
         assert refused_kind(base, Task { module_id: Option.Some("missing"), ..base.clone() })? == .NotFound
         assert refused_kind(base, Task { lane_id: fixture.done.clone(), ..base.clone() })? == .InvalidInput
-        assert refused_kind(base, Task { agent: "other", ..base.clone() })? == .Unsupported
         assert refused_kind(Task { id: "other", ..base.clone() }, base)? == .InvalidInput
         assert refused_kind(base, Task { id: "missing", ..base.clone() })? == .NotFound
     } }

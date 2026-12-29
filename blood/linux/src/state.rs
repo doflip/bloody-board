@@ -1,7 +1,9 @@
 use std::collections::HashSet;
 
+use crate::agent::agent_name;
 use crate::bridge::{
-    Bridge, BridgeError, Label, Lane, Module, Priority, Project, Task, TaskKind, TaskStatus,
+    AgentSession, Bridge, BridgeError, Label, Lane, Module, Priority, Project, Task, TaskKind,
+    TaskStatus,
 };
 
 #[derive(Debug, Default)]
@@ -183,6 +185,11 @@ pub enum Chip {
         date: String,
         state: DueState,
     },
+    /// The agent that holds the task. It is blocked when it can't go on, whatever the reason.
+    Agent {
+        name: String,
+        blocked: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,6 +242,12 @@ pub fn card_chips(task: &Task, labels: &[Label], modules: &[Module], today: &str
             state,
         });
     }
+    if task.agent_session.holds() {
+        chips.push(Chip::Agent {
+            name: agent_name(task),
+            blocked: task.agent_session == AgentSession::Blocked,
+        });
+    }
     chips
 }
 
@@ -263,6 +276,8 @@ pub fn chip_description(chip: &Chip) -> String {
             DueState::Today => format!("Due today, {date}"),
             DueState::Overdue => format!("Overdue since {date}"),
         },
+        Chip::Agent { name, blocked } if *blocked => format!("Held by {name}, blocked"),
+        Chip::Agent { name, .. } => format!("Held by {name}"),
     }
 }
 
@@ -387,7 +402,7 @@ mod tests {
             commit_date: None,
             archived_at: None,
             agent: String::new(),
-            agent_session: String::new(),
+            agent_session: AgentSession::None,
         }
     }
 
@@ -581,6 +596,29 @@ mod tests {
             "OB-2, Bug: Task 2. Priority: Urgent. Label: Bug. Label: Rust. Module: Board. \
              Overdue since 2026-11-17"
         );
+
+        // An agent that is stuck is something else than a task that waits for another one.
+        task.agent = "codex".to_string();
+        task.agent_session = AgentSession::Blocked;
+        task.due_date = None;
+        let mut chips = card_chips(&task, &[], &[], "2026-12-29");
+        let blocked = Chip::Agent {
+            name: "codex".to_string(),
+            blocked: true,
+        };
+        assert_eq!(chips, [Chip::Priority(Priority::Urgent), blocked]);
+        chips.insert(0, Chip::Blocked);
+        assert_eq!(
+            card_name("OB", &task, &chips),
+            "OB-2, Bug: Task 2. Blocked. Priority: Urgent. Held by codex, blocked"
+        );
+        task.agent_session = AgentSession::Working;
+        let chips = card_chips(&task, &[], &[], "2026-12-29");
+        assert_eq!(chip_description(&chips[1]), "Held by codex");
+        for session in [AgentSession::Idle, AgentSession::None] {
+            task.agent_session = session;
+            assert_eq!(card_chips(&task, &[], &[], "2026-12-29").len(), 1);
+        }
     }
 
     #[test]

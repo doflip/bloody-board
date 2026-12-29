@@ -129,8 +129,8 @@ priv fn seed_rich_store() -> Vec<Project> needs { Storage, std.sys.Clock } fails
     projects(true)?
 }
 
-/// Seed a live claim (Working or Blocked) directly through the neutral Storage transaction API,
-/// since task-claim mutations are a later-phase store capability.
+/// Seed a claim directly through the neutral Storage transaction API: one without a key, as from
+/// before OpenBoard had them, or a session that only another program leaves.
 priv fn seed_task_claim(task_id: str, agent: str, session: AgentSession) needs { Storage, std.sys.Clock } fails { Error } {
     storage_mutate { mut snapshot =>
         let result: Result<(), Error> = match task_index(snapshot, task_id) {

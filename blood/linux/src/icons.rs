@@ -34,6 +34,7 @@ pub enum Icon {
     Plus,
     Restore,
     Search,
+    Spark,
     Tag,
 }
 
@@ -81,6 +82,7 @@ impl Icon {
             Icon::Plus => "M8 2.6L8 13.4 M2.6 8L13.4 8",
             Icon::Restore => "M2.8 2.8L2.8 6.4L6.4 6.4 M3 6.2A5.4 5.4 0 1 1 2.8 9.8",
             Icon::Search => "M7 2.4A4.6 4.6 0 1 1 7 11.6A4.6 4.6 0 1 1 7 2.4Z M10.4 10.4L13.6 13.6",
+            Icon::Spark => "M8 2L9.3 6.7L14 8L9.3 9.3L8 14L6.7 9.3L2 8L6.7 6.7Z",
             Icon::Tag => {
                 "M2.2 3.2Q2.2 2.2 3.2 2.2L7.6 2.2L13.6 8.2Q14.2 8.8 13.6 9.4L9.4 13.6\
                  Q8.8 14.2 8.2 13.6L2.2 7.6Z M5.3 4.5A0.8 0.8 0 1 1 5.3 6.1A0.8 0.8 0 1 1 5.3 4.5Z"
@@ -334,6 +336,7 @@ mod tests {
             Icon::Next,
             Icon::Plus,
             Icon::Restore,
+            Icon::Spark,
             Icon::Tag,
         ];
         for icon in icons {

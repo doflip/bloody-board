@@ -401,7 +401,7 @@ impl App {
 
     /// Whether this click comes right after another one that opened, added or removed something, so
     /// that it is the second half of a double click, or comes from a key that is held down.
-    fn is_double_click(&self) -> bool {
+    pub fn is_double_click(&self) -> bool {
         let before = self.panel.last_click.replace(Some(Instant::now()));
         before.is_some_and(|before| before.elapsed() < DOUBLE_CLICK) || self.watch.key_repeats()
     }

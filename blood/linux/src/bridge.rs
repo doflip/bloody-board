@@ -120,6 +120,36 @@ impl TaskKind {
     }
 }
 
+/// What the agent of a task is doing with it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentSession {
+    /// No agent ever had the task, or its claim ended with the task.
+    #[default]
+    #[serde(rename = "")]
+    None,
+    Working,
+    Blocked,
+    /// It handed the task back.
+    Idle,
+}
+
+impl AgentSession {
+    /// Whether the agent holds the task, so that no other one can claim it.
+    pub fn holds(self) -> bool {
+        matches!(self, AgentSession::Working | AgentSession::Blocked)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AgentSession::None => "",
+            AgentSession::Working => "Working",
+            AgentSession::Blocked => "Blocked",
+            AgentSession::Idle => "Idle",
+        }
+    }
+}
+
 fn default_theme_mode() -> String {
     "auto".to_string()
 }
@@ -194,10 +224,11 @@ pub struct Task {
     pub commit_date: Option<String>,
     #[serde(default)]
     pub archived_at: Option<i64>,
+    /// Who holds it, or had it last. Any text, if another program has put it there.
     #[serde(default)]
     pub agent: String,
     #[serde(default)]
-    pub agent_session: String,
+    pub agent_session: AgentSession,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -665,6 +696,16 @@ impl Bridge {
         self.call_typed("archive_task", Some(&Args { id }))
     }
 
+    /// Hands the task back if `agent` holds it, or whoever does without a name.
+    pub fn release_task(&self, id: &str, agent: Option<&str>) -> Result<Task, BridgeError> {
+        #[derive(Serialize)]
+        struct Args<'a> {
+            id: &'a str,
+            agent: Option<&'a str>,
+        }
+        self.call_typed("release_task", Some(&Args { id, agent }))
+    }
+
     /// Records `actor` on every later change through this bridge. Empty for the person using it.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_actor(&self, actor: &str) -> Result<(), BridgeError> {
@@ -807,7 +848,7 @@ mod tests {
         let malformed = bridge.call_raw("projects", Some("{not json")).unwrap_err();
         assert!(malformed.contains("bad_call"), "{malformed}");
         let unsupported = bridge
-            .call_raw("claim_task", Some(r#"{"id":"task-1"}"#))
+            .call_raw("pin_item", Some(r#"{"id":"task-1"}"#))
             .unwrap_err();
         assert!(unsupported.contains("unsupported"), "{unsupported}");
     }

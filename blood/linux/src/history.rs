@@ -2,7 +2,8 @@
 
 use std::borrow::Cow;
 
-use crate::bridge::{Change, Label, Lane, Module, Priority, Task};
+use crate::agent::agent_name;
+use crate::bridge::{Change, Label, Lane, Module, Priority, Task, TaskStatus};
 use crate::links;
 use crate::state::short_date;
 
@@ -15,6 +16,8 @@ const RESTORABLE: [&str; 8] = [
 /// A value longer than this is shortened in the list.
 pub const SHORT_CHARS: usize = 130;
 pub const SHORT_LINES: usize = 3;
+/// The name of who did it can come from any program.
+const ACTOR_CHARS: usize = 60;
 
 pub fn field_name(field: &str) -> String {
     if field == "commit ID" {
@@ -49,8 +52,8 @@ fn shown_value<'a>(field: &str, value: &'a str) -> Cow<'a, str> {
                 _ => value.into(),
             }
         }
-        // Evidence can come from any program.
-        "links" => links::shown(value, usize::MAX).into(),
+        // Evidence and the names of agents can come from any program.
+        "links" | "agent" => links::shown(value, usize::MAX).into(),
         "commit ID" => value.chars().take(7).collect::<String>().into(),
         _ => value.into(),
     }
@@ -100,7 +103,8 @@ pub fn source(change: &Change) -> String {
         "older" => "not applied (a newer edit won)",
         other => other,
     };
-    let parts = [change.actor.trim(), outcome];
+    let actor = links::shown(change.actor.trim(), ACTOR_CHARS);
+    let parts = [actor.as_str(), outcome];
     let parts: Vec<&str> = parts.into_iter().filter(|part| !part.is_empty()).collect();
     parts.join(" · ")
 }
@@ -115,7 +119,7 @@ pub fn latest_actor(changes: &[Change], field: &str) -> Option<String> {
         .iter()
         .filter(|change| was_applied(change) && change.field == field);
     let actor = set.next()?.actor.trim();
-    (!actor.is_empty()).then(|| actor.to_string())
+    (!actor.is_empty()).then(|| links::shown(actor, ACTOR_CHARS))
 }
 
 /// The stored task and the names that its history speaks of.
@@ -257,6 +261,16 @@ pub fn restore_text(change: &Change, now: Now, unsaved: &[&str]) -> String {
             _ => " (it has another name now)",
         });
     }
+    let lane = now.lanes.iter().find(|lane| lane.name == change.old_value);
+    if field == "status"
+        && now.task.agent_session.holds()
+        && lane.is_some_and(|lane| lane.status == TaskStatus::Done)
+    {
+        text.push_str(&format!(
+            " (this ends the claim of {})",
+            agent_name(now.task)
+        ));
+    }
     if unsaved.contains(&field) {
         text.push_str(&format!(" (this replaces your unsaved {name})"));
     }
@@ -266,7 +280,7 @@ pub fn restore_text(change: &Change, now: Now, unsaved: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bridge::Bridge;
+    use crate::bridge::{AgentSession, Bridge};
     use crate::state::BoardState;
 
     fn change(field: &str, old: &str, new: &str) -> Change {
@@ -327,6 +341,17 @@ mod tests {
         assert_eq!(headline(&commit), "Commit");
         assert_eq!(values(&commit, false).unwrap(), "None → 43a191b");
 
+        let agent = change("agent", "codex · Working", "codex · Idle");
+        assert_eq!(headline(&agent), "Agent");
+        assert_eq!(
+            values(&agent, false).unwrap(),
+            "codex · Working → codex · Idle"
+        );
+        let first = change("agent", "", "x\u{202e}y · Working");
+        assert_eq!(
+            values(&first, false).unwrap(),
+            "None → x\\u{202e}y · Working"
+        );
         let added = change("links", "", "blocks OB-15");
         assert_eq!(headline(&added), "Links");
         assert_eq!(values(&added, false).unwrap(), "Blocks OB-15 added");
@@ -524,6 +549,23 @@ mod tests {
         assert_eq!(
             restore_text(&due, now, &["due date"]),
             "Set Due date back to Nov 17, 2026 (this replaces your unsaved Due date)"
+        );
+        let done = change("status", "Done", "To Do");
+        assert_eq!(restore_text(&done, now, &[]), "Set Status back to Done");
+        let held = Task {
+            agent: "codex".to_string(),
+            agent_session: AgentSession::Blocked,
+            ..now.task.clone()
+        };
+        let held = Now { task: &held, ..now };
+        assert_eq!(
+            restore_text(&done, held, &[]),
+            "Set Status back to Done (this ends the claim of codex)"
+        );
+        let backlog = change("status", "Backlog", "To Do");
+        assert_eq!(
+            restore_text(&backlog, held, &[]),
+            "Set Status back to Backlog"
         );
         let notes = change("notes", "one\ntwo", "three");
         assert_eq!(restore_text(&notes, now, &[]), "Set Notes back to one…");

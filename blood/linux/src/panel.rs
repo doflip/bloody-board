@@ -8,6 +8,7 @@ use gtk::prelude::*;
 use gtk::{accessible, gdk, glib};
 use gtk4 as gtk;
 
+use crate::agent::{AgentRow, agent_name};
 use crate::bridge::{
     Bridge, BridgeError, Change, Label, Lane, Module, Priority, Project, Task, TaskKind,
 };
@@ -67,6 +68,8 @@ pub enum What {
     },
     /// Removes the link with this id.
     Unlink(String),
+    /// Hands the task back from this agent.
+    Release(String),
 }
 
 struct Save {
@@ -140,6 +143,7 @@ pub struct Parts {
     pub history: HistoryList,
     pub links: LinksPage,
     pub blockers: Blockers,
+    pub agent: AgentRow,
     notice: Notice,
     head: Head,
     pages: gtk::Stack,
@@ -220,6 +224,10 @@ impl Content {
         let Content { project, task, .. } = self;
         let id = display_task_id(&project.key, task.number);
         format!("{id} {}", task.title)
+    }
+
+    pub fn lane(&self, id: &str) -> Option<&Lane> {
+        self.lanes.iter().find(|lane| lane.id == id)
     }
 
     pub fn whereabouts(&self) -> Whereabouts {
@@ -399,6 +407,13 @@ impl Parts {
         head.labels.show(label_chips(task, &content.labels));
         head.module
             .show(module_chip(task, &content.modules).into_iter().collect());
+        self.show_agent(task);
+        let claim = match task.agent_session.holds() {
+            true => format!(" This ends the claim of {}.", agent_name(task)),
+            false => String::new(),
+        };
+        let tip = format!("Take it off the board. It stays in the data file.{claim}");
+        self.archive.set_tooltip_text(Some(&tip));
     }
 
     /// The names of the fields with unsaved edits, as the history has them.
@@ -556,7 +571,7 @@ fn growing(view: &gtk::TextView) -> gtk::Overlay {
 }
 
 /// A property: icon and name on the left, value on the right, a rule below.
-fn property(icon: Icon, name: &str, value: &impl IsA<gtk::Widget>) -> gtk::Box {
+pub fn property(icon: Icon, name: &str, value: &impl IsA<gtk::Widget>) -> gtk::Box {
     let row = hbox(10);
     row.add_css_class("bb-property");
     row.append(&icons::icon(icon));
@@ -713,7 +728,8 @@ impl App {
                 label_chips(task, &content.labels),
                 module_chip(task, &content.modules),
             );
-            (content.project.clone(), chips)
+            let agent = (task.agent.clone(), task.agent_session);
+            (content.project.clone(), chips, agent)
         };
         let same_head = head(&parts.content.borrow()) == head(&content);
         parts.fill(edit, &content.lanes);
@@ -896,6 +912,8 @@ impl App {
         rows.append(&property(Icon::Calendar, "Due date", &due_box));
         let module = ChipRow::new(Icon::Cube, "Module");
         rows.append(&module.row);
+        let agent = AgentRow::new();
+        rows.append(&agent.root);
 
         rows.append(&label("Notes", "bb-notes-heading"));
         let notes = text_view(&stored.notes, "Notes");
@@ -927,7 +945,6 @@ impl App {
         let foot = hbox(8);
         foot.add_css_class("bb-panel-foot");
         let archive = widgets::text_button("Archive", "bb-secondary");
-        archive.set_tooltip_text(Some("Take it off the board. It stays in the data file."));
         let app = Rc::clone(self);
         archive.connect_clicked(move |_| app.archive_task());
         let unsaved_note = widgets::paragraph("", "bb-unsaved");
@@ -1000,6 +1017,7 @@ impl App {
             history,
             links,
             blockers,
+            agent,
             notice,
             head: Head {
                 mark,
@@ -1028,6 +1046,8 @@ impl App {
         });
         parts.fill(edit, &parts.content.borrow().lanes);
         parts.show_content();
+        parts.show_claim_end();
+        self.connect_agent(&parts);
         self.connect_history(&parts);
         self.connect_links(&parts);
         panel.parts.replace(Some(parts));
@@ -1092,6 +1112,9 @@ impl App {
 
     /// Returns whether the task's card has to change.
     fn note_unsaved(&self, parts: &Parts) -> bool {
+        if let Some(news) = parts.show_claim_end() {
+            self.announce(&news);
+        }
         let unsaved = parts.edit().unsaved();
         let before = parts.unsaved.replace(unsaved);
         before.is_empty() != parts.unsaved.borrow().is_empty()
@@ -1381,6 +1404,7 @@ impl App {
             let lanes = parts.content.borrow().lanes.clone();
             parts.fill(edit, &lanes);
             parts.content.borrow_mut().take_over(stored);
+            parts.show_content();
             if *settled == Settled::Everything {
                 parts.note.replace(None);
                 parts.failure.replace(None);
