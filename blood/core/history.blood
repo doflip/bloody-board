@@ -70,7 +70,8 @@ pub struct StoredHistory {
 /// A history entry as callers see it.
 @derive(Eq, Show)
 pub struct HistoryChange {
-    /// `t<seq>` for a task's entry, `e<seq>` for any other. The argument of `restore_change`.
+    /// `t<seq>` for a task's entry, `e<seq>` for any other. The argument of `restore_change` and
+    /// `undo_change`.
     pub change: str
     pub item: str
     pub item_id: str
@@ -84,6 +85,8 @@ pub struct HistoryChange {
     pub reason: str
     /// Whether `restore_change` would succeed now.
     pub restorable: bool
+    /// Whether `undo_change` would succeed now.
+    pub undoable: bool
 }
 
 /// Who makes a change, and when.
@@ -447,6 +450,29 @@ priv fn can_restore(context: Snapshot, entry: HistoryEntry) -> bool {
     (try restore_entry(mut trial, entry, entry.at)).is_ok()
 }
 
+/// The entry the other way round, so that restoring it brings back the value it replaced. Only for a
+/// task's own values, and not for a change from elsewhere that never took effect.
+priv fn undo_of(entry: HistoryEntry) -> HistoryEntry fails { Error } {
+    let has_value = match entry.field {
+        "title" | "notes" | "type" | "priority" | "due date" | "module" | "labels" | "status" => entry.log == .Task,
+        _ => false,
+    }
+    if !has_value || entry.outcome == "older" || entry.outcome == "refused" {
+        fail store_invalid("A '${entry.field}' entry has nothing to undo.")
+    }
+    HistoryEntry {
+        old_value: entry.new_value.clone(),
+        new_value: entry.old_value.clone(),
+        old_raw: entry.new_raw.clone(),
+        new_raw: entry.old_raw.clone(),
+        ..entry.clone()
+    }
+}
+
+priv fn can_undo(context: Snapshot, entry: HistoryEntry) -> bool {
+    match try undo_of(entry) { .Ok(undo) => can_restore(context, undo), .Err(_) => false }
+}
+
 /// The part of `snapshot` that restoring an entry can depend on, so that trying is cheap: no tasks
 /// but the entry's own and those an agent holds, which refuse to move.
 priv fn restore_context(snapshot: Snapshot, project_id: str, task_id: str) -> Snapshot {
@@ -737,6 +763,7 @@ priv fn listed_changes(entries: Vec<HistoryEntry>, context: Snapshot) -> Vec<His
             outcome: entry.outcome.clone(),
             reason: entry.reason.clone(),
             restorable: can_restore(context, entry),
+            undoable: can_undo(context, entry),
         })
     }
     out
@@ -766,11 +793,21 @@ pub fn project_history(project_id: str) -> Vec<HistoryChange> needs { Storage } 
 /// Brings back the value a history entry set, or the item whose deletion it records. This is a new
 /// edit with its own entry; the old entry stays.
 pub fn restore_change(change: str) -> () needs { Storage, std.sys.Clock } fails { Error } {
+    apply_stored(change, false)?
+}
+
+/// Brings back the value that a task's history entry replaced, whatever happened since. Like
+/// `restore_change`, it is a new edit.
+pub fn undo_change(change: str) -> () needs { Storage, std.sys.Clock } fails { Error } {
+    apply_stored(change, true)?
+}
+
+priv fn apply_stored(change: str, undo: bool) -> () needs { Storage, std.sys.Clock } fails { Error } {
     let (log, seq) = parse_change(change)?
     let at = std.time.wall_ns() / 1000000
     storage_transact { mut transaction =>
         let before = transaction.snapshot.clone()
-        let result = try restore_stored(mut transaction, change, log, seq, at)
+        let result = try restore_stored(mut transaction, change, log, seq, undo, at)
         if result is .Ok(_) {
             // Not `record_edits`: a restored text is no typing, and merging it could remove an entry.
             for step in edit_history(before, transaction.snapshot, HistoryStamp { actor: transaction.actor.clone(), at }) {
@@ -781,9 +818,10 @@ pub fn restore_change(change: str) -> () needs { Storage, std.sys.Clock } fails 
     }?
 }
 
-priv fn restore_stored(mut transaction: StorageTransaction, change: str, log: HistoryLog, seq: i64, at: i64) -> ()
+priv fn restore_stored(mut transaction: StorageTransaction, change: str, log: HistoryLog, seq: i64, undo: bool, at: i64) -> ()
     needs { Storage } fails { Error } {
     let entries = Storage.history(transaction.handle, HistoryQuery.One(log, seq))?.entries
     if entries.is_empty() { fail store_not_found("History entry", change) }
-    restore_entry(mut transaction.snapshot, entries[0], at)?
+    let entry = if undo { undo_of(entries[0])? } else { entries[0].clone() }
+    restore_entry(mut transaction.snapshot, entry, at)?
 }

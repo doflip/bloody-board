@@ -251,7 +251,10 @@ test "a refused change leaves no entry and no version" {
         assert (try delete_lane(fixture.todo, fixture.todo)).is_err()
         assert (try create_task("missing", "New", false)).is_err()
         assert (try import_json_at(q("{'format':'openboard','version':15,'exported_at':1,'projects':[],'tasks':[],'history':[{'task_id':'${id}','field':'title'}]}"), .Merge, 1)).is_err()
-        for change in ["t1", "t99", "e99", "x1", "t", "", "tt1", "t1 ", "ü1"] { assert (try restore_change(change)).is_err() }
+        for change in ["t1", "t99", "e99", "x1", "t", "", "tt1", "t1 ", "ü1"] {
+            assert (try restore_change(change)).is_err()
+            assert (try undo_change(change)).is_err()
+        }
         assert_unchanged(before, "project-1")?
     } }
 }
@@ -342,6 +345,56 @@ test "restoring a value is a new entry and the old ones stay" {
     } }
 }
 
+test "undoing the only change of a value brings back the one the task began with" {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
+        let fixture = checked_fixture()?
+        let id = fixture.task.id
+        let start = update_task(Task { title: "Then", notes: "Before", kind: .Bug, priority: .High, due_date: .Some("2027-01-01"), module_id: .Some(fixture.modules[0].clone()), label_ids: [fixture.labels[0].clone()], ..fixture.task.clone() })?
+        std.sys.Clock.sleep(std.time.millis(60000))
+        let first = task_history(id)?.len()
+        let _ = update_task(Task { title: "Now", notes: "", kind: .Task, priority: .Low, due_date: .None, module_id: .None, label_ids: fixture.labels.clone(), ..start.clone() })?
+        let _ = move_task(id, fixture.done, 0)?
+        let _ = rename_lane(fixture.todo, "Next")?
+        let _ = create_lane("project-1", "To Do", .Doing)?
+        let _ = update_module(Module { name: "Omega", ..modules("project-1")?[0].clone() })?
+
+        let changes = task_history(id)?
+        let before = storage_history(HistoryQuery.Task(id.clone()))?.entries
+        assert changes.len() == first + 8
+        for i in 0..8 {
+            assert changes[i].undoable
+            undo_change(changes[i].change)?
+        }
+        assert stored_task(id)? == start
+        let after = storage_history(HistoryQuery.Task(id.clone()))?.entries
+        assert after.len() == before.len() + 8
+        for i in 0..before.len() { assert after[i + 8] == before[i] }
+        // And undoing that is the way forward again.
+        undo_change(task_history(id)?[7].change)?
+        assert stored_task(id)?.lane_id == fixture.done
+    } }
+}
+
+test "only a task's own values that took effect can be undone" {
+    provide { Storage.Memory, std.sys.Clock.Test, TestHost } {
+        let fixture = checked_fixture()?
+        let id = fixture.task.id
+        let _ = rename_lane(fixture.todo, "Next")?
+        add_foreign([
+            HistoryEntry { old_value: "Old", ..foreign("task", id, "title", "Shown") },
+            HistoryEntry { old_value: "Old", outcome: "applied", ..foreign("task", id, "title", "Synced") },
+            HistoryEntry { old_value: "Old", outcome: "older", ..foreign("task", id, "title", "Lost") },
+            HistoryEntry { old_value: "Old", outcome: "refused", ..foreign("task", id, "title", "Refused") },
+            HistoryEntry { old_value: "Gone", ..foreign("task", id, "status", "Next") },
+        ])?
+        let answers: Vec<str> = []
+        for item in task_history(id)? { answers.push("${item.field} ${item.new_value} ${item.undoable}") }
+        assert std.text.join(answers, ", ") ==
+            "status Next false, title Refused false, title Lost false, title Synced true, title Shown true, created To Do false"
+        for item in project_history("project-1")? { assert !item.undoable }
+    }
+}
+
 test "restoring text right after an edit is still a new entry" {
     for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
         let fixture = checked_fixture()?
@@ -421,9 +474,9 @@ test "a deleted lane label or module comes back as it was" {
 }
 
 /// Whether an entry can be restored is asked before each of them is restored, forwards and backwards,
-/// so that every answer is checked against what `restore_change` then does.
-test "restorable is what restore_change does for every kind of entry" {
-    for in_file in ADAPTERS { for backwards in [false, true] { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
+/// so that every answer is checked against what `restore_change` or `undo_change` then does.
+test "restorable and undoable are what happens for every kind of entry" {
+    for in_file in ADAPTERS { for undoing in [false, true] { for backwards in [false, true] { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
         let fixture = checked_fixture()?
         let id = fixture.task.id
         let gone = create_lane("project-1", "Gone", .Doing)?.id
@@ -500,25 +553,31 @@ test "restorable is what restore_change does for every kind of entry" {
             let before = history_state("project-1")?
             for item in listed {
                 if item.change != change { continue }
-                let restored = try restore_change(change)
-                if restored.is_ok() != item.restorable {
-                    assert "${item.item} ${item.field} ${item.new_value} (${change}): ${item.restorable}" == ""
+                let expected = if undoing { item.undoable } else { item.restorable }
+                let restored = if undoing { try undo_change(change) } else { try restore_change(change) }
+                if restored.is_ok() != expected {
+                    assert "${item.item} ${item.field} ${item.new_value} (${change}): ${expected}" == ""
                 }
-                if !item.restorable { assert_unchanged(before, "project-1")? }
-                let kind = "${item.item} ${item.field} ${item.restorable}"
+                if !expected { assert_unchanged(before, "project-1")? }
+                let kind = "${item.item} ${item.field} ${expected}"
                 if !kinds.contains(kind) { kinds.push(kind) }
             }
         }
         // Without these the loop above would prove little.
-        for kind in ["task created false", "task title true", "task title false", "task status true", "task status false",
+        let undone: Vec<str> = ["task created false", "task title true", "task title false", "task notes true", "task type true", "task type false",
+            "task priority true", "task due date true", "task module true", "task labels true", "task status true", "task status false",
+            "task archived false", "task restored false", "task deleted false", "task cycle false", "task commit ID false",
+            "project name false", "lane deleted false", "label name false", "module description false"]
+        let restored: Vec<str> = ["task created false", "task title true", "task title false", "task status true", "task status false",
             "task labels true", "task labels false", "task module true", "task deleted true", "task deleted false",
             "task archived false", "task cycle false", "task commit ID false", "project key true", "project key false",
             "project deleted true", "project deleted false", "project archived true", "project theme_colors true",
             "lane status false", "lane deleted true", "lane deleted false", "label deleted true", "label deleted false",
-            "module archived true", "module description true", "cycle deleted true", "cycle name false", "pin deleted false"] {
+            "module archived true", "module description true", "cycle deleted true", "cycle name false", "pin deleted false"]
+        for kind in (if undoing { undone } else { restored }) {
             if !kinds.contains(kind) { assert kind == "" }
         }
-    } } }
+    } } } }
 }
 
 /// The same entry in the item log: OpenBoard records a deleted task there.

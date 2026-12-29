@@ -194,7 +194,7 @@ recorded. Entries are not part of `Snapshot`; they are read by query (section 4.
 
 | Field | Type | Contract |
 | --- | --- | --- |
-| `change` | `ChangeId` | `t<seq>` for a task's entry, `e<seq>` for any other; `seq` is store-local. The argument of `restore_change`. |
+| `change` | `ChangeId` | `t<seq>` for a task's entry, `e<seq>` for any other; `seq` is store-local. The argument of `restore_change` and `undo_change`. |
 | `item` | `str` | `task`, `project`, `lane`, `label`, `module`, or `cycle`; OpenBoard also writes other kinds. |
 | `item_id` | `str` | Id of that item. |
 | `at` | `Timestamp` | Change time. |
@@ -204,6 +204,7 @@ recorded. Entries are not part of `Snapshot`; they are read by query (section 4.
 | `outcome` | `str` | Empty, or `applied`, `older`, `refused`, or `renumbered` for imported/remote changes. |
 | `reason` | `str` | Empty for every entry this core writes; kept as stored otherwise. |
 | `restorable` | `bool` | Whether `restore_change` would succeed now. |
+| `undoable` | `bool` | Whether `undo_change` would succeed now. |
 
 A task's fields are `created` (`new_value` is the lane name), `title`, `notes`, `type`,
 `priority`, `due date`, `module`, `labels`, `status`, `archived`, and `restored`. `status` shows
@@ -296,14 +297,19 @@ opaque ids.
 | `task_history(task_id) -> Vec<Change>` | Task history, newest first; archived tasks retain it. An unknown id has none. |
 | `project_history(project_id) -> Vec<Change>` | History of the project and its lanes, labels, modules, and cycles (and removed tasks), newest first. |
 | `restore_change(change: ChangeId)` | Make the value the entry set the value again, or bring back what it deleted, as a new edit; a failure writes nothing. |
+| `undo_change(change: ChangeId)` | Make the value the entry replaced the value again, as a new edit; a failure writes nothing. Not in OpenBoard. |
 | `claim_task(id, agent, claim?, force?) -> ClaimResult` | Atomically check ownership, move to the first In Progress lane when needed, and return a session-specific claim credential. |
 | `release_task(id, agent?, claim?) -> Task` | Release only the matching session when credentials are supplied; leave the task in its lane and make it idle. |
 | `set_agent_session(id, session, agent?, claim?) -> Task` | Change a held task between working and blocked only for the matching owner. |
 
-Restoring sets the entry's `new_value`; to undo a change, restore the earlier entry that set the
-value wanted. The old entries stay and the edit gets its own: a restored `title` or `notes` never
-extends or removes the latest entry, as it can in OpenBoard. It passes the usual validation. In
-addition:
+Restoring sets the entry's `new_value`, as in OpenBoard; undoing sets its `old_value`, whatever
+happened since. Only undoing reaches the value a task began with, because no entry set that one. It
+works for a task's `title`, `notes`, `type`, `priority`, `due date`, `module`, `labels`, and
+`status` entries, except those with the outcome `older` or `refused`, which never took effect;
+anything else is `invalid_input`. What follows holds for both.
+
+The old entries stay and the edit gets its own: a restored `title` or `notes` never extends or
+removes the latest entry, as it can in OpenBoard. It passes the usual validation. In addition:
 
 - A value that is already current succeeds and records nothing. A `status` restore puts the task
   at the top of that lane, even if it is in it already.
@@ -467,6 +473,7 @@ The history methods are:
 | `task_history` | `{"task_id": str}` | array of `Change`, newest first | |
 | `project_history` | `{"project_id": str}` | array of `Change`, newest first | |
 | `restore_change` | `{"change": str}` | `null` | `invalid_input`, `not_found`, `unsupported` (section 4.4) |
+| `undo_change` | `{"change": str}` | `null` | as for `restore_change` |
 
 A missing argument is `bad_call`, and any of them can report `storage`. A `Change` object has every
 field of section 3.3: `at` is a number, `restorable` a boolean, and the rest are strings.

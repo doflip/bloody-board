@@ -234,6 +234,7 @@ priv struct WireChange {
     priv outcome: str
     priv reason: str
     priv restorable: bool
+    priv undoable: bool
 }
 
 @derive(std.Json)
@@ -464,6 +465,7 @@ priv fn changes_to_wire(values: Vec<HistoryChange>) -> Vec<WireChange> {
             outcome: value.outcome.clone(),
             reason: value.reason.clone(),
             restorable: value.restorable,
+            undoable: value.undoable,
         })
     }
     out
@@ -885,6 +887,10 @@ priv fn dispatch(method: str, args: CallArgs) -> str needs { Storage, std.sys.Cl
         },
         "restore_change" => {
             restore_change(required_text_arg(args.change, "change")?)?
+            "null"
+        },
+        "undo_change" => {
+            undo_change(required_text_arg(args.change, "change")?)?
             "null"
         },
         _ => fail bridge_bad("Unknown store method '${method}'."),
