@@ -3,7 +3,7 @@ namespace bloody_board_core
 // The core operations, the Storage service they go through, and the memory adapter. The adapter in
 // this file ignores the location passed to open; sqlite_store.blood has the one that uses a file.
 //
-// Later-phase capabilities (claims, search, links/evidence, cycles/pins/attachments and Git) are not
+// Later-phase capabilities (claims, links/evidence, cycles/pins/attachments and Git) are not
 // implemented by this file. The unsupported operation below gives the bridge an explicit error
 // instead of a false success. history.blood records what the operations here change.
 

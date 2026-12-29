@@ -1,0 +1,186 @@
+namespace bloody_board_core
+
+// Search over every active project (BB-11), with OpenBoard's matching, scores and order. OpenBoard also
+// matches the names of attached files (8 points, between a module and the notes); this core has no
+// attachments yet.
+
+/// How many projects, and how many modules, a search returns at most.
+priv const MAX_OTHER_RESULTS: u64 = 8
+
+@derive(Eq, Show)
+pub struct SearchResults {
+    pub projects: Vec<Project> = []
+    /// Best match first.
+    pub tasks: Vec<Task> = []
+    pub modules: Vec<Module> = []
+}
+
+/// A task that matches, by its place in the snapshot, and what decides its place in the results.
+@derive(Copy)
+priv struct TaskHit {
+    priv at: u64
+    priv score: u64
+    priv created_at: i64
+    priv number: i64
+}
+
+/// Of equal matches the newer one comes first.
+priv fn compare_hits(a: TaskHit, b: TaskHit) -> std.Ordering {
+    if a.score != b.score { return b.score.cmp(a.score) }
+    if a.created_at != b.created_at { return b.created_at.cmp(a.created_at) }
+    b.number.cmp(a.number)
+}
+
+/// Text as it is compared: in lower case. std has only the one-to-one case mappings. The dotted capital
+/// I, which has two characters in lower case, is written out as Rust does it. The two lower-case forms
+/// of the Greek sigma count as the same letter; Rust chooses between them by the place in the word.
+priv fn search_text(text: str) -> str {
+    if std.text.is_ascii(text) { return std.text.lower(text) }
+    std.text.lower(text.replace("İ", "i\u{307}")).replace("ς", "σ")
+}
+
+/// The words of a query, split at any Unicode white space.
+priv fn search_words(query: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let word = ""
+    for c in search_text(query).chars() {
+        if !std.text.is_whitespace(c) {
+            word.push_char(c)
+        } else if !word.is_empty() {
+            words.push(word.clone())
+            word = ""
+        }
+    }
+    if !word.is_empty() { words.push(word) }
+    words
+}
+
+/// Whether a word that begins with `word` is in `text`. Letters and digits make up a word, so
+/// `word` may hold other characters, but then no word begins with it.
+priv fn has_word_start(text: str, word: str) -> bool {
+    for c in word.chars() {
+        if !std.text.is_alphanumeric(c) { return false }
+    }
+    let from: u64 = 0
+    loop {
+        let at = try { text.find_from(word, from)? } catch { NotFound { .. } => return false }
+        if at == 0 { return true }
+        let before = std.text.char_start_before(text, at)
+        if !std.text.is_alphanumeric(std.text.decode_char(text, before).c) { return true }
+        from = at + std.text.decode_char(text, at).len
+    }
+}
+
+/// A task's score, or `.None` if a word is nowhere in it or only words of its project's name or key
+/// match.
+priv fn score_task(
+    task: Task,
+    key: str,
+    words: Vec<str>,
+    in_project: Vec<bool>,
+    labels: Map<str, str>,
+    modules: Map<str, str>,
+) -> Option<u64> {
+    let id = "${key}-${task.number}"
+    let title = search_text(task.title)
+    // Most tasks need them only for words that are nowhere else.
+    let notes: Option<str> = .None
+    let score: u64 = 0
+    let hits_task = false
+    for i in 0..words.len() {
+        let word = words[i]
+        let hit: u64 = if id == word {
+            100
+        } else if id.starts_with(word) && word.contains("-") {
+            80
+        } else if title.starts_with(word) {
+            40
+        } else if title.contains(word) {
+            if has_word_start(title, word) { 30 } else { 20 }
+        } else if has_label(labels, task.label_ids, word) {
+            12
+        } else if task.module_id is .Some(module) && (modules.lookup_str(module) ?? "").contains(word) {
+            10
+        } else {
+            if notes is .None { notes = .Some(search_text(task.notes)) }
+            if (notes ?? "").contains(word) {
+                6
+            } else if in_project[i] {
+                1
+            } else {
+                return .None
+            }
+        }
+        if hit > 1 { hits_task = true }
+        score += hit
+    }
+    if !hits_task { return .None }
+    .Some(if task.status == .Done { score } else { score + 5 })
+}
+
+priv fn has_label(labels: Map<str, str>, ids: Vec<str>, word: str) -> bool {
+    for id in ids {
+        if (labels.lookup_str(id) ?? "").contains(word) { return true }
+    }
+    false
+}
+
+priv fn search_snapshot(snapshot: Snapshot, words: Vec<str>, limit: u32) -> SearchResults {
+    let results = SearchResults {}
+    let hits: Vec<TaskHit> = []
+    for project in projects_from_snapshot(snapshot, false) {
+        let name = search_text(project.name)
+        let key = search_text(project.key)
+        let notes = search_text(project.notes)
+        let in_project: Vec<bool> = []
+        let matches = true
+        for word in words {
+            let found = name.contains(word) || key.contains(word)
+            in_project.push(found)
+            if !found && !notes.contains(word) { matches = false }
+        }
+        if matches && results.projects.len() < MAX_OTHER_RESULTS { results.projects.push(project.clone()) }
+
+        let modules: Map<str, str> = Map.new<str, str>()
+        for module in modules_from_snapshot(snapshot, project.id) {
+            let module_name = search_text(module.name)
+            let text = "${module_name} ${search_text(module.description)}"
+            modules.insert(module.id.clone(), module_name)
+            let own = false
+            let every = true
+            for i in 0..words.len() {
+                if text.contains(words[i]) { own = true } else if !in_project[i] { every = false }
+            }
+            if own && every && results.modules.len() < MAX_OTHER_RESULTS { results.modules.push(module.clone()) }
+        }
+
+        if limit == 0 { continue }
+        let labels: Map<str, str> = Map.new<str, str>()
+        for label in snapshot.labels {
+            if label.project_id == project.id { labels.insert(label.id.clone(), search_text(label.name)) }
+        }
+        for at in 0..snapshot.tasks.len() {
+            let task = snapshot.tasks[at]
+            if task.project_id != project.id || task.archived_at is .Some { continue }
+            if score_task(task, key, words, in_project, labels, modules) is .Some(score) {
+                hits.push(TaskHit { at, score, created_at: task.created_at, number: task.number })
+            }
+        }
+    }
+    hits.sort_by { a, b => compare_hits(a, b) }
+    for i in 0..std.num.min(hits.len(), limit.to_u64()) { results.tasks.push(snapshot.tasks[hits[i].at].clone()) }
+    results
+}
+
+/// Finds the projects, work items and modules that every word of `query` is in, whatever its case. `limit`
+/// is for the work items. A query without words finds nothing.
+pub fn search(query: str, limit: u32) -> SearchResults needs { Storage } fails { Error } {
+    let words = search_words(query)
+    if words.is_empty() { return SearchResults {} }
+    search_snapshot(storage_snapshot()?, words, limit)
+}
+
+/// The work items of `search`.
+pub fn search_tasks(query: str, limit: u32) -> Vec<Task> needs { Storage } fails { Error } {
+    search(query, limit)?.tasks
+}

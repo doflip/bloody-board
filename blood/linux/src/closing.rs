@@ -65,6 +65,7 @@ impl App {
     }
 
     fn show_question(self: &Rc<Self>, unsaved: &[(String, String)]) {
+        self.close_search();
         let dialog = gtk::Window::builder()
             .transient_for(&self.window)
             .modal(true)

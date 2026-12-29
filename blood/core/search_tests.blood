@@ -1,0 +1,261 @@
+namespace bloody_board_core
+
+// ---- helpers ----------------------------------------------------------------------------------
+
+/// The titles that `query` finds, best match first.
+priv fn found_titles(query: str) -> str needs { Storage } fails { Error } {
+    let out: Vec<str> = []
+    for task in search_tasks(query, 10)? { out.push(task.title.clone()) }
+    std.text.join(out, " | ")
+}
+
+priv fn found_projects(query: str) -> str needs { Storage } fails { Error } {
+    let out: Vec<str> = []
+    for project in search(query, 10)?.projects { out.push(project.name.clone()) }
+    std.text.join(out, " | ")
+}
+
+priv fn found_modules(query: str) -> str needs { Storage } fails { Error } {
+    let out: Vec<str> = []
+    for module in search(query, 10)?.modules { out.push(module.name.clone()) }
+    std.text.join(out, " | ")
+}
+
+// ---- ported from OpenBoard --------------------------------------------------------------------
+
+test "search finds titles and ids in active projects" {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
+        let website = create_project(NewProject { name: "Website" })?
+        let old = create_project(NewProject { name: "Old" })?
+        let todo = store_test_lane(website.id, .Todo)?
+        let _ = create_task(todo.id, "Write 100% better copy", true)?
+        let _ = create_task(todo.id, "Fix the header", true)?
+        let _ = create_task(store_test_lane(old.id, .Todo)?.id, "Fix old header", true)?
+        let _ = set_project_archived(old.id, true)?
+
+        assert found_titles("header")? == "Fix the header"
+        assert found_titles("web-2")? == "Fix the header"
+        assert found_titles("100%")? == "Write 100% better copy"
+        assert found_titles("")? == ""
+        assert found_titles("  ")? == ""
+        assert found_projects("old")? == ""
+        let _ = set_project_archived(old.id, false)?
+        assert found_titles("old header")? == "Fix old header"
+        assert found_projects("old")? == "Old"
+    } }
+}
+
+test "search matches every word anywhere and ranks ids and titles first" {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
+        let website = create_project(NewProject { name: "Website" })?
+        let book = create_project(NewProject { name: "Book" })?
+        let todo = store_test_lane(website.id, .Todo)?
+        let about = create_task(todo.id, "Write the About page", false)?
+        let post = create_task(todo.id, "Post about the move", false)?
+        let notes = create_task(todo.id, "Polish", false)?
+        let _ = update_task(Task { notes: "Mention the about page", ..notes })?
+        let label = create_label(website.id, "Design", "pink")?
+        let _ = set_task_labels(post.id, [label.id.clone()])?
+        let chapter = create_task(store_test_lane(book.id, .Todo)?.id, "Пишу главу о Токио", false)?
+        let _ = create_module(book.id, "Draft", "First pass")?
+
+        // Word order doesn't matter; titles beat notes.
+        assert found_titles("page about")? == "Write the About page | Polish"
+        // A word may match a label or the project name, but one has to hit the task itself.
+        assert found_titles("design move")? == "Post about the move"
+        // Equal matches: newer first.
+        assert found_titles("website about")? == "Post about the move | Write the About page | Polish"
+        assert found_titles("website")? == ""
+        // Case-insensitive beyond ASCII, across projects.
+        assert found_titles("токио")? == chapter.title
+        // Exact ids win.
+        assert search_tasks("web-${about.number}", 10)?[0].id == about.id
+
+        assert found_projects("book")? == "Book"
+        assert found_modules("draft")? == "Draft"
+        assert found_modules("book draft")? == "Draft"
+        assert found_modules("website draft")? == ""
+    } }
+}
+
+// ---- our own ----------------------------------------------------------------------------------
+
+test "an exact id comes first and part of one needs its dash" {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
+        let website = create_project(NewProject { name: "Website" })?
+        let todo = store_test_lane(website.id, .Todo)?
+        for i in 1..=12 { let _ = create_task(todo.id, "Item ${i}", false)? }
+        let named = create_task(todo.id, "WEB-2 comes back", false)?
+        // 100 for the id, 80 for the start of one (the last task is WEB-13), 40 for the start of a title.
+        assert found_titles("web-1")? == "Item 1 | WEB-2 comes back | Item 12 | Item 11 | Item 10"
+        assert found_titles("web-2")? == "Item 2 | WEB-2 comes back"
+        assert found_titles("Web-12")? == "Item 12"
+        assert search_tasks("web-", 50)?.len() == 13
+        // Without the dash only the title counts, and the project's name on its own is not enough.
+        assert found_titles("web")? == named.title
+        assert found_titles("web-14")? == ""
+    } }
+}
+
+test "a word start beats the middle of a word and open tasks beat done ones" {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
+        let project = create_project(NewProject { name: "Alpha" })?
+        let todo = store_test_lane(project.id, .Todo)?
+        let done = store_test_lane(project.id, .Done)?
+        let _ = create_task(todo.id, "Port the code", false)?
+        let _ = create_task(todo.id, "Check import/port names", false)?
+        let _ = create_task(todo.id, "Plan the import", false)?
+        let _ = create_task(done.id, "Port done", false)?
+        let _ = create_task(done.id, "Rename port_a", false)?
+        let _ = create_task(done.id, "Plan the export", false)?
+        // 45, 40, 35, 30, 25, 20. The underscore ends no word, but it is no letter either.
+        assert found_titles("port")? ==
+            "Port the code | Port done | Check import/port names | Rename port_a | Plan the import | Plan the export"
+        // Words start after any character that is no letter or digit, and hold only those.
+        assert found_titles("/port")? == "Check import/port names"
+        // Two words add up: 40 + 30 beats 30 + 20.
+        assert found_titles("the port")? == "Port the code | Plan the import | Plan the export"
+    } }
+}
+
+test "labels modules and notes match in that order" {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
+        let project = create_project(NewProject { name: "Alpha" })?
+        let other = create_project(NewProject { name: "Beta" })?
+        let todo = store_test_lane(project.id, .Todo)?
+        let noted = create_task(todo.id, "Three", false)?
+        let _ = update_task(Task { notes: "A LAUNCH note", ..noted })?
+        let module = create_module(project.id, "Launch", "Everything for the big day")?
+        let grouped = create_task(todo.id, "Two", false)?
+        let _ = update_task(Task { module_id: .Some(module.id.clone()), ..grouped })?
+        let label = create_label(project.id, "Pre-launch", "red")?
+        let labelled = create_task(todo.id, "One", false)?
+        let _ = set_task_labels(labelled.id, [label.id.clone()])?
+        let _ = create_task(store_test_lane(other.id, .Todo)?.id, "Launch party", false)?
+        assert found_titles("launch")? == "Launch party | One | Two | Three"
+
+        // A module matches by its description too, or with words of its project, but not by those alone.
+        assert found_modules("BIG day")? == "Launch"
+        assert found_modules("alpha launch")? == "Launch"
+        assert found_modules("al launch")? == "Launch"
+        assert found_modules("alpha")? == ""
+        assert found_modules("beta launch")? == ""
+        // The description of its module does not find a task.
+        assert found_titles("big")? == ""
+        // An archived module is still found, as in OpenBoard.
+        let _ = set_module_archived(module.id, true)?
+        assert found_modules("launch")? == "Launch"
+
+        let _ = delete_label(label.id)?
+        assert found_titles("pre")? == ""
+        assert found_titles("launch")? == "Launch party | Two | Three"
+
+        // A project matches by its notes, but they do not count for its tasks and modules.
+        let _ = update_project(Project { notes: "Rocket science", ..project.clone() })?
+        assert found_projects("rocket ALPHA")? == "Alpha"
+        assert found_titles("rocket launch")? == ""
+        assert found_modules("rocket launch")? == ""
+    } }
+}
+
+test "limits hold for each kind of result" {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
+        for i in 1..=10 {
+            let project = create_project(NewProject { name: "Same ${i}" })?
+            let _ = create_module(project.id, "Same module ${i}", "")?
+            let _ = create_task(store_test_lane(project.id, .Todo)?.id, "Same task ${i}", false)?
+        }
+        let found = search("same", 3)?
+        assert found.projects.len() == 8
+        assert found.projects[0].name == "Same 1"
+        assert found.modules.len() == 8
+        assert found.modules[7].name == "Same module 8"
+        assert found.tasks.len() == 3
+        assert search("same", std.u32.MAX)?.tasks.len() == 10
+
+        let none = search("same", 0)?
+        assert none.tasks.is_empty()
+        assert none.projects.len() == 8
+        assert none.modules.len() == 8
+        assert search_tasks("same", 0)?.is_empty()
+        assert search("", 10)? == SearchResults {}
+        assert search(" \t\n\u{a0}", 10)? == SearchResults {}
+    } }
+}
+
+test "archived tasks are not found until they are back" {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
+        let project = create_project(NewProject { name: "Website" })?
+        let task = create_task(store_test_lane(project.id, .Todo)?.id, "Old idea", false)?
+        let _ = archive_task(task.id)?
+        assert found_titles("old idea")? == ""
+        assert found_titles("web-1")? == ""
+        let _ = restore_task(task.id)?
+        assert found_titles("old idea")? == "Old idea"
+    } }
+}
+
+test "case and white space beyond ASCII" {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
+        let project = create_project(NewProject { name: "Straße" })?
+        let todo = store_test_lane(project.id, .Todo)?
+        for title in ["Élan vital", "İstanbul", "ΟΔΟΣ", "日本語の本", "C++ (new)"] { let _ = create_task(todo.id, title, false)? }
+        assert found_titles("éLAN\u{a0}VITAL")? == "Élan vital"
+        assert found_titles("\u{2003}本")? == "日本語の本"
+        assert found_titles("c++ (NEW)")? == "C++ (new)"
+        assert found_projects("STRAßE")? == "Straße"
+        // Lower case, not case folding: ß is not ss, and a dotted capital I keeps its dot.
+        assert found_projects("strasse")? == ""
+        assert found_titles("İST")? == "İstanbul"
+        assert found_titles("ist")? == ""
+        // Either form of the small sigma finds the word, wherever it stands.
+        for query in ["οδος", "οδοσ", "ΟΔΟΣ"] { assert found_titles(query)? == "ΟΔΟΣ" }
+    } }
+}
+
+test "a search sees every edit at once whoever made it" {
+    provide { TestHost, std.sys.Clock.Test } {
+        let file = new_test_file()?
+        defer close_test_file(move file)
+        let path = file.folder.join("store.db")?
+        provide { FileStorage(file.state) } {
+            let project = create_project(NewProject { name: "Website" })?
+            let task = create_task(store_test_lane(project.id, .Todo)?.id, "First title", false)?
+            assert search_tasks("first title", 10)? == [task.clone()]
+
+            let edited = update_task(Task { title: "Local edit", ..task })?
+            assert found_titles("first title")? == ""
+            assert search_tasks("local edit", 10)? == [edited.clone()]
+
+            let other = open_file_store(path)?
+            defer close_file_store(move other)
+            provide { FileStorage(other) } { let _ = update_task(Task { title: "External edit", ..edited })? }
+            assert found_titles("local edit")? == ""
+            assert found_titles("external edit")? == "External edit"
+
+            // OpenBoard writes past our core.
+            outside_sql(path, "UPDATE task SET title = 'Edit from outside'")?
+            assert found_titles("external")? == ""
+            assert found_titles("outside")? == "Edit from outside"
+            outside_sql(path, "DELETE FROM task")?
+            assert found_titles("outside")? == ""
+        }
+    }
+}
+
+test "the bridge answers a search and refuses a call without its arguments" {
+    provide { Storage.Memory, std.sys.Clock.Fixed } {
+        let project = create_project(NewProject { name: "Website" })?
+        let task = create_task(store_test_lane(project.id, .Todo)?.id, "Header", false)?
+        let module = create_module(project.id, "Header work", "")?
+        let expected = "{\"projects\":[],\"tasks\":[${std.json.encode(task_to_wire(task))}],\"modules\":[${std.json.encode(module_to_wire(module))}]}"
+        assert dispatch("search", parse_call_args("{\"query\":\"header\",\"limit\":5}")?)? == expected
+        assert dispatch("search_tasks", parse_call_args("{\"query\":\"header\",\"limit\":5}")?)? == "[${std.json.encode(task_to_wire(task))}]"
+        assert dispatch("search", parse_call_args("{\"query\":\" \",\"limit\":5}")?)? == "{\"projects\":[],\"tasks\":[],\"modules\":[]}"
+        for method in ["search", "search_tasks"] {
+            assert bridge_test_failure(method, "{\"limit\":5}")?.contains("Missing argument 'query'.")
+            assert bridge_test_failure(method, "{\"query\":\"a\"}")?.contains("Missing argument 'limit'.")
+        }
+        assert parse_call_args("{\"query\":\"a\",\"limit\":-1}").is_err()
+    }
+}

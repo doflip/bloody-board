@@ -228,6 +228,16 @@ impl App {
             let found = app.core.read(look).await;
             let watch = &app.watch;
             watch.looking.set(false);
+            if let Ok((version, _)) = &found
+                && app.is_search_older_than(*version)
+            {
+                if app.hands_are_busy() {
+                    app.poll_again();
+                } else {
+                    watch.hands.borrow_mut().waiting = None;
+                    app.search_now();
+                }
+            }
             let shown = app.state.borrow().data_version;
             // The core's version says nothing about a file that was moved away.
             if found.is_ok_and(|(version, file)| version == shown && file == watch.file.get())

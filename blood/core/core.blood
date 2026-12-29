@@ -239,6 +239,14 @@ priv struct WireChange {
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
+priv struct WireSearchResults {
+    priv projects: Vec<WireProject>
+    priv tasks: Vec<WireTask>
+    priv modules: Vec<WireModule>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct WireErrorDetail {
     priv kind: str
     priv message: str
@@ -471,6 +479,14 @@ priv fn changes_to_wire(values: Vec<HistoryChange>) -> Vec<WireChange> {
     out
 }
 
+priv fn search_to_wire(value: SearchResults) -> WireSearchResults {
+    WireSearchResults {
+        projects: projects_to_wire(value.projects),
+        tasks: tasks_to_wire(value.tasks),
+        modules: modules_to_wire(value.modules),
+    }
+}
+
 priv fn optional_project(value: Option<Project>) -> Option<WireProject> {
     match value {
         .Some(item) => .Some(project_to_wire(item)),
@@ -552,6 +568,8 @@ priv struct CallArgs {
     priv module: Option<WireModule> = .None
     priv actor: Option<str> = .None
     priv change: Option<str> = .None
+    priv query: Option<str> = .None
+    priv limit: Option<u32> = .None
 }
 
 priv fn required_text_arg(value: Option<str>, field: str) -> str fails { Error } {
@@ -683,7 +701,7 @@ priv fn error_json(error: Error) -> str {
 
 priv fn later_method(method: str) -> bool {
     for candidate in [
-        "delete_project", "delete_task", "claim_task", "release_task", "set_agent_session", "search", "search_tasks",
+        "delete_project", "delete_task", "claim_task", "release_task", "set_agent_session",
         "item_links", "create_item_link", "delete_item_link", "blocked_task_ids",
         "attachments", "add_attachment", "remove_attachment", "attachment_path",
         "outside_links", "outside_link", "connect_task", "set_outside_state", "disconnect_task",
@@ -892,6 +910,16 @@ priv fn dispatch(method: str, args: CallArgs) -> str needs { Storage, std.sys.Cl
         "undo_change" => {
             undo_change(required_text_arg(args.change, "change")?)?
             "null"
+        },
+        "search" => {
+            let query = required_text_arg(args.query, "query")?
+            let limit = required_u32_arg(args.limit, "limit")?
+            std.json.encode(search_to_wire(search(query, limit)?))
+        },
+        "search_tasks" => {
+            let query = required_text_arg(args.query, "query")?
+            let limit = required_u32_arg(args.limit, "limit")?
+            std.json.encode(tasks_to_wire(search_tasks(query, limit)?))
         },
         _ => fail bridge_bad("Unknown store method '${method}'."),
     }

@@ -214,6 +214,14 @@ pub struct Module {
     pub name: String,
 }
 
+/// What a search found. The core's answer has modules too, which the app has no way to open yet.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct SearchResults {
+    pub projects: Vec<Project>,
+    /// Best match first.
+    pub tasks: Vec<Task>,
+}
+
 /// One history entry of a task, project, lane, label or module.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Change {
@@ -489,6 +497,16 @@ impl Bridge {
             id: &'a str,
         }
         self.call_typed("task", Some(&Args { id }))
+    }
+
+    /// `limit` is for the tasks.
+    pub fn search(&self, query: &str, limit: u32) -> Result<SearchResults, BridgeError> {
+        #[derive(Serialize)]
+        struct Args<'a> {
+            query: &'a str,
+            limit: u32,
+        }
+        self.call_typed("search", Some(&Args { query, limit }))
     }
 
     pub fn labels(&self, project_id: &str) -> Result<Vec<Label>, BridgeError> {

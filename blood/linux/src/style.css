@@ -289,6 +289,27 @@ button.bb-card:focus-visible { outline-offset: -2px; }
 .bb-question-item { font-weight: 600; }
 .bb-question-detail { font-size: 9.75pt; color: @dim; }
 
+/* The search window */
+.bb-behind-search { background-color: rgba(0, 0, 0, 0.6); }
+.bb-search {
+  margin: 88px 24px 24px; padding: 12px 0 0; min-width: 240px;
+  background-color: @popover; border: 1px solid @edge; border-radius: 2px;
+}
+.bb-search > entry { min-height: 38px; margin: 0 12px 12px; font-size: 11.25pt; }
+.bb-search > scrolledwindow { border-top: 1px solid @rule; }
+.bb-search > .bb-sign { padding: 8px 14px; border-top: 1px solid @rule; }
+.bb-search list { padding: 0 0 6px; }
+.bb-search list .bb-section { padding: 10px 14px 5px; }
+.bb-search row { padding: 6px 14px 6px 11px; border-left: 3px solid transparent; }
+.bb-search row:hover { background-color: @raised; }
+.bb-search row:selected { background-color: #363636; border-left-color: @accent; }
+.bb-result-title { font-weight: 600; }
+.bb-result-done { color: @done; }
+.bb-result-about { font-size: 9pt; color: @dim; }
+.bb-search-message { padding: 2px 14px 14px; color: @dim; }
+.bb-search-message.bb-search-reason { color: @warn; }
+.bb-search-message.bb-search-error { color: @danger; }
+
 /* History */
 .bb-history { padding: 0 6px 6px; }
 .bb-change { padding: 6px 4px 6px 0; }

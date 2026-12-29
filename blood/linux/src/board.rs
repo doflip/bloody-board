@@ -547,6 +547,48 @@ impl App {
         }
     }
 
+    /// Gives the focus to a task's card and scrolls the board and its lane to it.
+    pub fn show_card(&self, task_id: &str) {
+        self.focus_card(task_id);
+        let columns = self.board.columns.borrow();
+        let Some((lane_id, _)) = place_of(&columns, task_id) else {
+            return;
+        };
+        let Some(column) = columns.iter().find(|column| column.lane_id == lane_id) else {
+            return;
+        };
+        let (scroll, lanes) = (self.board.scroll.clone(), self.board.lanes.clone());
+        // `reveal` scrolls the lane. A new lane has no place before the next frame.
+        let first_frame = Cell::new(true);
+        column.root.add_tick_callback(move |lane, _| {
+            if first_frame.replace(false) {
+                return glib::ControlFlow::Continue;
+            }
+            if let Some(bounds) = lane.compute_bounds(&lanes) {
+                let left = f64::from(bounds.x());
+                let right = left + f64::from(bounds.width());
+                let at = scroll.hadjustment();
+                // This also ends GTK's own way there, which began when the lane had no place yet.
+                at.set_value(at.value().max(right - at.page_size()).min(left));
+            }
+            glib::ControlFlow::Break
+        });
+    }
+
+    /// Gives the focus back to a widget and scrolls nothing.
+    pub fn focus_in_place(&self, widget: &gtk::Widget) {
+        let board = &self.board;
+        let across = board.scroll.hadjustment().value();
+        board.keep_place.set(true);
+        match widget.downcast_ref::<gtk::Text>() {
+            // Its cursor and selection stay too.
+            Some(text) => text.grab_focus_without_selecting(),
+            None => widget.grab_focus(),
+        };
+        board.keep_place.set(false);
+        board.scroll.hadjustment().set_value(across);
+    }
+
     /// An empty lane.
     fn column(self: &Rc<Self>, lane: &Lane) -> Column {
         let head = hbox(8);

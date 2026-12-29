@@ -13,6 +13,7 @@ use crate::bridge::{Bridge, BridgeError, EXPECTED_ABI_VERSION, Project, TaskStat
 use crate::icons::{self, Icon};
 use crate::live::Watch;
 use crate::panel::Panel;
+use crate::search::{Search, is_search_key};
 use crate::sidebar::Sidebar;
 use crate::state::{BoardState, format_bridge_error, format_project_header, format_version_stamp};
 use crate::waiting::{Changes, SignAt};
@@ -41,6 +42,9 @@ pub struct App {
     pub sidebar: Sidebar,
     pub board: Board,
     pub panel: Panel,
+    pub search: Search,
+    /// Everything but the search window, which lies over it.
+    pub under_search: gtk::Box,
     pub watch: Watch,
     page: gtk::Box,
     header: Header,
@@ -242,6 +246,8 @@ pub fn open_window(application: &gtk::Application, core: Rc<Core>) {
         sidebar: Sidebar::new(),
         board: Board::new(),
         panel: Panel::new(),
+        search: Search::new(),
+        under_search: hbox(0),
         page: vbox(0),
         header: Header::new(&header_sign),
         header_sign,
@@ -262,15 +268,19 @@ pub fn open_window(application: &gtk::Application, core: Rc<Core>) {
     app.page.append(&app.board.scroll);
     app.page.append(&app.empty);
 
-    let root = hbox(0);
+    let root = &app.under_search;
     root.append(&app.sidebar.root);
     root.append(&app.page);
     root.append(&app.panel.root);
-    window.set_child(Some(&root));
+    let layers = gtk::Overlay::new();
+    layers.set_child(Some(root));
+    layers.add_overlay(&app.search.root);
+    window.set_child(Some(&layers));
 
     app.connect_header();
     app.connect_sidebar();
     app.connect_board();
+    app.connect_search();
     app.connect_keys();
     app.watch_width();
     app.watch_store();
@@ -341,19 +351,25 @@ impl App {
         }
     }
 
-    /// Ctrl N for a new work item and Alt 1 to 9 for the projects.
+    /// Ctrl K for the search, Ctrl N for a new work item and Alt 1 to 9 for the projects.
     fn connect_keys(self: &Rc<Self>) {
         let keys = gtk::EventControllerKey::new();
         let app = Rc::clone(self);
         keys.connect_key_pressed(move |_, key, _, held| {
+            if is_search_key(key, held) {
+                app.open_search();
+                return glib::Propagation::Stop;
+            }
             let held = held & gtk::accelerator_get_default_mod_mask();
             if held == gdk::ModifierType::CONTROL_MASK && key == gdk::Key::n {
+                app.close_search();
                 app.open_task_form();
                 return glib::Propagation::Stop;
             }
             let digit = key.to_unicode().and_then(|key| key.to_digit(10));
             match digit {
                 Some(digit @ 1..=9) if held == gdk::ModifierType::ALT_MASK => {
+                    app.close_search();
                     app.open_project_at(digit as usize - 1);
                     glib::Propagation::Stop
                 }

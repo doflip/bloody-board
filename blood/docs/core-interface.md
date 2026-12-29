@@ -334,6 +334,35 @@ credentials; exported files contain no claim keys.
 The credential is not included in subsequent task reads or exports. No Rattleboard CLI/MCP
 protocol is implied by these core operations.
 
+### 4.5 Search
+
+| Operation | Contract |
+| --- | --- |
+| `search(query, limit: u32) -> SearchResults` | The `projects`, `tasks`, and `modules` that match, across all active projects. `limit` is for the tasks; there are never more than 8 projects and 8 modules. |
+| `search_tasks(query, limit: u32) -> Vec<Task>` | Only the tasks of `search`. |
+
+The query is split into words at white space, and a query without words finds nothing. Every word must
+be somewhere in an item; order and case don't matter, also beyond ASCII. Archived projects, all that is
+in them, and archived tasks are left out; archived modules are not.
+
+- A **project** matches by its name, key, and notes. Projects are in sidebar order.
+- A **module** matches by its name and description. Words may be in its project's name or key instead,
+  but not all of them. Modules are in the order of their projects, then in their own.
+- A **task** gets points for each word, for the first of these that fits: the word is its id (100), or
+  the start of its id and has a dash (80); the title begins with it (40), a word in the title does (30),
+  or it is elsewhere in the title (20); it is in a label (12), the module's name (10), the notes (6), or
+  the project's name or key (1). A task that only its project's name and key match is left out. A task
+  that is not done gets 5 more. The highest sum comes first, then the newest task, then the highest
+  number.
+
+Each search is one consistent read of the store. There is no index, so a result is never older than the
+call.
+
+This is OpenBoard's search, with two differences. OpenBoard also matches the names of attached files (8
+points); there are no attachments here yet. And the two small forms of the Greek sigma (`σ`, `ς`) count
+as one letter: Blood's `std` has no lower case that depends on the place in a word, so OpenBoard's rule
+can't be followed. This finds all that OpenBoard finds, and also a word typed with the other form.
+
 ## 5. Storage-adapter boundary
 
 ### 5.1 Neutral contract
@@ -478,6 +507,16 @@ The history methods are:
 A missing argument is `bad_call`, and any of them can report `storage`. A `Change` object has every
 field of section 3.3: `at` is a number, `restorable` a boolean, and the rest are strings.
 
+The search methods (section 4.5) are:
+
+| Method | Arguments | `ok` value | Errors |
+| --- | --- | --- | --- |
+| `search` | `{"query": str, "limit": u32}` | `{"projects": [Project], "tasks": [Task], "modules": [Module]}` with full records | |
+| `search_tasks` | `{"query": str, "limit": u32}` | the array of `Task` that `search` has in `tasks` | |
+
+Both arguments are required. One that is missing, or a `limit` that is no `u32`, is `bad_call`; a data
+file that can't be read is `storage`. A query that finds nothing is no error.
+
 `update_task_checked` takes the same arguments as `update_task_from` (`base`, `task`). Only its
 field conflict adds members to the error object; every other error has just `kind` and `message`:
 
@@ -486,7 +525,7 @@ field conflict adds members to the error object; every other error has just `kin
 ```
 
 The initial GTK method set covers projects, lanes, tasks, labels, modules, history/restoration,
-and `data_version`. Hard deletes, claims, search, links/evidence, cycles/pins/attachments,
+search, and `data_version`. Hard deletes, claims, links/evidence, cycles/pins/attachments,
 connectors, Git resolution, and import/export execution are not initial GTK methods. They remain
 separate follow-up interfaces. In particular, the GTK app does not claim tasks.
 
@@ -611,8 +650,8 @@ For this document and the initial MVP, the following are non-goals:
   retiring the reference implementation (BB-17 through BB-19).
 - Implementing GTK widgets, board/task views, themes, rendering, native UI engine selection, or
   full Linux frontend parity (BB-7, BB-14, and BB-15).
-- Implementing search, links/evidence, cycles, pins, attachments, connectors/sync, or Git
-  repository/commit behavior (BB-11 through BB-13 and related later work).
+- Implementing links/evidence, cycles, pins, attachments, connectors/sync, or Git repository/commit
+  behavior (BB-12, BB-13 and related later work). Search was added by BB-11 (section 4.5).
 - Implementing claims in this change (BB-10); their interface is recorded here so later work does
   not invent incompatible semantics.
 - Changing packaging, installation, release, account/cloud, analytics, or sync infrastructure.

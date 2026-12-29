@@ -19,6 +19,7 @@ type Shown = (Vec<Project>, Option<usize>, usize);
 pub struct Sidebar {
     pub root: gtk::Box,
     new_task: gtk::Button,
+    search: gtk::Button,
     here: gtk::Box,
     /// The projects shown and the arrows beside them.
     projects: gtk::Box,
@@ -54,6 +55,13 @@ impl Sidebar {
         row.append(&label("Ctrl N", "bb-shortcut"));
         new_task.set_child(Some(&row));
         root.append(&new_task);
+
+        let search = gtk::Button::new();
+        search.add_css_class("bb-nav");
+        let row = nav_row(Icon::Search, "Search");
+        row.append(&label("Ctrl K", "bb-shortcut"));
+        search.set_child(Some(&row));
+        root.append(&search);
 
         // The page that is open, and so far the only one: a sign, not a button.
         let here = nav_row(Icon::Layers, "Work items");
@@ -94,6 +102,7 @@ impl Sidebar {
         Self {
             root,
             new_task,
+            search,
             here,
             projects,
             shown: RefCell::default(),
@@ -123,6 +132,10 @@ impl App {
         self.sidebar
             .new_task
             .connect_clicked(move |_| app.open_task_form());
+        let app = Rc::clone(self);
+        self.sidebar
+            .search
+            .connect_clicked(move |_| app.open_search());
         let app = Rc::clone(self);
         self.sidebar
             .name
@@ -311,15 +324,20 @@ impl App {
             app.leave_task();
             app.watch.want_project(&project.id);
             app.refreshed().await;
-            let (index, count) = {
-                let state = app.state.borrow();
-                (state.active_project_index(), state.projects.len())
-            };
-            if let Some(index) = index {
-                bar.start
-                    .set(switcher::reveal(count, bar.start.get(), index));
-                app.render_sidebar();
-            }
+            app.reveal_in_switcher();
         });
+    }
+
+    /// Moves the switcher to the project that is shown.
+    pub fn reveal_in_switcher(self: &Rc<Self>) {
+        let (index, count) = {
+            let state = self.state.borrow();
+            (state.active_project_index(), state.projects.len())
+        };
+        if let Some(index) = index {
+            let start = &self.sidebar.start;
+            start.set(switcher::reveal(count, start.get(), index));
+            self.render_sidebar();
+        }
     }
 }

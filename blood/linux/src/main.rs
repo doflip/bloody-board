@@ -9,6 +9,7 @@ mod icons;
 mod live;
 mod notice;
 mod panel;
+mod search;
 mod sidebar;
 mod state;
 #[cfg(test)]
