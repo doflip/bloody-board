@@ -1,0 +1,362 @@
+namespace bloody_board_core
+
+priv struct LinkFixture {
+    a: Task
+    b: Task
+    c: Task
+    /// In the second project.
+    far: Task
+    todo: str
+    done: str
+}
+
+/// CHE-1, CHE-2 and CHE-3 in `project-1`, and FAR-1 in `project-2`.
+priv fn link_fixture() -> LinkFixture needs { Storage, std.sys.Clock } fails { Error } {
+    let project = create_project(NewProject { name: "Checked" })?
+    let other = create_project(NewProject { name: "Far" })?
+    let todo = store_test_lane(project.id, .Todo)?.id
+    LinkFixture {
+        a: create_task(todo, "A", false)?,
+        b: create_task(todo, "B", false)?,
+        c: create_task(todo, "C", false)?,
+        far: create_task(store_test_lane(other.id, .Todo)?.id, "D", false)?,
+        todo: todo.clone(),
+        done: store_test_lane(project.id, .Done)?.id,
+    }
+}
+
+priv fn blocks(source: str, target: str) -> ItemLink needs { Storage, std.sys.Clock } fails { Error } {
+    create_item_link(source, .Blocks, Option.Some(target.clone()), Option.None)?
+}
+
+priv fn relates(source: str, target: str) -> ItemLink needs { Storage, std.sys.Clock } fails { Error } {
+    create_item_link(source, .Relates, Option.Some(target.clone()), Option.None)?
+}
+
+priv fn evidence(source: str, reference: str) -> ItemLink needs { Storage, std.sys.Clock } fails { Error } {
+    create_item_link(source, .Evidence, Option.None, Option.Some(reference.clone()))?
+}
+
+/// The message of a refused call, which must change nothing.
+priv fn refused_link(kind: LinkKind, source: str, target_item: Option<str>, target_ref: Option<str>) -> str
+    needs { Storage, std.sys.Clock } fails { Error } {
+    let before = history_state("project-1")?
+    let result = try create_item_link(source, kind, target_item, target_ref)
+    assert_unchanged(before, "project-1")?
+    match result { .Ok(_) => "", .Err(error) => error.message.clone() }
+}
+
+priv fn refused_restore(change: str) -> str needs { Storage, std.sys.Clock } fails { Error } {
+    let before = history_state("project-1")?
+    let result = try restore_change(change)
+    assert_unchanged(before, "project-1")?
+    match result { .Ok(_) => "", .Err(error) => error.message.clone() }
+}
+
+test "links are made read and removed" {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
+        let f = link_fixture()?
+        std.sys.Clock.sleep(std.time.millis(5))
+        let at = std.time.wall_ns() / 1000000
+        let first = blocks(f.a.id, f.b.id)?
+        assert first == ItemLink { id: first.id.clone(), source_item: f.a.id.clone(), kind: .Blocks, target_item: Option.Some(f.b.id.clone()), created_at: at }
+        std.sys.Clock.sleep(std.time.millis(5))
+        let second = relates(f.far.id, f.b.id)?
+        std.sys.Clock.sleep(std.time.millis(5))
+        let third = evidence(f.b.id, "  /tmp/Örnek \n")?
+        assert third.target_ref == Option.Some("/tmp/Örnek") && third.target_item is .None
+
+        assert item_links(Option.None)? == [first.clone(), second.clone(), third.clone()]
+        assert item_links(Option.Some(f.b.id.clone()))? == [first.clone(), second.clone(), third.clone()]
+        assert item_links(Option.Some(f.a.id.clone()))? == [first.clone()]
+        assert item_links(Option.Some(f.c.id.clone()))?.is_empty() && item_links(Option.Some("missing"))?.is_empty()
+
+        let version = data_version()?
+        delete_item_link(first.id)?
+        assert data_version()? == version + 1
+        assert item_links(Option.None)? == [second.clone(), third.clone()]
+        let before = history_state("project-1")?
+        match try delete_item_link(first.id) {
+            .Err(error) => assert error.kind == .NotFound,
+            .Ok(_) => assert false,
+        }
+        assert_unchanged(before, "project-1")?
+        // The same link again is a new one, also within the same millisecond.
+        assert blocks(f.a.id, f.b.id)?.id != first.id
+    } }
+}
+
+test "links that make no sense are refused in OpenBoard's words" {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
+        let f = link_fixture()?
+        let a = Option.Some(f.a.id.clone())
+        let b = Option.Some(f.b.id.clone())
+        let _ = blocks(f.a.id, f.b.id)?
+        let _ = relates(f.a.id, f.c.id)?
+        let _ = evidence(f.a.id, "https://example.com")?
+        for kind in [LinkKind.Blocks, .Relates] {
+            assert refused_link(kind, f.a.id, a, Option.None)? == "A work item cannot link to itself."
+            assert refused_link(kind, f.a.id, Option.None, Option.None)? == "A target work item is required."
+            assert refused_link(kind, f.a.id, Option.Some(" "), Option.Some(" "))? == "A target work item is required."
+            assert refused_link(kind, f.a.id, b, Option.Some("x"))? == "A '${link_kind_text(kind)}' link points to a work item, not a URL or path."
+            assert refused_link(kind, f.a.id, Option.Some("missing"), Option.None)? == "Task missing was not found."
+            assert refused_link(kind, "missing", a, Option.None)? == "Task missing was not found."
+        }
+        assert refused_link(.Evidence, f.a.id, b, Option.Some("x"))? == "An 'evidence' link takes a URL or file path, not a work item."
+        assert refused_link(.Evidence, f.a.id, Option.None, Option.None)? == "Evidence reference cannot be empty."
+        assert refused_link(.Evidence, f.a.id, Option.None, Option.Some(" \n"))? == "Evidence reference cannot be empty."
+        assert refused_link(.Evidence, "missing", Option.None, Option.Some("x"))? == "Task missing was not found."
+
+        assert refused_link(.Blocks, f.a.id, b, Option.None)? == "That link already exists."
+        assert refused_link(.Relates, f.a.id, Option.Some(f.c.id.clone()), Option.None)? == "That link already exists."
+        assert refused_link(.Relates, f.c.id, a, Option.None)? == "That link already exists."
+        assert refused_link(.Evidence, f.a.id, Option.None, Option.Some(" https://example.com "))? == "That link already exists."
+        // The other kind, the other task and another text are no copies.
+        let _ = relates(f.b.id, f.a.id)?
+        let _ = evidence(f.b.id, "https://example.com")?
+        let _ = evidence(f.a.id, "https://example.com/")?
+    } }
+}
+
+test "a loop of blocks is refused however long and across projects" {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
+        let f = link_fixture()?
+        let loop_message = "That link would create a blocking cycle."
+        let _ = blocks(f.a.id, f.b.id)?
+        assert refused_link(.Blocks, f.b.id, Option.Some(f.a.id.clone()), Option.None)? == loop_message
+        let _ = blocks(f.b.id, f.far.id)?
+        let _ = blocks(f.far.id, f.c.id)?
+        let chain: Vec<str> = [f.a.id.clone(), f.b.id.clone(), f.far.id.clone(), f.c.id.clone()]
+        for i in 0..12 {
+            let next = create_task(f.todo, "Next ${i}", false)?
+            let _ = blocks(chain[chain.len() - 1], next.id)?
+            // A second way there is no loop.
+            if i > 0 { let _ = blocks(chain[i], next.id)? }
+            chain.push(next.id.clone())
+        }
+        let last = chain[chain.len() - 1].clone()
+        for id in chain {
+            if id != last { assert refused_link(.Blocks, last, Option.Some(id.clone()), Option.None)? == loop_message }
+        }
+        let _ = relates(last, f.a.id)?
+        // Done and archived tasks count too.
+        let _ = move_task(f.b.id, f.done, 0)?
+        let _ = archive_task(f.b.id)?
+        assert refused_link(.Blocks, f.far.id, Option.Some(f.a.id.clone()), Option.None)? == loop_message
+    } }
+}
+
+test "a task is blocked while an open task blocks it" {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
+        let f = link_fixture()?
+        let _ = blocks(f.a.id, f.b.id)?
+        let _ = blocks(f.far.id, f.b.id)?
+        assert (try blocks(f.b.id, f.far.id)).is_err()
+        let _ = blocks(f.a.id, f.far.id)?
+        let _ = relates(f.a.id, f.c.id)?
+        let first = Option.Some("project-1")
+        let second = Option.Some("project-2")
+        assert blocked_task_ids(Option.None)? == [f.b.id.clone(), f.far.id.clone()]
+        assert blocked_task_ids(first)? == [f.b.id.clone()] && blocked_task_ids(second)? == [f.far.id.clone()]
+        assert blocked_task_ids(Option.Some("missing"))?.is_empty()
+
+        let _ = move_task(f.a.id, f.done, 0)?
+        assert blocked_task_ids(Option.None)? == [f.b.id.clone()] && blocked_task_ids(second)?.is_empty()
+        // An archived blocker holds nothing up, and an archived task isn't waiting. Links stay.
+        let _ = archive_task(f.far.id)?
+        assert blocked_task_ids(Option.None)?.is_empty() && item_links(Option.None)?.len() == 4
+        let _ = restore_task(f.far.id)?
+        assert blocked_task_ids(Option.None)? == [f.b.id.clone()]
+        let _ = archive_task(f.b.id)?
+        assert blocked_task_ids(Option.None)?.is_empty()
+        let _ = restore_task(f.b.id)?
+        let _ = move_task(f.b.id, f.done, 0)?
+        assert blocked_task_ids(Option.None)?.is_empty()
+        // OpenBoard doesn't look at the project: a blocker in an archived one still counts.
+        let _ = move_task(f.b.id, f.todo, 0)?
+        let _ = set_project_archived("project-2", true)?
+        assert blocked_task_ids(first)? == [f.b.id.clone()] && item_links(Option.None)?.len() == 4
+    } }
+}
+
+test "links are entries of their source task and a removed one can come back" {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
+        let f = link_fixture()?
+        set_actor("claude")?
+        let items = project_lines("project-1")?
+        let far_before = task_lines(f.far.id)?
+        let link = blocks(f.a.id, f.far.id)?
+        let _ = relates(f.a.id, f.b.id)?
+        let proof = evidence(f.a.id, "/tmp/a b")?
+        assert project_lines("project-1")? == items && task_lines(f.far.id)? == far_before
+        delete_item_link(link.id)?
+        delete_item_link(proof.id)?
+        assert task_lines(f.a.id)? == "created:  -> To Do
+links:  -> blocks FAR-1 by claude
+links:  -> relates CHE-2 by claude
+links:  -> evidence /tmp/a b by claude
+links: blocks FAR-1 ->  by claude
+links: evidence /tmp/a b ->  by claude"
+        assert task_lines(f.far.id)? == far_before
+        assert project_lines("project-1")? == q("${items}
+link deleted: blocks ->  [{'id':'${link.id}','source_item':'task-1','kind':'blocks','target_item':'task-4','target_ref':null,'created_at':${link.created_at}} -> ] by claude
+link deleted: evidence ->  [{'id':'${proof.id}','source_item':'task-1','kind':'evidence','target_item':null,'target_ref':'/tmp/a b','created_at':${proof.created_at}} -> ] by claude")
+        for item in task_history(f.a.id)? {
+            assert !item.restorable && !item.undoable
+            if item.field == "links" {
+                assert (try restore_change(item.change)).is_err() && (try undo_change(item.change)).is_err()
+            }
+        }
+
+        let gone = project_history("project-1")?[1].clone()
+        assert gone.item == "link" && gone.item_id == link.id && gone.restorable && !gone.undoable
+        restore_change(gone.change)?
+        assert item_links(Option.Some(f.far.id.clone()))? == [link.clone()]
+        assert task_lines(f.a.id)?.ends_with("links:  -> blocks FAR-1 by claude")
+        assert !project_history("project-1")?[1].restorable
+        assert refused_restore(gone.change)? == "That link is here already."
+        // What would be refused as a new link is refused here too.
+        delete_item_link(link.id)?
+        let _ = blocks(f.far.id, f.a.id)?
+        let newest = project_history("project-1")?[0].clone()
+        assert !newest.restorable && refused_restore(newest.change)? == "That link would create a blocking cycle."
+    } }
+}
+
+test "import keeps the links that have both their tasks and export writes them" {
+    let exported = ""
+    let single = ""
+    let ids: Vec<str> = []
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
+        let f = link_fixture()?
+        ids = [blocks(f.a.id, f.b.id)?.id, evidence(f.b.id, "https://example.com")?.id, relates(f.far.id, f.a.id)?.id]
+        let _ = archive_task(f.b.id)?
+        exported = export_json_at(5)?
+        single = export_project_json_at("project-1", 5)?
+        let links = std.json.Value.parse(exported)?.get("links")?
+        assert links.len() == 3 && links.at(0)?.encode() == link_json(item_links(Option.None)?[0]).encode()
+        // A project alone leaves out links to other projects.
+        let own = std.json.Value.parse(single)?.get("links")?
+        assert own.len() == 2 && json_text(own.at(0)?, "id") == ids[0] && json_text(own.at(1)?, "id") == ids[1]
+    } }
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
+        let _ = import_json_at(exported, .Replace, 5)?
+        assert std.json.Value.parse(export_json_at(5)?)?.get("links")?.encode() == std.json.Value.parse(exported)?.get("links")?.encode()
+        let before = item_links(Option.None)?
+
+        let file = "'format':'openboard','version':15,'exported_at':1,'projects':[],'tasks':[]"
+        let version = data_version()?
+        let bad = q("{${file},'links':[
+            {'id':'l1','source_item':'gone','kind':'blocks','target_item':'task-1','created_at':1},
+            {'id':'l2','source_item':'task-1','kind':'blocks','target_item':'gone','created_at':1},
+            {'id':'l3','source_item':'task-1','kind':'relates','target_item':'task-1','created_at':1},
+            {'id':'l4','source_item':'task-1','kind':'blocks','target_item':'task-3','target_ref':'x','created_at':1},
+            {'id':'l5','source_item':'task-1','kind':'blocks','created_at':1},
+            {'id':'l6','source_item':'task-1','kind':'evidence','target_item':'task-3','target_ref':'x','created_at':1},
+            {'id':'l7','source_item':'task-1','kind':'evidence','target_ref':' ','created_at':1},
+            {'id':'${ids[0]}','source_item':'task-1','kind':'evidence','created_at':1}]}")
+        let _ = import_json_at(bad, .Merge, 1)?
+        assert item_links(Option.None)? == before && data_version()? == version
+
+        // The same id is the same link. Copies and loops are not looked for, as in OpenBoard.
+        let good = q("{${file},'links':[
+            {'id':'${ids[1]}','source_item':'task-3','kind':'evidence','target_ref':' new ','created_at':0},
+            {'id':'copy','source_item':'task-1','kind':'blocks','target_item':'task-2','created_at':0},
+            {'id':'loop','source_item':'task-2','kind':'blocks','target_item':'task-1','created_at':0},
+            {'id':'twice','source_item':'task-2','kind':'relates','target_item':'task-1','created_at':0},
+            {'id':'twice','source_item':'task-3','kind':'relates','target_item':'task-1','created_at':0}]}")
+        let _ = import_json_at(good, .Merge, 1)?
+        let now = item_links(Option.None)?
+        assert now.len() == 6 && now[0].id == "copy" && now[2].id == ids[1] && now[2].source_item == "task-3" && now[5].source_item == "task-3"
+        assert now[2].target_ref == Option.Some(" new ")
+        assert (try blocks("task-3", "task-1")).is_ok() && (try blocks("task-1", "task-3")).is_err()
+
+        for record in ["{'id':'x','source_item':'task-1','kind':'blocks','target_item':'task-2'}",
+            "{'id':'x','source_item':'task-1','kind':'follows','target_item':'task-2','created_at':1}",
+            "{'source_item':'task-1','kind':'blocks','target_item':'task-2','created_at':1}",
+            "{'id':'x','kind':'blocks','target_item':'task-2','created_at':1}",
+            "{'id':'x','source_item':'task-1','kind':'evidence','target_ref':5,'created_at':1}"] {
+            let state = history_state("project-1")?
+            compat_assert_import_err(try import_json_at(q("{${file},'links':[${record}]}"), .Merge, 1))
+            assert_unchanged(state, "project-1")?
+        }
+    } }
+}
+
+test "a replacing import removes links and keeps copies where the project stays" {
+    for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Test, TestHost } {
+        let f = link_fixture()?
+        let kept = blocks(f.a.id, f.b.id)?
+        let gone = evidence(f.c.id, "x")?
+        let _ = relates(f.a.id, f.far.id)?
+        let _ = relates(f.far.id, f.b.id)?
+        let exported = std.json.Value.parse(export_project_json_at("project-1", 5)?)?
+        let without = replace_fields(exported, [json_member("links", json_array([link_json(kept)]))]).encode()
+        let items = project_lines("project-1")?
+        let _ = import_json_at(without, .Replace, 6)?
+        assert item_links(Option.None)? == [kept.clone()]
+        assert project_lines("project-1")? == q("${items}\nlink deleted: evidence ->  [${link_json(gone).encode()} -> ]")
+        restore_change(project_history("project-1")?[0].change)?
+        assert item_links(Option.Some(f.c.id.clone()))? == [gone.clone()]
+    } }
+}
+
+test "links of another program and of two at once" {
+    provide { TestHost, std.sys.Clock.Test } {
+        let file = new_test_file()?
+        defer close_test_file(move file)
+        let path = file.folder.join("store.db")?
+        let other = open_file_store(path)?
+        defer close_file_store(move other)
+        provide { FileStorage(file.state) } {
+            let f = link_fixture()?
+            outside_sql(path, "INSERT INTO item_link (id, source_item, kind, target_item, created_at) VALUES ('theirs', 'task-1', 'blocks', 'task-2', 1)")?
+            let version = data_version()?
+            assert blocked_task_ids(Option.None)? == [f.b.id.clone()]
+            let _ = move_task(f.a.id, f.todo, 0)?
+            // Both tasks and the link are checked under the write lock, on what the file then holds.
+            provide { FileStorage(other) } {
+                assert (try blocks(f.a.id, f.b.id)).is_err() && (try blocks(f.b.id, f.a.id)).is_err()
+                let _ = blocks(f.b.id, f.c.id)?
+            }
+            assert data_version()? > version
+            assert (try blocks(f.c.id, f.a.id)).is_err() && (try blocks(f.b.id, f.c.id)).is_err()
+            assert outside_rows(path, "SELECT count(*) FROM item_link WHERE id = 'theirs'")? == "1"
+            // A task another program deletes takes its links with it.
+            outside_sql(path, "PRAGMA foreign_keys = ON; DELETE FROM task WHERE id = 'task-2'")?
+            assert item_links(Option.None)?.is_empty()
+            let _ = blocks(f.a.id, f.c.id)?
+            assert outside_rows(path, "SELECT source_item, kind, target_item, target_ref FROM item_link")? == "task-1|blocks|task-3|null"
+        }
+        assert outside_rows(path, "PRAGMA foreign_key_check")? == ""
+        assert outside_rows(path, "PRAGMA integrity_check")? == "ok"
+        let again = open_file_store(path)?
+        defer close_file_store(move again)
+        provide { FileStorage(again) } { assert item_links(Option.Some("task-3"))?.len() == 1 }
+    }
+}
+
+test "the bridge takes and returns links as OpenBoard's does" {
+    provide { Storage.Memory, std.sys.Clock.Fixed } {
+        let f = link_fixture()?
+        let args = "{\"source_item\":\"${f.a.id}\",\"kind\":\"blocks\",\"target_item\":\"${f.b.id}\",\"target_ref\":null}"
+        let made = dispatch("create_item_link", parse_call_args(args)?)?
+        let link = item_links(Option.None)?[0].clone()
+        assert made == link_json(link).encode()
+        assert dispatch("item_links", CallArgs {})? == "[${made}]"
+        assert dispatch("blocked_task_ids", CallArgs { project_id: Option.Some("project-1") })? == "[\"${f.b.id}\"]"
+        assert bridge_test_failure("create_item_link", args.replace("blocks", "Blocks"))?.contains("bad_call")
+        assert dispatch("delete_item_link", CallArgs { id: Option.Some(link.id.clone()) })? == "null"
+
+        // A null must be written out.
+        for (method, raw, missing) in [("item_links", "{}", "task_id"), ("blocked_task_ids", "{}", "project_id"),
+            ("create_item_link", "{\"source_item\":\"a\",\"kind\":\"blocks\",\"target_item\":\"b\"}", "target_ref")] {
+            match parse_call(method, raw) {
+                .Err(error) => assert error.kind == .BadCall && error.message == "Missing argument '${missing}'.",
+                .Ok(_) => assert false,
+            }
+        }
+        assert parse_call("item_links", "{\"task_id\":null}").is_ok() && parse_call("projects", "{}").is_ok()
+        assert parse_call("item_links", "{not json").is_err()
+    }
+}

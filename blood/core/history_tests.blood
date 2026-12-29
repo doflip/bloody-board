@@ -538,6 +538,8 @@ test "restorable and undoable are what happens for every kind of entry" {
             HistoryEntry { new_raw: q("'Sprint 2'"), ..foreign("cycle", "cycle-1", "name", "") },
             foreign("pin", "pin-1", "deleted", ""),
             foreign("link", "link-1", "deleted", ""),
+            HistoryEntry { old_raw: q("{'id':'link-2','source_item':'task-1','kind':'evidence','target_ref':'x','created_at':1}"), ..foreign("link", "link-2", "deleted", "") },
+            HistoryEntry { old_raw: q("{'id':'link-3','source_item':'task-1','kind':'blocks','target_item':'task-9','created_at':1}"), ..foreign("link", "link-3", "deleted", "") },
         ])?
 
         let asked: Vec<str> = []
@@ -573,7 +575,7 @@ test "restorable and undoable are what happens for every kind of entry" {
             "task archived false", "task cycle false", "task commit ID false", "project key true", "project key false",
             "project deleted true", "project deleted false", "project archived true", "project theme_colors true",
             "lane status false", "lane deleted true", "lane deleted false", "label deleted true", "label deleted false",
-            "module archived true", "module description true", "cycle deleted true", "cycle name false", "pin deleted false"]
+            "module archived true", "module description true", "cycle deleted true", "cycle name false", "pin deleted false", "link deleted true", "link deleted false"]
         for kind in (if undoing { undone } else { restored }) {
             if !kinds.contains(kind) { assert kind == "" }
         }

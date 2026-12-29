@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use crate::bridge::{
     Bridge, BridgeError, Label, Lane, Module, Priority, Project, Task, TaskKind, TaskStatus,
 };
@@ -10,6 +12,8 @@ pub struct BoardState {
     pub labels: Vec<Label>,
     pub modules: Vec<Module>,
     pub tasks: Vec<Task>,
+    /// The ids of the tasks that an unfinished one blocks.
+    pub blocked: HashSet<String>,
     pub selected_task_id: Option<String>,
     pub data_version: u64,
     pub error: Option<String>,
@@ -63,12 +67,13 @@ impl BoardState {
         let wanted = projects.iter().find(|p| Some(p.id.as_str()) == project_id);
         let selected_project_id = wanted.or(projects.first()).map(|p| p.id.clone());
 
-        let (lanes, labels, modules, tasks) = match &selected_project_id {
+        let (lanes, labels, modules, tasks, blocked) = match &selected_project_id {
             Some(id) => (
                 bridge.lanes(id)?,
                 bridge.labels(id)?,
                 bridge.modules(id)?,
                 bridge.tasks(id)?,
+                bridge.blocked_task_ids(id)?.into_iter().collect(),
             ),
             None => Default::default(),
         };
@@ -80,6 +85,7 @@ impl BoardState {
             labels,
             modules,
             tasks,
+            blocked,
             selected_task_id: None,
             data_version,
             error: None,
@@ -165,6 +171,8 @@ pub fn normalize_optional_due_date(input: &str) -> Option<String> {
 pub enum Chip {
     /// The task has edits that are only in this window.
     Unsaved,
+    /// Another task has to be finished first.
+    Blocked,
     Priority(Priority),
     Label {
         name: String,
@@ -246,6 +254,7 @@ pub fn short_date(date: &str) -> String {
 pub fn chip_description(chip: &Chip) -> String {
     match chip {
         Chip::Unsaved => "Not saved: it has edits that are only in this window".to_string(),
+        Chip::Blocked => "Blocked".to_string(),
         Chip::Priority(priority) => format!("Priority: {}", priority.label()),
         Chip::Label { name, .. } => format!("Label: {name}"),
         Chip::Module(name) => format!("Module: {name}"),
@@ -289,6 +298,9 @@ impl BoardState {
         };
         let view = |task: &Task| {
             let mut chips = card_chips(task, &self.labels, &self.modules, today);
+            if self.blocked.contains(&task.id) {
+                chips.insert(0, Chip::Blocked);
+            }
             if unsaved.contains(&task.id) {
                 chips.insert(0, Chip::Unsaved);
             }
@@ -344,6 +356,7 @@ pub mod switcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridge::LinkKind;
 
     fn sample_task(
         id: &str,
@@ -490,6 +503,21 @@ mod tests {
         assert_eq!(marked[0], before[0]);
         assert_eq!(marked[1].chips, [Chip::Unsaved]);
         assert!(marked[1].name.contains("Not saved"));
+
+        // Only the card of the blocked task changes, and it is free again when the other is done.
+        let link = bridge
+            .create_item_link(&first.id, LinkKind::Blocks, &second.id)
+            .unwrap();
+        state.refresh_from(&bridge).unwrap();
+        let blocked = views(&state, std::slice::from_ref(&second.id));
+        assert_eq!(blocked[0], before[0]);
+        assert_eq!(blocked[1].chips, [Chip::Unsaved, Chip::Blocked]);
+        assert_eq!(views(&state, &[])[1].name, "VIE-2, Task: Second. Blocked");
+        let done = state.lanes[3].id.clone();
+        bridge.move_task(&first.id, &done, 0).unwrap();
+        state.refresh_from(&bridge).unwrap();
+        assert!(state.blocked.is_empty());
+        bridge.delete_item_link(&link.id).unwrap();
 
         // A project that is gone leaves no card behind.
         bridge

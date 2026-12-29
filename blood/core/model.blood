@@ -170,6 +170,26 @@ pub struct Task {
     pub agent_session: AgentSession = .Absent
 }
 
+@derive(Copy, Eq, Show)
+pub enum LinkKind {
+    /// The source task blocks the target task.
+    Blocks
+    Relates
+    Evidence
+}
+
+/// A link from a task to another task (`target_item`), or to a URL or file path as evidence
+/// (`target_ref`).
+@derive(Eq, Show)
+pub struct ItemLink {
+    pub id: str
+    pub source_item: str
+    pub kind: LinkKind
+    pub target_item: Option<str> = .None
+    pub target_ref: Option<str> = .None
+    pub created_at: i64
+}
+
 pub const MAX_THEME_COLORS: u64 = 3
 
 priv const DEFAULT_LANE_NAMES: [str; 4] = ["Backlog", "To Do", "In Progress", "Done"]
@@ -281,6 +301,21 @@ pub fn parse_task_kind(value: str) -> Option<TaskKind> {
     else if value == "bug" { Option.Some(TaskKind.Bug) }
     else if value == "feature" { Option.Some(TaskKind.Feature) }
     else if value == "improvement" { Option.Some(TaskKind.Improvement) }
+    else { Option.None }
+}
+
+pub fn link_kind_text(kind: LinkKind) -> str {
+    match kind {
+        .Blocks => "blocks",
+        .Relates => "relates",
+        .Evidence => "evidence",
+    }
+}
+
+pub fn parse_link_kind(value: str) -> Option<LinkKind> {
+    if value == "blocks" { Option.Some(LinkKind.Blocks) }
+    else if value == "relates" { Option.Some(LinkKind.Relates) }
+    else if value == "evidence" { Option.Some(LinkKind.Evidence) }
     else { Option.None }
 }
 

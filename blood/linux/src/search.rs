@@ -13,7 +13,7 @@ use gtk::prelude::*;
 use gtk::{accessible, gdk, glib};
 use gtk4 as gtk;
 
-use crate::bridge::{Bridge, BridgeError, Lane, Project, Task};
+use crate::bridge::{Bridge, BridgeError, Lane, Project, Task, TaskStatus};
 use crate::draft::Gone;
 use crate::icons;
 use crate::state::{display_task_id, format_bridge_error, is_task_done};
@@ -26,22 +26,72 @@ const MOST_TASKS: u32 = 40;
 /// The number of results is read out once the person has stopped typing.
 const TYPED: Duration = Duration::from_millis(700);
 
+/// A work item and where it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    pub task: Box<Task>,
+    pub project: Project,
+    pub lane: Option<Lane>,
+}
+
+impl Item {
+    /// `OB-7`
+    pub fn id(&self) -> String {
+        display_task_id(&self.project.key, self.task.number)
+    }
+
+    /// The name of its lane, or its status if the lane is not known.
+    pub fn place(&self) -> &str {
+        let lane = self.lane.as_ref();
+        lane.map_or(self.task.status.label(), |lane| lane.name.as_str())
+    }
+
+    pub fn status(&self) -> TaskStatus {
+        let lane = self.lane.as_ref();
+        lane.map_or(self.task.status, |lane| lane.status)
+    }
+
+    /// The accessible name.
+    pub fn name(&self) -> String {
+        format!(
+            "{}, {}: {}. Project {}. {}",
+            self.id(),
+            self.task.kind.label(),
+            self.task.title,
+            self.project.name,
+            self.place()
+        )
+    }
+
+    /// Why it can't be opened any more.
+    pub fn find_reason(&self, bridge: &Bridge) -> Result<Option<String>, BridgeError> {
+        let Self { task, project, .. } = self;
+        let gone = Gone::find(bridge, &task.id, &project.id, &project.name)?;
+        Ok(gone.map(|gone| why_gone(&gone, &task.title)))
+    }
+}
+
+fn why_gone(gone: &Gone, title: &str) -> String {
+    match gone {
+        Gone::Archived => format!("“{title}” was archived."),
+        Gone::Deleted => format!("“{title}” was deleted."),
+        Gone::ProjectArchived(name) => format!("The project “{name}” was archived."),
+        Gone::ProjectDeleted(name) => format!("The project “{name}” was deleted."),
+    }
+}
+
 /// One row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Hit {
     Project(Project),
-    Task {
-        task: Box<Task>,
-        project: Project,
-        lane: Option<Lane>,
-    },
+    Task(Item),
 }
 
 impl Hit {
     fn id(&self) -> &str {
         match self {
             Self::Project(project) => &project.id,
-            Self::Task { task, .. } => &task.id,
+            Self::Task(item) => &item.task.id,
         }
     }
 
@@ -50,10 +100,11 @@ impl Hit {
             && self.id() == other.id()
     }
 
+    #[cfg(test)]
     fn title(&self) -> &str {
         match self {
             Self::Project(project) => &project.name,
-            Self::Task { task, .. } => &task.title,
+            Self::Task(item) => &item.task.title,
         }
     }
 
@@ -61,53 +112,29 @@ impl Hit {
     fn name(&self) -> String {
         match self {
             Self::Project(project) => format!("Project {}, {}", project.name, project.key),
-            Self::Task {
-                task,
-                project,
-                lane,
-            } => format!(
-                "{}, {}: {}. Project {}. {}",
-                display_task_id(&project.key, task.number),
-                task.kind.label(),
-                task.title,
-                project.name,
-                whereabouts(task, lane.as_ref())
-            ),
+            Self::Task(item) => item.name(),
         }
     }
 
     /// Why it can't be opened any more.
     fn find_reason(&self, bridge: &Bridge) -> Result<Option<String>, BridgeError> {
-        let gone = match self {
-            Self::Task { task, project, .. } => {
-                Gone::find(bridge, &task.id, &project.id, &project.name)?
-            }
-            Self::Project(project) => {
-                let projects = bridge.projects(true)?;
-                match projects.iter().find(|each| each.id == project.id) {
-                    None => Some(Gone::ProjectDeleted(project.name.clone())),
-                    Some(now) if now.archived => Some(Gone::ProjectArchived(project.name.clone())),
-                    Some(_) => None,
-                }
-            }
+        let project = match self {
+            Self::Task(item) => return item.find_reason(bridge),
+            Self::Project(project) => project,
         };
-        Ok(gone.map(|gone| match gone {
-            Gone::Archived => format!("“{}” was archived.", self.title()),
-            Gone::Deleted => format!("“{}” was deleted.", self.title()),
-            Gone::ProjectArchived(name) => format!("The project “{name}” was archived."),
-            Gone::ProjectDeleted(name) => format!("The project “{name}” was deleted."),
-        }))
+        let projects = bridge.projects(true)?;
+        let gone = match projects.iter().find(|each| each.id == project.id) {
+            None => Gone::ProjectDeleted(project.name.clone()),
+            Some(now) if now.archived => Gone::ProjectArchived(project.name.clone()),
+            Some(_) => return Ok(None),
+        };
+        Ok(Some(why_gone(&gone, &project.name)))
     }
-}
-
-/// The lane of a task, or its status if the lane is not known.
-fn whereabouts<'a>(task: &Task, lane: Option<&'a Lane>) -> &'a str {
-    lane.map_or(task.status.label(), |lane| lane.name.as_str())
 }
 
 /// The projects and their lanes as they were in one version of the data, kept for the next search.
 #[derive(Debug, Default)]
-struct Places {
+pub struct Places {
     version: u64,
     projects: Vec<Project>,
     lanes: Vec<Lane>,
@@ -163,15 +190,29 @@ impl Found {
         let tasks = found.tasks.into_iter().filter_map(|task| {
             let project = places.projects.iter().find(|p| p.id == task.project_id)?;
             let lane = places.lanes.iter().find(|lane| lane.id == task.lane_id);
-            Some(Hit::Task {
+            Some(Hit::Task(Item {
                 project: project.clone(),
                 lane: lane.cloned(),
                 task: Box::new(task),
-            })
+            }))
         });
         let projects = found.projects.into_iter().map(Hit::Project);
         Ok(projects.chain(tasks).collect())
     }
+}
+
+/// The work items for `text`, best first, and the places for the next search.
+pub fn find_items(
+    bridge: &Bridge,
+    text: &str,
+    places: Option<Places>,
+) -> Result<(Vec<Item>, Places), BridgeError> {
+    let found = Found::read(bridge, text, places)?;
+    let items = found.hits.into_iter().filter_map(|hit| match hit {
+        Hit::Task(item) => Some(item),
+        Hit::Project(_) => None,
+    });
+    Ok((items.collect(), found.places))
 }
 
 /// The row to select in `now`: the one that was selected in `before`, or the one in its place, if the
@@ -402,11 +443,8 @@ fn result_row(hit: &Hit) -> gtk::ListBoxRow {
             line.append(&name);
             line.append(&whole(&project.key));
         }
-        Hit::Task {
-            task,
-            project,
-            lane,
-        } => {
+        Hit::Task(item) => {
+            let Item { task, project, .. } = item;
             picture(icons::kind(task.kind).upcast());
             let text = vbox(2);
             text.set_hexpand(true);
@@ -416,12 +454,11 @@ fn result_row(hit: &Hit) -> gtk::ListBoxRow {
             }
             text.append(&title);
             let about = hbox(10);
-            about.append(&whole(&display_task_id(&project.key, task.number)));
+            about.append(&whole(&item.id()));
             about.append(&label(&project.name, "bb-result-about"));
             let place = hbox(5);
-            let status = lane.as_ref().map_or(task.status, |lane| lane.status);
-            place.append(&icons::status(status));
-            place.append(&label(whereabouts(task, lane.as_ref()), "bb-result-about"));
+            place.append(&icons::status(item.status()));
+            place.append(&label(item.place(), "bb-result-about"));
             about.append(&place);
             text.append(&about);
             line.append(&text);
@@ -436,7 +473,7 @@ fn result_row(hit: &Hit) -> gtk::ListBoxRow {
 }
 
 /// An id or a key, which is never cut.
-fn whole(text: &str) -> gtk::Label {
+pub fn whole(text: &str) -> gtk::Label {
     let label = label(text, "bb-id");
     label.set_ellipsize(gtk::pango::EllipsizeMode::None);
     label
@@ -755,7 +792,13 @@ impl App {
                 return;
             }
             let message = match reason {
-                Ok(None) => return app.go_to(&hit).await,
+                Ok(None) => {
+                    app.hide_search();
+                    return match &hit {
+                        Hit::Project(project) => app.go_to_project(&project.id).await,
+                        Hit::Task(item) => app.go_to(item).await,
+                    };
+                }
                 Ok(Some(reason)) => reason,
                 Err(err) => format_bridge_error(&err),
             };
@@ -765,40 +808,47 @@ impl App {
         });
     }
 
-    async fn go_to(self: &Rc<Self>, hit: &Hit) {
-        self.hide_search();
-        let project = match hit {
-            Hit::Project(project) | Hit::Task { project, .. } => project,
-        };
-        let here = |app: &Self| {
-            app.state.borrow().selected_project_id.as_ref() == Some(&project.id)
-                && app.watch.wants_no_project()
-        };
-        let has_task = |app: &Self| match hit {
-            Hit::Project(_) => true,
-            Hit::Task { task, .. } => {
-                let state = app.state.borrow();
-                state.tasks.iter().any(|each| each.id == task.id)
-            }
-        };
-        if !here(self) || !has_task(self) {
-            self.open_project(&project.id);
-            for _ in 0..3 {
-                self.refreshed().await;
-                // Other programs may keep it from being read by writing all the time.
-                if self.watch.wants_no_project() {
-                    break;
-                }
+    /// Whether this project's board is shown and stays.
+    fn is_at(&self, project_id: &str) -> bool {
+        self.state.borrow().selected_project_id.as_deref() == Some(project_id)
+            && self.watch.wants_no_project()
+    }
+
+    async fn go_to_project(self: &Rc<Self>, id: &str) {
+        if !self.is_at(id) {
+            self.read_project(id).await;
+        }
+        if self.is_at(id) {
+            self.reveal_in_switcher();
+        }
+    }
+
+    async fn read_project(self: &Rc<Self>, id: &str) {
+        self.open_project(id);
+        for _ in 0..3 {
+            self.refreshed().await;
+            // Other programs may keep it from being read by writing all the time.
+            if self.watch.wants_no_project() {
+                break;
             }
         }
-        if !here(self) {
+    }
+
+    /// Opens a work item on its board and shows its card.
+    pub async fn go_to(self: &Rc<Self>, item: &Item) {
+        let Item { task, project, .. } = item;
+        let has_task = |app: &Self| {
+            let state = app.state.borrow();
+            state.tasks.iter().any(|each| each.id == task.id)
+        };
+        if !self.is_at(&project.id) || !has_task(self) {
+            self.read_project(&project.id).await;
+        }
+        if !self.is_at(&project.id) {
             // It could not be read, which the window says, or another project was chosen meanwhile.
             return;
         }
         self.reveal_in_switcher();
-        let Hit::Task { task, .. } = hit else {
-            return;
-        };
         if !has_task(self) {
             if self.state.borrow().error.is_none() {
                 self.set_error(format!("“{}” is no longer on the board.", task.title));

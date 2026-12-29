@@ -397,5 +397,5 @@ test "opaque collection entries reject duplicate members" {
     assert_import_rejected(VALID_V7.replace("\"history\":[]", "\"links\":[{\"a\":1,\"a\":2}]"))
     assert_import_rejected(VALID_V7.replace("\"history\":[]", "\"outside_links\":[{\"a\":1,\"a\":2}]"))
     assert_import_rejected(VALID_V7.replace("\"history\":[]", "\"links\":[5]"))
-    let _ = import_openboard(VALID_V7.replace("\"history\":[]", "\"links\":[{\"a\":1,\"b\":2}]"))?
+    let _ = import_openboard(VALID_V7.replace("\"history\":[]", "\"outside_links\":[{\"a\":1,\"b\":2}]"))?
 }

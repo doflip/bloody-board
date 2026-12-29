@@ -90,6 +90,7 @@ Wire values are lowercase strings. Frontend display labels are presentation conc
 | `Priority` | `NoPriority`/`none`, `Low`/`low`, `Medium`/`medium`, `High`/`high`, `Urgent`/`urgent` | Old OpenBoard input may use `normal` as an alias for `none`; new output uses `none`. |
 | `TaskKind` | `Task`/`task`, `Bug`/`bug`, `Feature`/`feature`, `Improvement`/`improvement` | Stable task type. |
 | `ThemeMode` | `Auto`/`auto`, `Light`/`light`, `Dark`/`dark` | Data only; the core does not choose GTK appearance. |
+| `LinkKind` | `Blocks`/`blocks`, `Relates`/`relates`, `Evidence`/`evidence` | What a link says about its two ends. |
 | `AgentSession` | empty/`""`, `Working`/`working`, `Blocked`/`blocked`, `Idle`/`idle` | Only working and blocked hold a task. |
 
 ### 3.3 Records
@@ -186,6 +187,20 @@ The claim key is internal ownership state, not a public `Task` field. It must ne
 ordinary task JSON, OpenBoard exports, logs, or GTK state. A claim credential is returned only by
 the authorized agent-facing claim operation described in section 4.4.
 
+#### Link
+
+| Field | Type | Contract |
+| --- | --- | --- |
+| `id` | `str` | Stable opaque identity; not used again after the link is removed. |
+| `source_item` | `TaskId` | The task the link starts from. |
+| `kind` | `LinkKind` | `blocks`, `relates` or `evidence`. |
+| `target_item` | `Option<TaskId>` | The other task of `blocks` and `relates`, in any project; `None` for `evidence`. |
+| `target_ref` | `Option<str>` | A URL or file path, trimmed and non-empty, for `evidence`; `None` for the other kinds. The core neither checks nor opens it, and other programs write it too. |
+| `created_at` | `Timestamp` | Creation time. |
+
+The source of a `blocks` link blocks its target. A link is made and removed, never edited. Archiving a
+task or its project leaves its links; a task that is gone for good takes them along.
+
 #### History and change records
 
 History records what changed, who changed it, and when. Every core mutation adds entries for what
@@ -195,7 +210,7 @@ recorded. Entries are not part of `Snapshot`; they are read by query (section 4.
 | Field | Type | Contract |
 | --- | --- | --- |
 | `change` | `ChangeId` | `t<seq>` for a task's entry, `e<seq>` for any other; `seq` is store-local. The argument of `restore_change` and `undo_change`. |
-| `item` | `str` | `task`, `project`, `lane`, `label`, `module`, or `cycle`; OpenBoard also writes other kinds. |
+| `item` | `str` | `task`, `project`, `lane`, `label`, `module`, `cycle`, or `link`; OpenBoard also writes other kinds. |
 | `item_id` | `str` | Id of that item. |
 | `at` | `Timestamp` | Change time. |
 | `field` | `str` | Stable field/event name (below). |
@@ -207,15 +222,20 @@ recorded. Entries are not part of `Snapshot`; they are read by query (section 4.
 | `undoable` | `bool` | Whether `undo_change` would succeed now. |
 
 A task's fields are `created` (`new_value` is the lane name), `title`, `notes`, `type`,
-`priority`, `due date`, `module`, `labels`, `status`, `archived`, and `restored`. `status` shows
+`priority`, `due date`, `module`, `labels`, `status`, `links`, `archived`, and `restored`. `status` shows
 lane names, `type` and `priority` show display names (such as `No priority`), and `labels` shows
 the sorted label names joined with `, `. Deleting a label or module adds no entry to its tasks.
+`links` is an entry of the link's source task only: the new value of a new link, or the old value of a
+removed one, is its kind and the target's display id (`blocks WEB-2`) or its text
+(`evidence https://example.com`).
 
 Projects, lanes, labels, and modules record `created` and `deleted` (the name is the new or old
 value), `archived` and `restored`, and one entry per edited field under its export name, such as
 `name` or `color`. What is created or goes together with its project has no entry of its own. A
-deleted item's entry keeps a copy of the record. Unlike this core, OpenBoard's local edits record
-only the deletions of these items; it can read and restore the other entries.
+deleted item's entry keeps a copy of the record. A removed link has a `deleted` entry too, in the
+project of its source task, with the kind as the old value; a new link has none. Unlike this core,
+OpenBoard's local edits record only the deletions of these items; it can read and restore the other
+entries.
 
 A `title` or `notes` edit extends the task's latest entry, instead of adding one, when that entry
 has the same field and actor, no outcome, and is less than 60 seconds old; an edit back to where
@@ -289,13 +309,31 @@ between projects. All label/module/lane references are checked in the same trans
 mutation. Agent/name-based convenience lookup is a separate adapter concern; the GTK bridge uses
 opaque ids.
 
+#### Links
+
+| Operation | Contract |
+| --- | --- |
+| `item_links(task_id: Option<TaskId>) -> Vec<Link>` | The links with this task at either end, or all links, by `created_at` and then id. An unknown task has none. |
+| `create_item_link(source_item, kind, target_item?, target_ref?) -> Link` | Link two tasks, or a task to its evidence. |
+| `delete_item_link(id)` | Remove a link; `not_found` if it is gone. |
+| `blocked_task_ids(project_id: Option<ProjectId>) -> Vec<TaskId>` | The open tasks, of one project or of all, that at least one open task blocks. Open is neither done nor archived. Each id comes once, in no promised order. The blocker can be in another project, also an archived one. |
+
+`create_item_link` checks everything inside its writing transaction, so two programs that link at the
+same moment can't make a copy or a loop. It refuses, with OpenBoard's messages:
+
+- `not_found`: the source or the target task is not there. Archived and done tasks can be linked.
+- `invalid_input`: a task linked to itself; a target that doesn't fit the kind, or none; a link that
+  exists already (`relates` is the same in both directions; evidence is the same if its text is); and a
+  `blocks` link whose target already blocks its source, directly or through any number of tasks in any
+  project.
+
 ### 4.4 History, restoration, and claims
 
 | Operation | Contract |
 | --- | --- |
 | `set_actor(actor)` | Record this trimmed name on later changes made through the same open store; empty is the local user. |
 | `task_history(task_id) -> Vec<Change>` | Task history, newest first; archived tasks retain it. An unknown id has none. |
-| `project_history(project_id) -> Vec<Change>` | History of the project and its lanes, labels, modules, and cycles (and removed tasks), newest first. |
+| `project_history(project_id) -> Vec<Change>` | History of the project and its lanes, labels, modules, and cycles (and removed tasks and links), newest first. |
 | `restore_change(change: ChangeId)` | Make the value the entry set the value again, or bring back what it deleted, as a new edit; a failure writes nothing. |
 | `undo_change(change: ChangeId)` | Make the value the entry replaced the value again, as a new edit; a failure writes nothing. Not in OpenBoard. |
 | `claim_task(id, agent, claim?, force?) -> ClaimResult` | Atomically check ownership, move to the first In Progress lane when needed, and return a session-specific claim credential. |
@@ -318,6 +356,10 @@ removes the latest entry, as it can in OpenBoard. It passes the usual validation
 - A `deleted` entry brings back a lane, label, module, or cycle, but not the assignments tasks had
   to it. A lane keeps its old `sort_order`; a tie with another lane is broken by id (OpenBoard
   leaves it open). A project or task that is gone cannot come back.
+- The `deleted` entry of a link brings it back with its id and time, if a new link would be allowed: both
+  tasks are there and it makes no copy or loop. Its source task gets a `links` entry like for any new
+  link; OpenBoard brings the link back without one. A task's own `links` entries can be neither
+  restored nor undone, as in OpenBoard.
 - Errors: a `change` that is not `t<seq>` or `e<seq>` is `invalid_input`, and one with no entry is
   `not_found`. A target that is gone (or, for `deleted`, already here) and an entry with nothing to
   restore, such as `created`, are `invalid_input`. A task's `cycle` and `commit ID` entries, other
@@ -517,6 +559,18 @@ The search methods (section 4.5) are:
 Both arguments are required. One that is missing, or a `limit` that is no `u32`, is `bad_call`; a data
 file that can't be read is `storage`. A query that finds nothing is no error.
 
+The link methods (section 4.3) are:
+
+| Method | Arguments | `ok` value | Errors |
+| --- | --- | --- | --- |
+| `item_links` | `{"task_id": str or null}` | array of `Link`, oldest first | |
+| `create_item_link` | `{"source_item": str, "kind": str, "target_item": str or null, "target_ref": str or null}` | the `Link` | `invalid_input`, `not_found` |
+| `delete_item_link` | `{"id": str}` | `null` | `not_found` |
+| `blocked_task_ids` | `{"project_id": str or null}` | array of task ids | |
+
+Names, arguments, and results are those of OpenBoard's bridge. Every argument is required, also a null
+one. A missing argument or an unknown `kind` is `bad_call`.
+
 `update_task_checked` takes the same arguments as `update_task_from` (`base`, `task`). Only its
 field conflict adds members to the error object; every other error has just `kind` and `message`:
 
@@ -524,9 +578,9 @@ field conflict adds members to the error object; every other error has just `kin
 {"error": {"kind": "conflict", "message": "...", "id": "task-1", "fields": ["title"], "current": {"...": "full task record"}}}
 ```
 
-The initial GTK method set covers projects, lanes, tasks, labels, modules, history/restoration,
-search, and `data_version`. Hard deletes, claims, links/evidence, cycles/pins/attachments,
-connectors, Git resolution, and import/export execution are not initial GTK methods. They remain
+The GTK method set covers projects, lanes, tasks, labels, modules, history/restoration, search,
+links/evidence, and `data_version`. Hard deletes, claims, cycles/pins/attachments,
+connectors, Git resolution, and import/export execution are not GTK methods yet. They remain
 separate follow-up interfaces. In particular, the GTK app does not claim tasks.
 
 ### 6.3 Lifecycle, threading, and versioning
@@ -650,8 +704,8 @@ For this document and the initial MVP, the following are non-goals:
   retiring the reference implementation (BB-17 through BB-19).
 - Implementing GTK widgets, board/task views, themes, rendering, native UI engine selection, or
   full Linux frontend parity (BB-7, BB-14, and BB-15).
-- Implementing links/evidence, cycles, pins, attachments, connectors/sync, or Git repository/commit
-  behavior (BB-12, BB-13 and related later work). Search was added by BB-11 (section 4.5).
+- Implementing cycles, pins, attachments, connectors/sync, or Git repository/commit behavior (BB-13 and
+  related later work). Search was added by BB-11 (section 4.5), links and evidence by BB-12.
 - Implementing claims in this change (BB-10); their interface is recorded here so later work does
   not invent incompatible semantics.
 - Changing packaging, installation, release, account/cloud, analytics, or sync infrastructure.

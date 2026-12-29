@@ -15,6 +15,7 @@ use crate::draft::{self, Draft, Edit, Field, Gone, NotSaved, Settled, list_field
 use crate::history::{self, Now};
 use crate::history_tab::{HistoryList, date_and_time};
 use crate::icons::{self, Icon};
+use crate::links_tab::{Blockers, LinksPage, TypedLink};
 use crate::notice::{Notice, View};
 use crate::state::{
     BoardState, Chip, display_task_id, format_bridge_error, label_chips, module_chip,
@@ -30,15 +31,19 @@ pub struct Panel {
     kept: RefCell<Vec<Kept>>,
     /// What the core is doing to tasks.
     requests: RefCell<Vec<Rc<Request>>>,
+    /// What was typed for new links of tasks that are not open.
+    pub typed_links: RefCell<Vec<TypedLink>>,
+    /// When a row of links was clicked last.
+    pub last_click: Cell<Option<Instant>>,
     /// A task that the last refresh did not find on the board, and why.
     gone: RefCell<Option<(String, Gone)>>,
 }
 
 /// Something that the core was asked to do with a task and has not answered yet.
-struct Request {
-    task_id: String,
+pub struct Request {
+    pub task_id: String,
     /// The task's name at that time, for messages.
-    name: String,
+    pub name: String,
     what: What,
     /// What the fields held.
     sent: RefCell<Draft>,
@@ -50,11 +55,18 @@ struct Request {
 }
 
 #[derive(PartialEq)]
-enum What {
+pub enum What {
     Save,
     Archive,
     /// Takes back this change.
     Undo(String),
+    /// Adds a link: what was typed for it, and the task that was chosen from the suggestions.
+    Link {
+        typed: String,
+        chosen: Option<String>,
+    },
+    /// Removes the link with this id.
+    Unlink(String),
 }
 
 struct Save {
@@ -126,6 +138,8 @@ pub struct Parts {
     /// The fields with edits when the window last looked.
     unsaved: RefCell<Vec<Field>>,
     pub history: HistoryList,
+    pub links: LinksPage,
+    pub blockers: Blockers,
     notice: Notice,
     head: Head,
     pages: gtk::Stack,
@@ -208,7 +222,7 @@ impl Content {
         format!("{id} {}", task.title)
     }
 
-    fn whereabouts(&self) -> Whereabouts {
+    pub fn whereabouts(&self) -> Whereabouts {
         Whereabouts {
             task_id: self.task.id.clone(),
             project_id: self.project.id.clone(),
@@ -256,6 +270,8 @@ impl Panel {
             parts: RefCell::default(),
             kept: RefCell::default(),
             requests: RefCell::default(),
+            typed_links: RefCell::default(),
+            last_click: Cell::default(),
             gone: RefCell::default(),
         }
     }
@@ -268,7 +284,7 @@ impl Panel {
         self.parts.borrow().clone()
     }
 
-    fn open(&self, task_id: &str) -> Option<Rc<Parts>> {
+    pub fn open(&self, task_id: &str) -> Option<Rc<Parts>> {
         self.parts().filter(|parts| parts.task_id() == task_id)
     }
 
@@ -402,7 +418,7 @@ impl Parts {
 
     /// The notice makes the page below it shorter. While someone types in the notes, their cursor
     /// must not end up out of sight.
-    fn keep_cursor_in_view(&self) {
+    pub fn keep_cursor_in_view(&self) {
         let notes = &self.editor.notes;
         if !notes.has_focus() {
             return;
@@ -433,8 +449,20 @@ impl Parts {
         });
     }
 
+    fn is_on(&self, page: &str) -> bool {
+        self.pages.visible_child_name().as_deref() == Some(page)
+    }
+
     fn on_history(&self) -> bool {
-        self.pages.visible_child_name().as_deref() == Some(HISTORY)
+        self.is_on(HISTORY)
+    }
+
+    pub fn on_links(&self) -> bool {
+        self.is_on(LINKS)
+    }
+
+    pub fn show_links(&self) {
+        self.pages.set_visible_child_name(LINKS);
     }
 
     /// Focus on the tab that is open.
@@ -451,6 +479,7 @@ impl Parts {
 
 const DETAILS: &str = "details";
 const HISTORY: &str = "history";
+const LINKS: &str = "links";
 
 fn all_text(view: &gtk::TextView) -> String {
     let buffer = view.buffer();
@@ -626,6 +655,13 @@ impl App {
             }
             (Some(parts), None) => {
                 if parts.edit().unsaved().is_empty() {
+                    if let Some(link) = self.keep_typed_link(&parts) {
+                        let name = link.content.task_name();
+                        self.set_error(format!(
+                            "{name} is no longer on the board. Not added: {}",
+                            link.sentence()
+                        ));
+                    }
                     self.close_panel();
                 } else {
                     let gone = self.panel.gone.borrow();
@@ -714,6 +750,7 @@ impl App {
             return;
         };
         self.state.borrow_mut().selected_task_id = None;
+        self.keep_typed_link(&parts);
         let kept = parts.keep();
         if !kept.edit.unsaved().is_empty() {
             self.panel.kept.borrow_mut().push(kept);
@@ -842,6 +879,8 @@ impl App {
 
         let rows = vbox(0);
         rows.add_css_class("bb-properties");
+        let blockers = Blockers::new();
+        rows.append(&blockers.root);
         let lane = widgets::select(&[], 0, "Status");
         rows.append(&property(Icon::Half, "Status", &lane));
         let kinds = TaskKind::ALL.map(TaskKind::label);
@@ -878,6 +917,8 @@ impl App {
         let history = HistoryList::new();
         pages.add_titled(&body, Some(DETAILS), "Details");
         pages.add_titled(&history.root, Some(HISTORY), "History");
+        let links = LinksPage::new();
+        pages.add_titled(&links.root, Some(LINKS), "Links");
         panel.root.append(&pages);
         for tab in widgets::children(&tabs) {
             tab.set_hexpand(true);
@@ -957,6 +998,8 @@ impl App {
             filling: Cell::new(false),
             unsaved: RefCell::new(edit.unsaved()),
             history,
+            links,
+            blockers,
             notice,
             head: Head {
                 mark,
@@ -986,25 +1029,27 @@ impl App {
         parts.fill(edit, &parts.content.borrow().lanes);
         parts.show_content();
         self.connect_history(&parts);
+        self.connect_links(&parts);
         panel.parts.replace(Some(parts));
     }
 
-    /// Brings the parts around the two pages in line with the one that is open.
+    /// Brings the parts around the pages in line with the one that is open.
     fn show_tab(self: &Rc<Self>) {
         let Some(parts) = self.panel.parts() else {
             return;
         };
-        let on_history = parts.on_history();
-        // The title belongs to both pages, but it is edited in Details.
+        let on_details = parts.is_on(DETAILS);
+        // The title belongs to all pages, but it is edited in Details.
         let title = &parts.editor.title;
-        title.set_editable(!on_history);
-        title.set_can_focus(!on_history);
-        title.set_can_target(!on_history);
-        parts.archive.set_visible(!on_history);
+        title.set_editable(on_details);
+        title.set_can_focus(on_details);
+        title.set_can_target(on_details);
+        parts.archive.set_visible(on_details);
         self.show_signs();
-        if on_history {
+        if parts.on_history() {
             self.update_history(&parts);
         }
+        self.update_links(&parts);
     }
 
     /// The foot of the panel. `sign` is what it says about a change that takes long.
@@ -1012,23 +1057,23 @@ impl App {
         let Some(parts) = self.panel.parts() else {
             return;
         };
-        let (on_history, unsaved) = (parts.on_history(), parts.unsaved());
+        let (on_details, unsaved) = (parts.is_on(DETAILS), parts.unsaved());
         let reading = parts.reading.borrow();
         let sign = match reading.as_deref() {
-            Some(reading) if sign.is_empty() && on_history => reading,
+            Some(reading) if sign.is_empty() && parts.on_history() => reading,
             _ => sign,
         };
         let names = unsaved.iter().map(|name| history::field_name(name));
         let names = names.collect::<Vec<_>>().join(", ");
         parts.unsaved_note.set_text(&if !sign.is_empty() {
             sign.to_string()
-        } else if on_history && !names.is_empty() {
+        } else if !on_details && !names.is_empty() {
             format!("Not saved yet: {names}")
         } else {
             String::new()
         });
-        parts.save.set_visible(!on_history || !names.is_empty());
-        let shown = !on_history || !names.is_empty() || !sign.is_empty();
+        parts.save.set_visible(on_details || !names.is_empty());
+        let shown = on_details || !names.is_empty() || !sign.is_empty();
         parts.foot.set_visible(shown && !parts.is_gone());
     }
 
@@ -1156,10 +1201,10 @@ impl App {
         }
     }
 
-    /// Focus on Save, or on the open tab if the History tab is shown.
+    /// Focus on Save, or on the open tab if that is not Details.
     fn focus_foot(&self) {
         match self.panel.parts() {
-            Some(parts) if parts.on_history() => parts.focus_tab(),
+            Some(parts) if !parts.is_on(DETAILS) => parts.focus_tab(),
             Some(parts) => {
                 parts.save.grab_focus();
             }
@@ -1216,7 +1261,7 @@ impl App {
             self.show_notice();
         }
         let sent = edit.draft.clone();
-        let Some(request) = self.request(&kept.content, What::Save, sent) else {
+        let Some(request) = self.request_with(&kept.content, What::Save, sent) else {
             return;
         };
         // Before anything else can run, so that closing the window waits for it.
@@ -1228,13 +1273,24 @@ impl App {
         });
     }
 
+    /// Whether such a request is under way.
+    pub fn is_asked(&self, task_id: &str, is_it: impl Fn(&What) -> bool) -> bool {
+        let requests = self.panel.requests.borrow();
+        let mut requests = requests.iter();
+        requests.any(|each| each.task_id == task_id && is_it(&each.what))
+    }
+
+    /// Registers a request that has nothing to do with the fields.
+    pub fn request(&self, content: &Content, what: What) -> Option<Rc<Request>> {
+        self.request_with(content, what, Draft::of(&content.task))
+    }
+
     /// Registers a request, unless the same one is under way.
-    fn request(&self, content: &Content, what: What, sent: Draft) -> Option<Rc<Request>> {
-        let mut requests = self.panel.requests.borrow_mut();
-        let same = |each: &Rc<Request>| each.task_id == content.task.id && each.what == what;
-        if requests.iter().any(same) {
+    fn request_with(&self, content: &Content, what: What, sent: Draft) -> Option<Rc<Request>> {
+        if self.is_asked(&content.task.id, |each| *each == what) {
             return None;
         }
+        let mut requests = self.panel.requests.borrow_mut();
         let request = Rc::new(Request {
             task_id: content.task.id.clone(),
             name: content.task_name(),
@@ -1248,7 +1304,7 @@ impl App {
         Some(request)
     }
 
-    fn request_over(&self, request: &Rc<Request>) {
+    pub fn request_over(&self, request: &Rc<Request>) {
         let mut requests = self.panel.requests.borrow_mut();
         requests.retain(|each| !Rc::ptr_eq(each, request));
     }
@@ -1402,7 +1458,7 @@ impl App {
     }
 
     /// Shows an error, with the task's name if it is not open any more, and keeps it with the edits.
-    fn not_done(&self, request: &Request, done: &str, why: &str) {
+    pub fn not_done(&self, request: &Request, done: &str, why: &str) {
         let save = request.what == What::Save;
         if let Some(parts) = self.panel.open(&request.task_id) {
             if save {
@@ -1455,7 +1511,7 @@ impl App {
             return;
         };
         let sent = parts.edit().draft;
-        let request = self.request(&parts.content.borrow(), What::Archive, sent);
+        let request = self.request_with(&parts.content.borrow(), What::Archive, sent);
         let Some(request) = request else {
             return;
         };
@@ -1482,7 +1538,7 @@ impl App {
         };
         let (change, field) = (change.to_string(), field.to_string());
         let (what, sent) = (What::Undo(change.clone()), parts.edit().draft);
-        let request = self.request(&parts.content.borrow(), what, sent.clone());
+        let request = self.request_with(&parts.content.borrow(), what, sent.clone());
         let Some(request) = request else {
             return;
         };

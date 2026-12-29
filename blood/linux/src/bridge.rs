@@ -214,6 +214,25 @@ pub struct Module {
     pub name: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LinkKind {
+    /// The source blocks the target.
+    Blocks,
+    Relates,
+    /// The target is a text: a URL or a file path.
+    Evidence,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ItemLink {
+    pub id: String,
+    pub source_item: String,
+    pub kind: LinkKind,
+    pub target_item: Option<String>,
+    pub target_ref: Option<String>,
+}
+
 /// What a search found. The core's answer has modules too, which the app has no way to open yet.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct SearchResults {
@@ -490,6 +509,14 @@ impl Bridge {
         self.call_typed("tasks", Some(&Args { project_id }))
     }
 
+    pub fn archived_tasks(&self, project_id: &str) -> Result<Vec<Task>, BridgeError> {
+        #[derive(Serialize)]
+        struct Args<'a> {
+            project_id: &'a str,
+        }
+        self.call_typed("archived_tasks", Some(&Args { project_id }))
+    }
+
     /// One task, also when it is archived.
     pub fn task(&self, id: &str) -> Result<Option<Task>, BridgeError> {
         #[derive(Serialize)]
@@ -507,6 +534,58 @@ impl Bridge {
             limit: u32,
         }
         self.call_typed("search", Some(&Args { query, limit }))
+    }
+
+    /// The links with this task at either end, oldest first.
+    pub fn item_links(&self, task_id: &str) -> Result<Vec<ItemLink>, BridgeError> {
+        #[derive(Serialize)]
+        struct Args<'a> {
+            task_id: &'a str,
+        }
+        self.call_typed("item_links", Some(&Args { task_id }))
+    }
+
+    /// `target` is a task's id, or a text for evidence.
+    pub fn create_item_link(
+        &self,
+        source_item: &str,
+        kind: LinkKind,
+        target: &str,
+    ) -> Result<ItemLink, BridgeError> {
+        #[derive(Serialize)]
+        struct Args<'a> {
+            source_item: &'a str,
+            kind: LinkKind,
+            target_item: Option<&'a str>,
+            target_ref: Option<&'a str>,
+        }
+        let evidence = kind == LinkKind::Evidence;
+        self.call_typed(
+            "create_item_link",
+            Some(&Args {
+                source_item,
+                kind,
+                target_item: (!evidence).then_some(target),
+                target_ref: evidence.then_some(target),
+            }),
+        )
+    }
+
+    pub fn delete_item_link(&self, id: &str) -> Result<(), BridgeError> {
+        #[derive(Serialize)]
+        struct Args<'a> {
+            id: &'a str,
+        }
+        self.call_typed("delete_item_link", Some(&Args { id }))
+    }
+
+    /// The open tasks of a project that an open task blocks.
+    pub fn blocked_task_ids(&self, project_id: &str) -> Result<Vec<String>, BridgeError> {
+        #[derive(Serialize)]
+        struct Args<'a> {
+            project_id: &'a str,
+        }
+        self.call_typed("blocked_task_ids", Some(&Args { project_id }))
     }
 
     pub fn labels(&self, project_id: &str) -> Result<Vec<Label>, BridgeError> {

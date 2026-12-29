@@ -9,6 +9,7 @@ use gtk4 as gtk;
 
 use crate::draft::list_fields;
 use crate::icons::{self, Icon};
+use crate::links_tab::TypedLink;
 use crate::panel::Kept;
 use crate::ui::App;
 use crate::waiting::{NOTICEABLE, Waiting, show_sign};
@@ -49,8 +50,10 @@ impl App {
         let titles = self.typed_titles().into_iter();
         let titles = titles.filter(|title| !title.is_empty());
         let titles = titles.chain(self.unsent_titles());
+        let links = self.typed_links().into_iter();
         edits
             .chain(titles.map(|title| ("New work item".to_string(), title)))
+            .chain(links.map(|link| (link.content.task_name(), link.sentence())))
             .chain(self.changing_items())
             .collect()
     }
@@ -61,6 +64,7 @@ impl App {
         self.is_changing()
             && self.typed_titles().iter().all(String::is_empty)
             && self.unsent_titles().is_empty()
+            && self.typed_links().is_empty()
             && edits.iter().all(|kept| self.panel.is_saving(kept))
     }
 
@@ -192,6 +196,9 @@ impl App {
             self.submit_composer();
         }
         while self.retry_unsent() {}
+        for link in self.typed_links() {
+            self.add_link(link, None);
+        }
         let open = self.panel.parts().map(|parts| parts.task_id());
         for kept in self.unsaved_edits() {
             if open.as_deref() == Some(kept.task_id()) {
@@ -217,6 +224,11 @@ impl App {
             if let Some(failure) = kept.failure() {
                 self.set_error(failure);
             }
+        } else if let Some(link) = self.typed_links().first() {
+            self.open_typed_link(link).await;
+            if let Some(error) = &error {
+                self.set_error(error.as_str());
+            }
         }
         if self.typed_titles().iter().any(|title| !title.is_empty()) {
             if !self.typed_titles()[0].is_empty() {
@@ -225,6 +237,24 @@ impl App {
             if let Some(error) = error {
                 self.set_error(error);
             }
+        }
+    }
+
+    /// Opens the Links tab with what is typed there, if its task is still on a board.
+    async fn open_typed_link(self: &Rc<Self>, link: &TypedLink) {
+        let place = link.content.whereabouts();
+        if self.panel.open(&place.task_id).is_none() {
+            self.open_project(&place.project_id);
+            self.refreshed().await;
+            let state = self.state.borrow();
+            let there = state.tasks.iter().any(|task| task.id == place.task_id);
+            drop(state);
+            if there {
+                self.open_task(&place.task_id);
+            }
+        }
+        if let Some(parts) = self.panel.open(&place.task_id) {
+            parts.show_links();
         }
     }
 

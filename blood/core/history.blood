@@ -22,7 +22,8 @@ pub struct HistoryEntry {
     pub log: HistoryLog
     /// Given by the adapter when it stores the entry, and never used again.
     pub seq: i64 = 0
-    /// "task", "project", "lane", "label", "module" or "cycle", or a kind only OpenBoard writes.
+    /// "task", "project", "lane", "label", "module", "cycle" or "link", or a kind only OpenBoard
+    /// writes.
     pub item: str
     pub item_id: str
     /// Empty in the task log.
@@ -52,7 +53,7 @@ pub enum HistoryStep {
 pub enum HistoryQuery {
     /// One task's entries, newest first.
     Task(str)
-    /// The entries of a project and its lanes, labels and modules, newest first.
+    /// The entries of a project, its lanes, labels, modules and removed links, newest first.
     Project(str)
     /// The entry with this number, or nothing.
     One(HistoryLog, i64)
@@ -164,7 +165,52 @@ priv fn edit_history(before: Snapshot, after: Snapshot, stamp: HistoryStamp) -> 
     item_edits(mut out, "cycle", before.cycles, after.cycles, projects, stamp, { r => r.id.clone() }, { r => cycle_json(r) })
     item_edits(mut out, "module", before.modules, after.modules, projects, stamp, { r => r.id.clone() }, { r => module_json(r) })
     item_edits(mut out, "lane", before.lanes, after.lanes, projects, stamp, { r => r.id.clone() }, { r => lane_json(r) })
+    link_edits(mut out, before, after, stamp)
     out
+}
+
+/// A new or removed link is an entry of its source task. A removed one also leaves a copy in the
+/// project's history, so that it can come back.
+priv fn link_edits(mut out: Vec<HistoryStep>, before: Snapshot, after: Snapshot, stamp: HistoryStamp) {
+    if before.links == after.links { return }
+    let stored: Map<str, bool> = Map.new<str, bool>()
+    for link in before.links { stored.insert(link.id.clone(), true) }
+    let kept: Map<str, bool> = Map.new<str, bool>()
+    for link in after.links {
+        kept.insert(link.id.clone(), true)
+        if stored.contains_str(link.id) { continue }
+        if find_task(after, link.source_item) is .Some(task) {
+            out.push(HistoryStep.Add(task_entry(stamp, task, "links", "", link_label(after, link))))
+        }
+    }
+    for link in before.links {
+        if kept.contains_str(link.id) { continue }
+        let .Some(task) = find_task(after, link.source_item) else { continue }
+        out.push(HistoryStep.Add(deleted_link_entry(stamp, link, task.project_id)))
+        out.push(HistoryStep.Add(task_entry(stamp, task, "links", link_label(before, link), "")))
+    }
+}
+
+/// `blocks WEB-2`, `relates WEB-2` or `evidence https://example.com`.
+priv fn link_label(snapshot: Snapshot, link: ItemLink) -> str {
+    let target = (link.target_ref ?? "").clone()
+    if link.target_item is .Some(id) && find_task(snapshot, id) is .Some(task) { target = task_key(snapshot, task) }
+    "${link_kind_text(link.kind)} ${target}"
+}
+
+priv fn task_key(snapshot: Snapshot, task: Task) -> str {
+    match find_project(snapshot, task.project_id) {
+        .Some(project) => "${project.key}-${task.number}",
+        .None => task.title.clone(),
+    }
+}
+
+priv fn deleted_link_entry(stamp: HistoryStamp, link: ItemLink, project_id: str) -> HistoryEntry {
+    HistoryEntry {
+        old_value: link_kind_text(link.kind),
+        project_id: project_id.clone(),
+        ..deleted_entry(stamp, "link", link_json(link))
+    }
 }
 
 /// The entries for one task, in the order OpenBoard writes them. Core has no operation yet that
@@ -404,6 +450,17 @@ priv fn replaced_history(before: Snapshot, document: std.json.Value, stamp: Hist
     for item in before.modules { rows.push(("module", module_json(item))) }
     for item in before.lanes { rows.push(("lane", lane_json(item))) }
     let out: Vec<HistoryStep> = []
+    // A link goes with either of its tasks' projects.
+    for link in links_from_snapshot(before, Option.None) {
+        let .Some(source) = find_task(before, link.source_item) else { continue }
+        let gone = if link.target_item is .Some(id) && find_task(before, id) is .Some(target) {
+            !projects.contains_str(target.project_id)
+        } else {
+            false
+        }
+        if gone || !projects.contains_str(source.project_id) || kept.contains_str(link.id) { continue }
+        out.push(HistoryStep.Add(deleted_link_entry(stamp, link, source.project_id)))
+    }
     for (kind, row) in rows {
         if kept.contains_str(json_text(row, "id")) { continue }
         // The project's own entry covers what goes with it.
@@ -469,12 +526,18 @@ priv fn undo_of(entry: HistoryEntry) -> HistoryEntry fails { Error } {
     }
 }
 
+/// Trying to bring back a link reads the snapshot and changes nothing, so it needs no copy.
+priv fn can_restore_link(snapshot: Snapshot, entry: HistoryEntry) -> bool {
+    (try restored_link(snapshot, entry)).is_ok()
+}
+
 priv fn can_undo(context: Snapshot, entry: HistoryEntry) -> bool {
     match try undo_of(entry) { .Ok(undo) => can_restore(context, undo), .Err(_) => false }
 }
 
 /// The part of `snapshot` that restoring an entry can depend on, so that trying is cheap: no tasks
-/// but the entry's own and those an agent holds, which refuse to move.
+/// but the entry's own and those an agent holds, which refuse to move. `can_restore_link` looks at the
+/// whole snapshot instead.
 priv fn restore_context(snapshot: Snapshot, project_id: str, task_id: str) -> Snapshot {
     let tasks: Vec<Task> = []
     for item in snapshot.tasks {
@@ -600,6 +663,10 @@ priv fn restored_labels(entry: HistoryEntry, labels: Vec<Label>) -> Vec<str> fai
 }
 
 priv fn restore_item_entry(mut snapshot: Snapshot, entry: HistoryEntry, at: i64) -> () fails { Error } {
+    if entry.item == "link" {
+        snapshot.links.push(restored_link(snapshot, entry)?)
+        return
+    }
     let id = entry.item_id.clone()
     let exists = match entry.item {
         "project" => project_index(snapshot, id) is .Some,
@@ -634,6 +701,22 @@ priv fn restore_item_entry(mut snapshot: Snapshot, entry: HistoryEntry, at: i64)
         return
     }
     restore_item_field(mut snapshot, entry, at)?
+}
+
+/// The deleted link that `entry` kept, if it can be added again: a new link meets the same checks.
+priv fn restored_link(snapshot: Snapshot, entry: HistoryEntry) -> ItemLink fails { Error } {
+    for item in snapshot.links {
+        if item.id == entry.item_id && entry.field == "deleted" { fail store_invalid("That link is here already.") }
+    }
+    if entry.field != "deleted" { fail store_invalid("A link's '${entry.field}' entry has nothing to restore.") }
+    let .Some(row) = history_raw(entry.old_raw) else { fail store_invalid("This entry kept no copy to bring back.") }
+    if find_task(snapshot, json_text(row, "source_item")) is .None {
+        fail store_invalid("Its work item isn't here any more.")
+    }
+    let link = parse_link(row)?
+    if !link_is_well_formed(link) { fail store_invalid("This entry's copy can't be read.") }
+    check_new_link(snapshot, link)?
+    link
 }
 
 priv fn restore_item_field(mut snapshot: Snapshot, entry: HistoryEntry, at: i64) -> () fails { Error } {
@@ -748,7 +831,7 @@ priv fn storage_history(query: HistoryQuery) -> StoredHistory needs { Storage } 
     found?
 }
 
-priv fn listed_changes(entries: Vec<HistoryEntry>, context: Snapshot) -> Vec<HistoryChange> {
+priv fn listed_changes(entries: Vec<HistoryEntry>, snapshot: Snapshot, context: Snapshot) -> Vec<HistoryChange> {
     let out: Vec<HistoryChange> = []
     for entry in entries {
         out.push(HistoryChange {
@@ -762,7 +845,7 @@ priv fn listed_changes(entries: Vec<HistoryEntry>, context: Snapshot) -> Vec<His
             actor: entry.actor.clone(),
             outcome: entry.outcome.clone(),
             reason: entry.reason.clone(),
-            restorable: can_restore(context, entry),
+            restorable: if entry.item == "link" { can_restore_link(snapshot, entry) } else { can_restore(context, entry) },
             undoable: can_undo(context, entry),
         })
     }
@@ -781,13 +864,13 @@ pub fn set_actor(actor: str) -> () needs { Storage } fails { Error } {
 pub fn task_history(task_id: str) -> Vec<HistoryChange> needs { Storage } fails { Error } {
     let found = storage_history(HistoryQuery.Task(task_id.clone()))?
     let project_id = if find_task(found.snapshot, task_id) is .Some(task) { task.project_id.clone() } else { "" }
-    listed_changes(found.entries, restore_context(found.snapshot, project_id, task_id))
+    listed_changes(found.entries, found.snapshot, restore_context(found.snapshot, project_id, task_id))
 }
 
-/// The history of a project, its lanes, labels and modules, newest first.
+/// The history of a project, its lanes, labels, modules and removed links, newest first.
 pub fn project_history(project_id: str) -> Vec<HistoryChange> needs { Storage } fails { Error } {
     let found = storage_history(HistoryQuery.Project(project_id.clone()))?
-    listed_changes(found.entries, restore_context(found.snapshot, project_id, ""))
+    listed_changes(found.entries, found.snapshot, restore_context(found.snapshot, project_id, ""))
 }
 
 /// Brings back the value a history entry set, or the item whose deletion it records. This is a new

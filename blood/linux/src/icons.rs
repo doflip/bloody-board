@@ -18,6 +18,7 @@ mod symbols;
 pub enum Icon {
     Alert,
     Back,
+    Blocked,
     Calendar,
     Clock,
     Close,
@@ -28,6 +29,7 @@ pub enum Icon {
     Grid,
     Half,
     Layers,
+    Link,
     Next,
     Plus,
     Restore,
@@ -40,6 +42,9 @@ impl Icon {
         match self {
             Icon::Alert => "M8 2A6 6 0 1 1 8 14A6 6 0 1 1 8 2Z M8 4.9L8 8.6 M8 10.9L8 11.1",
             Icon::Back => "M9.8 3.8L5.8 8L9.8 12.2",
+            Icon::Blocked => {
+                "M8 2.2A5.8 5.8 0 1 1 8 13.8A5.8 5.8 0 1 1 8 2.2Z M3.9 3.9L12.1 12.1"
+            }
             Icon::Calendar => {
                 "M3.4 3.4L12.6 3.4Q13.6 3.4 13.6 4.4L13.6 12.6Q13.6 13.6 12.6 13.6L3.4 13.6\
                  Q2.4 13.6 2.4 12.6L2.4 4.4Q2.4 3.4 3.4 3.4Z M2.4 6.8L13.6 6.8 M5.4 1.8L5.4 4.8 \
@@ -67,6 +72,11 @@ impl Icon {
             }
             Icon::Half => "M8 2A6 6 0 1 1 8 14A6 6 0 1 1 8 2Z",
             Icon::Layers => "M8 2L14 5.2L8 8.4L2 5.2Z M2 8.2L8 11.4L14 8.2 M2 11L8 14.2L14 11",
+            Icon::Link => {
+                "M6.8 9.2L9.2 6.8 M7.6 4.9L9.2 3.3C10.2 2.55 11.59 2.65 12.47 3.53\
+                 C13.35 4.41 13.45 5.8 12.7 6.8L11.1 8.4 M8.4 11.1L6.8 12.7\
+                 C5.8 13.45 4.41 13.35 3.53 12.47C2.65 11.59 2.55 10.2 3.3 9.2L4.9 7.6"
+            }
             Icon::Next => "M6.2 3.8L10.2 8L6.2 12.2",
             Icon::Plus => "M8 2.6L8 13.4 M2.6 8L13.4 8",
             Icon::Restore => "M2.8 2.8L2.8 6.4L6.4 6.4 M3 6.2A5.4 5.4 0 1 1 2.8 9.8",
@@ -309,6 +319,7 @@ mod tests {
         let icons = [
             Icon::Alert,
             Icon::Back,
+            Icon::Blocked,
             Icon::Calendar,
             Icon::Clock,
             Icon::Close,
@@ -319,6 +330,7 @@ mod tests {
             Icon::Grid,
             Icon::Half,
             Icon::Layers,
+            Icon::Link,
             Icon::Next,
             Icon::Plus,
             Icon::Restore,

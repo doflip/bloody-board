@@ -60,6 +60,9 @@ struct Hands {
     moved: Option<Instant>,
     /// Since when a refresh is waiting for the pointer to rest. Nothing once it is shown.
     waiting: Option<Instant>,
+    /// The key that is down, by its code, and whether it has been long enough to repeat.
+    key: Option<u32>,
+    repeats: bool,
 }
 
 impl Hands {
@@ -144,6 +147,11 @@ impl Watch {
         self.health.borrow_mut().dismissed = true;
     }
 
+    /// Whether a key is held down and presses itself again and again.
+    pub fn key_repeats(&self) -> bool {
+        self.hands.borrow().repeats
+    }
+
     pub fn wants_no_project(&self) -> bool {
         self.wanted.borrow().is_none()
     }
@@ -176,6 +184,14 @@ impl App {
                 {
                     hands.moved = Some(now);
                 }
+                gdk::EventType::KeyPress => {
+                    let key = event
+                        .downcast_ref::<gdk::KeyEvent>()
+                        .map(|key| key.keycode());
+                    hands.repeats = hands.key == key;
+                    hands.key = key;
+                }
+                gdk::EventType::KeyRelease => (hands.key, hands.repeats) = (None, false),
                 _ => (),
             }
             glib::Propagation::Proceed
@@ -198,6 +214,10 @@ impl App {
         self.window.connect_is_active_notify(move |window| {
             if window.is_active() {
                 app.poll_again();
+            } else {
+                // The release of a key that is down now goes to another window.
+                let mut hands = app.watch.hands.borrow_mut();
+                (hands.key, hands.repeats) = (None, false);
             }
         });
     }
@@ -295,7 +315,7 @@ impl App {
     }
 
     /// Says in the header that something is being read, if that takes long.
-    fn waiting_to_open(self: &Rc<Self>, what: &str) -> Waiting {
+    pub fn waiting_to_open(self: &Rc<Self>, what: &str) -> Waiting {
         let app = Rc::clone(self);
         Waiting::new(&format!("Opening {what}"), move |words| {
             app.opening.replace(words.to_string());

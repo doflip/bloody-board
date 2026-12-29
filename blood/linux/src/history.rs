@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 
 use crate::bridge::{Change, Label, Lane, Module, Priority, Task};
+use crate::links;
 use crate::state::short_date;
 
 /// The fields whose old values can be set again from the panel. Whatever else the core could
@@ -48,6 +49,8 @@ fn shown_value<'a>(field: &str, value: &'a str) -> Cow<'a, str> {
                 _ => value.into(),
             }
         }
+        // Evidence can come from any program.
+        "links" => links::shown(value, usize::MAX).into(),
         "commit ID" => value.chars().take(7).collect::<String>().into(),
         _ => value.into(),
     }
@@ -68,7 +71,7 @@ pub fn values(change: &Change, whole: bool) -> Option<String> {
     if nothing || matches!(change.field.as_str(), "created" | "archived" | "restored") {
         return None;
     }
-    let part = |value| {
+    let part = |value: &str| {
         let value = shown_value(&change.field, value);
         if whole {
             value.into_owned()
@@ -76,6 +79,13 @@ pub fn values(change: &Change, whole: bool) -> Option<String> {
             shortened(&value, SHORT_CHARS, SHORT_LINES).into_owned()
         }
     };
+    // A link is made or removed, and never changed.
+    if change.field == "links" && change.old_value.is_empty() {
+        return Some(format!("{} added", field_name(&part(&change.new_value))));
+    }
+    if change.field == "links" && change.new_value.is_empty() {
+        return Some(format!("{} removed", field_name(&part(&change.old_value))));
+    }
     Some(format!(
         "{} → {}",
         part(&change.old_value),
@@ -316,6 +326,13 @@ mod tests {
         let commit = change("commit ID", "", "43a191b0c0ffee");
         assert_eq!(headline(&commit), "Commit");
         assert_eq!(values(&commit, false).unwrap(), "None → 43a191b");
+
+        let added = change("links", "", "blocks OB-15");
+        assert_eq!(headline(&added), "Links");
+        assert_eq!(values(&added, false).unwrap(), "Blocks OB-15 added");
+        let removed = change("links", "evidence https://example.org", "");
+        let text = values(&removed, false).unwrap();
+        assert_eq!(text, "Evidence https://example.org removed");
 
         for (field, new, text) in [
             ("created", "Backlog", "Created in Backlog"),

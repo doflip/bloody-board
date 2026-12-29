@@ -134,6 +134,20 @@ pub fn wrapped(text: &str, class: &str) -> gtk::Label {
     text
 }
 
+/// What a list shows when it is empty.
+pub fn nothing(icon: Icon, title: &str, hint: &str) -> gtk::Box {
+    let empty = vbox(8);
+    empty.add_css_class("bb-nothing");
+    empty.append(&icons::icon(icon));
+    for (text, class) in [(title, "bb-change-field"), (hint, "bb-change-source")] {
+        let line = wrapped(text, class);
+        line.set_xalign(0.5);
+        line.set_justify(gtk::Justification::Center);
+        empty.append(&line);
+    }
+    empty
+}
+
 /// A button with an icon and no words. `name` is its tooltip and accessible name.
 pub fn icon_button(icon: Icon, name: &str) -> gtk::Button {
     let button = gtk::Button::new();
@@ -320,6 +334,11 @@ pub fn chip(chip: &Chip) -> gtk::Box {
             widget.append(&icons::sized_icon(Icon::Compose, 12));
             Some("Not saved".to_string())
         }
+        Chip::Blocked => {
+            widget.add_css_class("bb-alarm");
+            widget.append(&icons::sized_icon(Icon::Blocked, 12));
+            Some("Blocked".to_string())
+        }
         Chip::Priority(priority) => {
             widget.append(&icons::priority(*priority));
             None
@@ -339,7 +358,7 @@ pub fn chip(chip: &Chip) -> gtk::Box {
         Chip::Due { date, state } => {
             widget.append(&icons::sized_icon(Icon::Calendar, 12));
             if *state == DueState::Overdue {
-                widget.add_css_class("bb-overdue");
+                widget.add_css_class("bb-alarm");
             }
             Some(match state {
                 DueState::Today => "Today".to_string(),
@@ -350,8 +369,8 @@ pub fn chip(chip: &Chip) -> gtk::Box {
     if let Some(text) = text {
         widget.append(&label(&text, "bb-chip-text"));
     }
-    // The words of a label or module chip say it all.
-    if !matches!(chip, Chip::Label { .. } | Chip::Module(_)) {
+    // The words of the others say it all.
+    if !matches!(chip, Chip::Blocked | Chip::Label { .. } | Chip::Module(_)) {
         widget.set_tooltip_text(Some(&chip_description(chip)));
     }
     widget

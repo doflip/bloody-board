@@ -5,8 +5,8 @@ namespace bloody_board_core
 // neutral Storage service boundary; it does not choose a production persistence format.
 //
 // OpenBoardTransfer keeps a sanitized source DOM alongside the neutral snapshot. Unknown object
-// members and collections for features not represented by Snapshot (cycles, pins, history, links,
-// and attachments) therefore survive an import/export round trip opaquely. They are not implemented
+// members and collections for features not represented by Snapshot (cycles, pins, history, outside
+// links and attachments) therefore survive an import/export round trip opaquely. They are not implemented
 // domain behavior. Sensitive local fields are removed with scoped rules (see sanitize_document)
 // at import and before export; unrelated extension objects are never stripped recursively.
 // export_openboard preserves safe unknown extensions; export_snapshot deliberately emits clean current
@@ -596,6 +596,31 @@ priv fn parse_module(value: std.json.Value) -> Module fails { Error } {
     import_unwrap(try normalize_module(module))?
 }
 
+/// Whether the link's target fits it is `link_is_well_formed`'s question: such a link is dropped.
+priv fn parse_link(value: std.json.Value) -> ItemLink fails { Error } {
+    ensure_unique_keys(value, "OpenBoard link")?
+    let kind_text = required_string(value, "kind")?
+    let .Some(kind) = parse_link_kind(kind_text) else {
+        fail import_error("OpenBoard link has an unknown kind '${kind_text}'.")
+    }
+    ItemLink {
+        id: required_string(value, "id")?,
+        source_item: required_string(value, "source_item")?,
+        kind,
+        target_item: nullable_string(value, "target_item")?,
+        target_ref: nullable_string(value, "target_ref")?,
+        created_at: required_i64(value, "created_at")?,
+    }
+}
+
+/// The target its kind needs and no other, and not the task itself.
+priv fn link_is_well_formed(link: ItemLink) -> bool {
+    match link.kind {
+        .Evidence => link.target_item is .None && !(link.target_ref ?? "").trim().is_empty(),
+        _ => link.target_ref is .None && link.target_item is .Some(id) && id != link.source_item,
+    }
+}
+
 priv fn normalize_imported_agent(value: str) -> str {
     let name = std.text.ascii_lower_str(value.trim())
     if name.is_empty() || name.len() > 32 { return "" }
@@ -938,6 +963,7 @@ priv fn apply_openboard_document(
     let labels_json = json_collection(document, "labels", false)?
     let modules_json = json_collection(document, "modules", false)?
     let tasks_json = json_collection(document, "tasks", true)?
+    let links_json = json_collection(document, "links", false)?
     let attachments_json = json_collection(document, "attachments", false)?
 
     if projects_json.len() > std.u32.MAX.to_u64() || tasks_json.len() > std.u32.MAX.to_u64() {
@@ -961,6 +987,7 @@ priv fn apply_openboard_document(
         snapshot.labels = []
         snapshot.modules = []
         snapshot.cycles = []
+        snapshot.links = []
         snapshot.sequences = []
         snapshot.next_project_id = 1
         snapshot.next_lane_id = 1
@@ -1157,6 +1184,26 @@ priv fn apply_openboard_document(
         match task_index(snapshot, normalized.id) {
             .Some(at) => snapshot.tasks[at] = normalized,
             .None => snapshot.tasks.push(normalized),
+        }
+    }
+
+    // Like OpenBoard, a link without both its tasks or with the wrong target is dropped, and nothing
+    // looks for copies or loops of blocks.
+    let link_at: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..snapshot.links.len() { link_at.insert(snapshot.links[i].id.clone(), i) }
+    let here: Map<str, bool> = Map.new<str, bool>()
+    for task in snapshot.tasks { here.insert(task.id.clone(), true) }
+    for i in 0..links_json.len() {
+        let .Some(record) = links_json.at_view(i) else { fail import_error("OpenBoard link is missing.") }
+        let link = parse_link(record.clone())?
+        let both = here.contains_str(link.source_item) && (link.target_item is .None || here.contains_str(link.target_item ?? ""))
+        if !both || !link_is_well_formed(link) { continue }
+        match link_at.lookup_str(link.id) {
+            .Some(at) => snapshot.links[at] = link,
+            .None => {
+                link_at.insert(link.id.clone(), snapshot.links.len())
+                snapshot.links.push(link)
+            },
         }
     }
 
@@ -1443,6 +1490,17 @@ priv fn module_json(module: Module) -> std.json.Value {
     out.finish()
 }
 
+priv fn link_json(link: ItemLink) -> std.json.Value {
+    let out = std.json.object()
+    out.push("id", json_string(link.id))
+    out.push("source_item", json_string(link.source_item))
+    out.push("kind", json_string(link_kind_text(link.kind)))
+    out.push("target_item", json_option_string(link.target_item))
+    out.push("target_ref", json_option_string(link.target_ref))
+    out.push("created_at", json_i64(link.created_at))
+    out.finish()
+}
+
 priv fn task_json(task: Task) -> std.json.Value {
     let out = std.json.object()
     out.push("id", json_string(task.id))
@@ -1479,6 +1537,7 @@ priv fn export_document(snapshot: Snapshot, source: Option<std.json.Value>, expo
     let source_labels = collection_or_empty(clean_source, "labels")
     let source_modules = collection_or_empty(clean_source, "modules")
     let source_tasks = collection_or_empty(clean_source, "tasks")
+    let source_links = collection_or_empty(clean_source, "links")
 
     let projects: Vec<std.json.Value> = []
     for project in snapshot.projects {
@@ -1505,6 +1564,11 @@ priv fn export_document(snapshot: Snapshot, source: Option<std.json.Value>, expo
         let original = find_record(source_tasks, task.id)
         tasks.push(merge_record(original, task_json(task)))
     }
+    let links: Vec<std.json.Value> = []
+    for link in snapshot.links {
+        let original = find_record(source_links, link.id)
+        links.push(merge_record(original, link_json(link)))
+    }
 
     let replacements: Vec<JsonMember> = [
         json_member("format", json_string(OPENBOARD_FORMAT)),
@@ -1518,7 +1582,7 @@ priv fn export_document(snapshot: Snapshot, source: Option<std.json.Value>, expo
         json_member("tasks", json_array(tasks)),
         json_member("pins", collection_or_empty(clean_source, "pins")),
         json_member("history", collection_or_empty(clean_source, "history")),
-        json_member("links", collection_or_empty(clean_source, "links")),
+        json_member("links", json_array(links)),
         json_member("outside_links", collection_or_empty(clean_source, "outside_links")),
         json_member("attachments", collection_or_empty(clean_source, "attachments")),
     ]
@@ -1560,12 +1624,21 @@ priv fn ordered_export_snapshot(snapshot: Snapshot, only_project: Option<str>) -
             if item.project_id == project.id { sequences.push(item.clone()) }
         }
     }
+    // A link leaves the file with either of its tasks.
+    let here: Map<str, bool> = Map.new<str, bool>()
+    for task in tasks { here.insert(task.id.clone(), true) }
+    let links: Vec<ItemLink> = []
+    for link in links_from_snapshot(snapshot, Option.None) {
+        if !here.contains_str(link.source_item) || (link.target_item is .Some(id) && !here.contains_str(id)) { continue }
+        links.push(link.clone())
+    }
     Snapshot {
         projects: selected_projects,
         lanes,
         labels,
         modules,
         tasks,
+        links,
         sequences,
         ..Snapshot.empty()
     }

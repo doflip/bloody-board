@@ -226,7 +226,7 @@ button.bb-card:focus-visible { outline-offset: -2px; }
   min-height: 20px; padding: 0 7px; font-size: 8.25pt;
   background-color: @chip; border: 1px solid @chip_edge; border-radius: 2px; color: @chip_ink;
 }
-.bb-chip.bb-overdue { background-color: @danger_ground; border-color: @danger_edge; color: @danger; }
+.bb-chip.bb-alarm { background-color: @danger_ground; border-color: @danger_edge; color: @danger; }
 .bb-chip.bb-unsaved-chip { background-color: @warn_ground; border-color: @warn_edge; color: @warn; }
 .bb-plain-chips .bb-chip { background-color: @ground; border-color: @chip_edge; color: @ink; }
 .bb-dot { min-width: 6px; min-height: 6px; border-radius: 3px; }
@@ -317,4 +317,21 @@ button.bb-card:focus-visible { outline-offset: -2px; }
 .bb-change-values { font-size: 9.75pt; }
 .bb-change-source { font-size: 9pt; color: @dim; }
 .bb-change-time { font-family: "IBM Plex Mono", monospace; font-size: 8.625pt; color: @dim; }
-.bb-history-empty { padding: 48px 12px; }
+.bb-nothing { padding: 48px 12px; }
+
+/* Links */
+.bb-link-form { padding: 2px 6px 10px; }
+.bb-links { padding: 0 6px 6px; }
+.bb-link-heading { font-size: 8.25pt; font-weight: 600; }
+.bb-link-row { min-height: 32px; }
+button.bb-link, .bb-links row { background-color: @chip; border-radius: 2px; }
+button.bb-link:hover, .bb-links row:hover { background-color: #363636; }
+button.bb-link:active { background-color: @chip_edge; }
+.bb-link-line { min-height: 28px; padding: 0 8px; }
+/* The shadow makes room for the tops of the letters, as in the title. */
+.bb-link-id { font-weight: 700; color: @ink; text-shadow: 0 -2px alpha(@ground, 0.01); }
+.bb-link-title { font-size: 9.75pt; }
+.bb-link-place { font-size: 8.25pt; }
+.bb-links row { margin-bottom: 4px; border-left: 3px solid transparent; }
+.bb-links row:selected { background-color: #363636; border-left-color: @accent; }
+.bb-blockers { padding: 2px 0 6px; }

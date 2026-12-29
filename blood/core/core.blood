@@ -239,6 +239,17 @@ priv struct WireChange {
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
+priv struct WireLink {
+    priv id: str
+    priv source_item: str
+    priv kind: str
+    priv target_item: Option<str>
+    priv target_ref: Option<str>
+    priv created_at: i64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct WireSearchResults {
     priv projects: Vec<WireProject>
     priv tasks: Vec<WireTask>
@@ -479,6 +490,23 @@ priv fn changes_to_wire(values: Vec<HistoryChange>) -> Vec<WireChange> {
     out
 }
 
+priv fn link_to_wire(value: ItemLink) -> WireLink {
+    WireLink {
+        id: value.id.clone(),
+        source_item: value.source_item.clone(),
+        kind: link_kind_text(value.kind),
+        target_item: value.target_item.clone(),
+        target_ref: value.target_ref.clone(),
+        created_at: value.created_at,
+    }
+}
+
+priv fn links_to_wire(values: Vec<ItemLink>) -> Vec<WireLink> {
+    let out: Vec<WireLink> = []
+    for value in values { out.push(link_to_wire(value)) }
+    out
+}
+
 priv fn search_to_wire(value: SearchResults) -> WireSearchResults {
     WireSearchResults {
         projects: projects_to_wire(value.projects),
@@ -519,6 +547,13 @@ priv fn kind_from_wire(value: str) -> TaskKind fails { Error } {
     match parse_task_kind(value) {
         .Some(kind) => kind,
         .None => fail bridge_bad("Invalid task kind '${value}'."),
+    }
+}
+
+priv fn link_kind_from_wire(value: str) -> LinkKind fails { Error } {
+    match parse_link_kind(value) {
+        .Some(kind) => kind,
+        .None => fail bridge_bad("Invalid link kind '${value}'."),
     }
 }
 
@@ -570,6 +605,10 @@ priv struct CallArgs {
     priv change: Option<str> = .None
     priv query: Option<str> = .None
     priv limit: Option<u32> = .None
+    priv source_item: Option<str> = .None
+    priv kind: Option<str> = .None
+    priv target_item: Option<str> = .None
+    priv target_ref: Option<str> = .None
 }
 
 priv fn required_text_arg(value: Option<str>, field: str) -> str fails { Error } {
@@ -672,6 +711,29 @@ priv fn parse_call_args(raw: str) -> Result<CallArgs, Error> {
     }
 }
 
+/// The arguments of `method` that may be null, but not left out.
+priv fn nullable_args(method: str) -> Vec<str> {
+    match method {
+        "item_links" => ["task_id"],
+        "create_item_link" => ["target_item", "target_ref"],
+        "blocked_task_ids" => ["project_id"],
+        _ => [],
+    }
+}
+
+/// The arguments of a call. A decoded `CallArgs` no longer says whether a null was given.
+priv fn parse_call(method: str, raw: str) -> Result<CallArgs, Error> {
+    let nullable = nullable_args(method)
+    if !nullable.is_empty() {
+        if (try std.json.Value.parse(raw)) is .Ok(given) {
+            for name in nullable {
+                if given.get_view(name) is .None { return .Err(bridge_bad("Missing argument '${name}'.")) }
+            }
+        }
+    }
+    parse_call_args(raw)
+}
+
 priv fn success_json(encoded: str) -> str {
     let out = "{\"ok\":"
     out.push(encoded)
@@ -702,7 +764,6 @@ priv fn error_json(error: Error) -> str {
 priv fn later_method(method: str) -> bool {
     for candidate in [
         "delete_project", "delete_task", "claim_task", "release_task", "set_agent_session",
-        "item_links", "create_item_link", "delete_item_link", "blocked_task_ids",
         "attachments", "add_attachment", "remove_attachment", "attachment_path",
         "outside_links", "outside_link", "connect_task", "set_outside_state", "disconnect_task",
         "connector_state", "set_connector_state", "cycles", "create_cycle", "update_cycle",
@@ -921,6 +982,17 @@ priv fn dispatch(method: str, args: CallArgs) -> str needs { Storage, std.sys.Cl
             let limit = required_u32_arg(args.limit, "limit")?
             std.json.encode(tasks_to_wire(search_tasks(query, limit)?))
         },
+        "item_links" => std.json.encode(links_to_wire(item_links(args.task_id)?)),
+        "create_item_link" => {
+            let source_item = required_text_arg(args.source_item, "source_item")?
+            let kind = link_kind_from_wire(required_text_arg(args.kind, "kind")?)?
+            std.json.encode(link_to_wire(create_item_link(source_item, kind, args.target_item, args.target_ref)?))
+        },
+        "delete_item_link" => {
+            delete_item_link(required_text_arg(args.id, "id")?)?
+            "null"
+        },
+        "blocked_task_ids" => std.json.encode(blocked_task_ids(args.project_id)?),
         _ => fail bridge_bad("Unknown store method '${method}'."),
     }
 }
@@ -1009,7 +1081,7 @@ pub fn core_call(
             .Err(e) => return call_error_value(e),
         }
         if later_method(method_text) { return call_error_value(bridge_unsupported(method_text)) }
-        let args = match parse_call_args(raw_args) {
+        let args = match parse_call(method_text, raw_args) {
             .Ok(value) => value,
             .Err(e) => return call_error_value(e),
         }

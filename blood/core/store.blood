@@ -3,7 +3,7 @@ namespace bloody_board_core
 // The core operations, the Storage service they go through, and the memory adapter. The adapter in
 // this file ignores the location passed to open; sqlite_store.blood has the one that uses a file.
 //
-// Later-phase capabilities (claims, links/evidence, cycles/pins/attachments and Git) are not
+// Later-phase capabilities (claims, cycles/pins/attachments and Git) are not
 // implemented by this file. The unsupported operation below gives the bridge an explicit error
 // instead of a false success. history.blood records what the operations here change.
 
@@ -23,6 +23,7 @@ pub struct Snapshot {
     pub labels: Vec<Label> = []
     pub modules: Vec<Module> = []
     pub cycles: Vec<Cycle> = []
+    pub links: Vec<ItemLink> = []
     pub sequences: Vec<TaskSequence> = []
     pub next_project_id: u64 = 1
     pub next_lane_id: u64 = 1
@@ -40,6 +41,7 @@ pub fn Snapshot.empty() -> Snapshot {
         labels: [],
         modules: [],
         cycles: [],
+        links: [],
         sequences: [],
         next_project_id: 1,
         next_lane_id: 1,
@@ -1396,4 +1398,164 @@ pub fn set_module_archived(id: str, archived: bool) -> Module needs { Storage, s
 
 pub fn delete_module(id: str) -> () needs { Storage, std.sys.Clock } fails { Error } {
     storage_mutate { mut snapshot => try delete_module_snapshot(mut snapshot, id) }?
+}
+
+// ---- links ------------------------------------------------------------------------------------
+
+priv fn compare_links(a: ItemLink, b: ItemLink) -> std.Ordering {
+    if a.created_at != b.created_at { a.created_at.cmp(b.created_at) } else { a.id.cmp(b.id) }
+}
+
+/// The links of a task, as source or target, or all links; oldest first.
+priv fn links_from_snapshot(snapshot: Snapshot, task_id: Option<str>) -> Vec<ItemLink> {
+    let out: Vec<ItemLink> = []
+    for link in snapshot.links {
+        let wanted = match task_id {
+            .Some(id) => link.source_item == id || link.target_item == Option.Some(id.clone()),
+            .None => true,
+        }
+        if wanted { out.push(link.clone()) }
+    }
+    out.sort_by { a, b => compare_links(a, b) }
+    out
+}
+
+/// Whether the same link is there already. "Relates" is the same in both directions.
+priv fn link_exists(snapshot: Snapshot, link: ItemLink) -> bool {
+    for item in snapshot.links {
+        if item.kind != link.kind { continue }
+        if item.source_item == link.source_item && item.target_item == link.target_item && item.target_ref == link.target_ref {
+            return true
+        }
+        if link.kind == .Relates && item.target_item == Option.Some(link.source_item.clone()) &&
+            link.target_item == Option.Some(item.source_item.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `target` already blocks `source`, directly or through other tasks. An imported file can
+/// bring a cycle, so no task is visited twice.
+priv fn blocks_cycle(snapshot: Snapshot, source: str, target: str) -> bool {
+    let next: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    for link in snapshot.links {
+        if link.kind != .Blocks { continue }
+        let .Some(to) = link.target_item else { continue }
+        let targets = next.lookup_str(link.source_item) ?? []
+        targets.push(to.clone())
+        next.insert(link.source_item.clone(), targets)
+    }
+    let visited: Map<str, bool> = Map.new<str, bool>()
+    let queue: Vec<str> = [target.clone()]
+    let at: u64 = 0
+    while at < queue.len() {
+        let current = queue[at].clone()
+        at += 1
+        if current == source { return true }
+        if visited.contains_str(current) { continue }
+        visited.insert(current.clone(), true)
+        for id in (next.lookup_str(current) ?? []) { queue.push(id.clone()) }
+    }
+    false
+}
+
+/// What every new link must meet: both tasks are here, it is no copy, and it closes no loop.
+priv fn check_new_link(snapshot: Snapshot, link: ItemLink) fails { Error } {
+    let _ = require_task(snapshot, link.source_item)?
+    if link.kind != .Evidence {
+        let .Some(target) = link.target_item else { fail store_invalid("A target work item is required.") }
+        if target == link.source_item { fail store_invalid("A work item cannot link to itself.") }
+        let _ = require_task(snapshot, target)?
+    }
+    if link_exists(snapshot, link) { fail store_invalid("That link already exists.") }
+    if link.kind == .Blocks && blocks_cycle(snapshot, link.source_item, link.target_item ?? "") {
+        fail store_invalid("That link would create a blocking cycle.")
+    }
+}
+
+priv fn create_item_link_snapshot(
+    mut snapshot: Snapshot,
+    source_item: str,
+    kind: LinkKind,
+    target_item: Option<str>,
+    target_ref: Option<str>,
+    at: i64,
+) -> ItemLink fails { Error } {
+    let _ = require_task(snapshot, source_item)?
+    let item = target_item ?? ""
+    let reference = target_ref ?? ""
+    let link = ItemLink {
+        // The version grows with every commit, so no id comes back after its link was removed. The
+        // time keeps the ids of different data files apart when one is merged into another.
+        id: "link-${at}-${snapshot.data_version + 1}",
+        source_item: source_item.clone(),
+        kind,
+        created_at: at,
+    }
+    if kind == .Evidence {
+        if !item.trim().is_empty() {
+            fail store_invalid("An 'evidence' link takes a URL or file path, not a work item.")
+        }
+        link.target_ref = Option.Some(required_text(reference, "Evidence reference")?)
+    } else {
+        if !reference.trim().is_empty() {
+            fail store_invalid("A '${link_kind_text(kind)}' link points to a work item, not a URL or path.")
+        }
+        if item.trim().is_empty() { fail store_invalid("A target work item is required.") }
+        link.target_item = Option.Some(item.clone())
+    }
+    check_new_link(snapshot, link)?
+    snapshot.links.push(link.clone())
+    link
+}
+
+priv fn delete_item_link_snapshot(mut snapshot: Snapshot, id: str) -> () fails { Error } {
+    let remaining: Vec<ItemLink> = []
+    for item in snapshot.links {
+        if item.id != id { remaining.push(item.clone()) }
+    }
+    if remaining.len() == snapshot.links.len() { fail store_not_found("Link", id) }
+    snapshot.links = move remaining
+}
+
+priv fn task_is_open(task: Task) -> bool { task.status != .Done && task.archived_at is .None }
+
+/// Every link of `task_id`, as source or target, or of all tasks, oldest first.
+pub fn item_links(task_id: Option<str>) -> Vec<ItemLink> needs { Storage } fails { Error } {
+    let snapshot = storage_snapshot()?
+    links_from_snapshot(snapshot, task_id)
+}
+
+/// Links a task to another task (`target_item`, for blocks and relates) or to a URL or file path
+/// (`target_ref`, for evidence). Refuses a task's link to itself, a copy, and a loop of blocks.
+pub fn create_item_link(source_item: str, kind: LinkKind, target_item: Option<str>, target_ref: Option<str>) -> ItemLink
+    needs { Storage, std.sys.Clock } fails { Error } {
+    let at = std.time.wall_ns() / 1000000
+    storage_mutate { mut snapshot => try create_item_link_snapshot(mut snapshot, source_item, kind, target_item, target_ref, at) }?
+}
+
+pub fn delete_item_link(id: str) -> () needs { Storage, std.sys.Clock } fails { Error } {
+    storage_mutate { mut snapshot => try delete_item_link_snapshot(mut snapshot, id) }?
+}
+
+/// The open tasks, of one project or of all, that an open task blocks. Open means neither done nor
+/// archived; the blocker may be in another project.
+pub fn blocked_task_ids(project_id: Option<str>) -> Vec<str> needs { Storage } fails { Error } {
+    let snapshot = storage_snapshot()?
+    let open: Map<str, str> = Map.new<str, str>()
+    for task in snapshot.tasks {
+        if task_is_open(task) { open.insert(task.id.clone(), task.project_id.clone()) }
+    }
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    let out: Vec<str> = []
+    for link in links_from_snapshot(snapshot, Option.None) {
+        if link.kind != .Blocks || !open.contains_str(link.source_item) { continue }
+        let .Some(target) = link.target_item else { continue }
+        let .Some(home) = open.lookup_str(target) else { continue }
+        if seen.contains_str(target) || (project_id is .Some(wanted) && wanted != home) { continue }
+        seen.insert(target.clone(), true)
+        out.push(target.clone())
+    }
+    out
 }

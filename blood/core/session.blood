@@ -16,7 +16,7 @@ pub fn open_session(location: str) -> Session needs { std.sys.Fs, std.sys.Clock,
 /// Runs one method and returns its envelope: `{"ok":…}` or `{"error":{…}}`.
 pub fn Session.call(session: Session, method: str, arguments: str) -> str
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let args = match parse_call_args(arguments) {
+    let args = match parse_call(method, arguments) {
         .Ok(value) => value,
         .Err(e) => return error_json(e),
     }

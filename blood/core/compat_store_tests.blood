@@ -709,7 +709,7 @@ test "failed merge rolls back completely with zero partial writes and unchanged 
 test "opaque collections are validated on store import and preserved losslessly by transfer converter" {
     for in_file in ADAPTERS { provide { Storage.Memory, Adapter(in_file), std.sys.Clock.Fixed, TestHost } {
         let key = "0123456789abcdef0123456789abcdef"
-        let doc = q("{'format':'openboard','version':15,'exported_at':10,'projects':[{'id':'p1','name':'Alpha','key':'ALP','sort_order':0,'created_at':10}],'lanes':[{'id':'l1','project_id':'p1','name':'To Do','status':'todo','sort_order':0}],'cycles':[{'id':'cy1','project_id':'p1','name':'Sprint 1','start_date':'2026-01-01','end_date':'2026-01-14','sort_order':0}],'tasks':[{'id':'t1','project_id':'p1','lane_id':'l1','number':1,'title':'Ship','status':'todo','priority':'none','sort_order':0,'created_at':10,'cycle_id':'cy1'}],'pins':[{'id':'pin1','project_id':'p1','kind':'task','item_id':'t1','sort_order':0}],'history':[{'id':'h1','task_id':'t1','at':10,'field':'created','old_value':'','new_value':'To Do','seq':4,'device':'dev-local'}],'links':[{'id':'lnk1','source_item':'t1','kind':'evidence','target_ref':'https://example.com'}],'outside_links':[{'id':'out1','task_id':'t1','connector':'github','outside_id':'42'}],'attachments':[{'id':'att1','task_id':'t1','filename':'spec.pdf','storage_key':'${key}.pdf','mime_type':'application/pdf','size_bytes':12,'created_at':10,'data':'strip-me'}]}")
+        let doc = q("{'format':'openboard','version':15,'exported_at':10,'projects':[{'id':'p1','name':'Alpha','key':'ALP','sort_order':0,'created_at':10}],'lanes':[{'id':'l1','project_id':'p1','name':'To Do','status':'todo','sort_order':0}],'cycles':[{'id':'cy1','project_id':'p1','name':'Sprint 1','start_date':'2026-01-01','end_date':'2026-01-14','sort_order':0}],'tasks':[{'id':'t1','project_id':'p1','lane_id':'l1','number':1,'title':'Ship','status':'todo','priority':'none','sort_order':0,'created_at':10,'cycle_id':'cy1'}],'pins':[{'id':'pin1','project_id':'p1','kind':'task','item_id':'t1','sort_order':0}],'history':[{'id':'h1','task_id':'t1','at':10,'field':'created','old_value':'','new_value':'To Do','seq':4,'device':'dev-local'}],'links':[{'id':'lnk1','source_item':'t1','kind':'evidence','target_ref':'https://example.com','created_at':10,'note':'kept'}],'outside_links':[{'id':'out1','task_id':'t1','connector':'github','outside_id':'42'}],'attachments':[{'id':'att1','task_id':'t1','filename':'spec.pdf','storage_key':'${key}.pdf','mime_type':'application/pdf','size_bytes':12,'created_at':10,'data':'strip-me'}]}")
 
         // Store import validates opaque collections (cycles, attachments, unique object keys) and loads domain state.
         let summary = import_json_at(doc, .Replace, 10)?
@@ -718,17 +718,17 @@ test "opaque collections are validated on store import and preserved losslessly 
             assert t.cycle_id == Option.Some("cy1")
         } else { assert false }
 
-        // The store exports the history it imported, and empty arrays for unmodeled collections.
+        // The store exports the history and links it imported, and empty arrays for unmodeled collections.
         let store_exported = export_json_at(20)?
         let store_dom = std.json.Value.parse(store_exported)?
         assert store_dom.get("cycles")?.len() == 0
         assert store_dom.get("pins")?.len() == 0
         assert store_dom.get("history")?.encode() == q("[{'task_id':'t1','at':10,'field':'created','old_value':'','new_value':'To Do','actor':'','outcome':''}]")
-        assert store_dom.get("links")?.len() == 0
+        assert store_dom.get("links")?.encode() == q("[{'id':'lnk1','source_item':'t1','kind':'evidence','target_item':null,'target_ref':'https://example.com','created_at':10}]")
         assert store_dom.get("outside_links")?.len() == 0
         assert store_dom.get("attachments")?.len() == 0
 
-        // Lossless transfer converter preserves all six opaque collections while stripping forbidden local fields.
+        // Lossless transfer converter preserves all opaque collections while stripping forbidden local fields.
         let transfer = import_openboard_at(doc, 10)?
         let lossless = export_openboard(transfer, 20)
         let dom = std.json.Value.parse(lossless)?
@@ -737,7 +737,7 @@ test "opaque collections are validated on store import and preserved losslessly 
         assert dom.get("history")?.len() == 1
         assert dom.get("history")?.at(0)?.get_view("seq") is .None
         assert dom.get("history")?.at(0)?.get_view("device") is .None
-        assert dom.get("links")?.len() == 1
+        assert dom.get("links")?.len() == 1 && json_text(dom.get("links")?.at(0)?, "note") == "kept"
         assert dom.get("outside_links")?.len() == 1
         assert dom.get("attachments")?.len() == 1
         assert dom.get("attachments")?.at(0)?.get_view("data") is .None

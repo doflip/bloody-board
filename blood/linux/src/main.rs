@@ -6,6 +6,8 @@ mod draft;
 mod history;
 mod history_tab;
 mod icons;
+mod links;
+mod links_tab;
 mod live;
 mod notice;
 mod panel;

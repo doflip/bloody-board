@@ -71,7 +71,8 @@ impl HistoryList {
 
     fn show_nothing(&self, title: &str, hint: &str) {
         widgets::clear(&self.nothing);
-        self.nothing.append(&nothing(title, hint));
+        self.nothing
+            .append(&widgets::nothing(Icon::Clock, title, hint));
         self.nothing.set_visible(true);
         self.list.set_visible(false);
         self.older.set_visible(false);
@@ -96,19 +97,6 @@ pub fn date_and_time(at: i64) -> String {
         .and_then(|at| at.format("%b %-d, %Y at %H:%M"))
         .map(|text| text.to_string())
         .unwrap_or_default()
-}
-
-fn nothing(title: &str, hint: &str) -> gtk::Box {
-    let empty = vbox(8);
-    empty.add_css_class("bb-history-empty");
-    empty.append(&icons::icon(Icon::Clock));
-    for (text, class) in [(title, "bb-change-field"), (hint, "bb-change-source")] {
-        let line = wrapped(text, class);
-        line.set_xalign(0.5);
-        line.set_justify(gtk::Justification::Center);
-        empty.append(&line);
-    }
-    empty
 }
 
 impl App {
