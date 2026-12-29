@@ -8,25 +8,43 @@ use gtk::{accessible, gdk, glib};
 use gtk4 as gtk;
 
 use crate::bridge::{Label, Lane, Module, Priority, Project, Task, TaskKind};
+use crate::history::{self, Now};
+use crate::history_tab::{HistoryList, date_and_time};
 use crate::icons::{self, Icon};
 use crate::state::{
-    BoardState, apply_task_edits, display_task_id, label_chips, module_chip, save_task_changes,
+    BoardState, Draft, Settled, apply_task_edits, display_task_id, label_chips, module_chip,
+    save_task_changes,
 };
 use crate::ui::App;
 use crate::widgets::{self, hbox, label, spacer, vbox};
 
 pub struct Panel {
     pub root: gtk::Box,
-    /// What the widgets were built from. They are built again only when it changes, so that text
-    /// that is not saved yet outlives everything else that happens in the window.
-    shown: RefCell<Option<Content>>,
-    save: RefCell<Option<gtk::Button>>,
+    parts: RefCell<Option<Rc<Parts>>>,
+    /// What the next look at the core does to text that is not saved.
+    settled: RefCell<Settled>,
+}
+
+/// The open task: what its widgets were built from, and those that are needed later. They are
+/// built again only when the content changes, and take over what was typed and the open tab.
+pub struct Parts {
+    pub content: Content,
+    /// What the fields are compared with to find the edits.
+    base: Task,
+    pub history: HistoryList,
+    pages: gtk::Stack,
+    tabs: gtk::StackSwitcher,
+    foot: gtk::Box,
+    archive: gtk::Button,
+    unsaved_note: gtk::Label,
+    save: gtk::Button,
+    editor: Editor,
 }
 
 #[derive(Clone, PartialEq)]
-struct Content {
+pub struct Content {
     project: Project,
-    task: Task,
+    pub task: Task,
     lanes: Vec<Lane>,
     labels: Vec<Label>,
     modules: Vec<Module>,
@@ -45,6 +63,15 @@ impl Content {
         content.project.sort_order = 0;
         content.task.sort_order = 0;
         Some(content)
+    }
+
+    pub fn now(&self) -> Now<'_> {
+        Now {
+            task: &self.task,
+            lanes: &self.lanes,
+            labels: &self.labels,
+            modules: &self.modules,
+        }
     }
 }
 
@@ -66,15 +93,62 @@ impl Panel {
         root.set_hexpand(false);
         Self {
             root,
-            shown: RefCell::new(None),
-            save: RefCell::new(None),
+            parts: RefCell::default(),
+            settled: RefCell::default(),
         }
     }
 
     pub fn is_open(&self) -> bool {
-        self.shown.borrow().is_some()
+        self.parts.borrow().is_some()
+    }
+
+    pub fn parts(&self) -> Option<Rc<Parts>> {
+        self.parts.borrow().clone()
+    }
+
+    pub fn settle(&self, settled: Settled) {
+        self.settled.replace(settled);
     }
 }
+
+impl Parts {
+    fn draft(&self) -> Draft {
+        let (editor, base) = (&self.editor, &self.base);
+        let lane = self.content.lanes.get(editor.lane.selected() as usize);
+        let kind = TaskKind::ALL.get(editor.kind.selected() as usize);
+        let priority = Priority::ALL.get(editor.priority.selected() as usize);
+        Draft {
+            title: all_text(&editor.title),
+            lane_id: lane.map_or(&base.lane_id, |lane| &lane.id).clone(),
+            kind: kind.copied().unwrap_or(base.kind),
+            priority: priority.copied().unwrap_or(base.priority),
+            due: editor.due.text().to_string(),
+            notes: all_text(&editor.notes),
+        }
+    }
+
+    pub fn unsaved(&self) -> Vec<&'static str> {
+        self.draft().unsaved(&self.base)
+    }
+
+    fn on_history(&self) -> bool {
+        self.pages.visible_child_name().as_deref() == Some(HISTORY)
+    }
+
+    /// Focus on the tab that is open.
+    pub fn focus_tab(&self) {
+        let mut next = self.tabs.first_child();
+        while let Some(tab) = next {
+            next = tab.next_sibling();
+            if tab.state_flags().contains(gtk::StateFlags::CHECKED) {
+                tab.grab_focus();
+            }
+        }
+    }
+}
+
+const DETAILS: &str = "details";
+const HISTORY: &str = "history";
 
 fn all_text(view: &gtk::TextView) -> String {
     let buffer = view.buffer();
@@ -133,9 +207,9 @@ fn property(icon: Icon, name: &str, value: &impl IsA<gtk::Widget>) -> gtk::Box {
 }
 
 /// The due date as text, with a calendar to pick it from.
-fn due_field(date: Option<&str>) -> (gtk::Box, gtk::Entry) {
+fn due_field(date: &str) -> (gtk::Box, gtk::Entry) {
     let entry = widgets::entry("YYYY-MM-DD", "Due date");
-    entry.set_text(date.unwrap_or_default());
+    entry.set_text(date);
     entry.add_css_class("bb-mono");
     entry.set_width_chars(10);
     entry.set_max_width_chars(10);
@@ -185,13 +259,6 @@ fn due_field(date: Option<&str>) -> (gtk::Box, gtk::Entry) {
     (field, entry)
 }
 
-fn created(task: &Task) -> String {
-    glib::DateTime::from_unix_local(task.created_at / 1000)
-        .and_then(|at| at.format("Created %b %-d, %Y at %H:%M"))
-        .map(|text| text.to_string())
-        .unwrap_or_default()
-}
-
 fn position<T: PartialEq>(options: &[T], value: &T) -> usize {
     options.iter().position(|each| each == value).unwrap_or(0)
 }
@@ -200,20 +267,58 @@ impl App {
     /// Shows the open task, or hides the panel when there is none.
     pub fn render_panel(self: &Rc<Self>) {
         let content = Content::of(&self.state.borrow());
-        if *self.panel.shown.borrow() != content {
-            self.fill_panel(content);
+        let settled = self.panel.settled.take();
+        let before = self.panel.parts();
+        if before.as_ref().map(|parts| &parts.content) != content.as_ref()
+            || settled != Settled::Nothing
+        {
+            self.panel.root.set_visible(content.is_some());
+            let parts = content.map(|content| {
+                let same = before.filter(|parts| parts.content.task.id == content.task.id);
+                self.build_panel(content, same.as_deref(), &settled)
+            });
+            self.panel.parts.replace(parts);
+            if !self.panel.is_open() {
+                widgets::clear(&self.panel.root);
+            }
         }
+        self.show_tab();
         self.update_sidebar_visibility();
     }
 
-    fn fill_panel(self: &Rc<Self>, content: Option<Content>) {
+    /// Builds the widgets for `content`. `before` are those of the same task until now.
+    fn build_panel(
+        self: &Rc<Self>,
+        content: Content,
+        before: Option<&Parts>,
+        settled: &Settled,
+    ) -> Rc<Parts> {
         let panel = &self.panel;
-        widgets::clear(&panel.root);
-        panel.save.replace(None);
-        panel.root.set_visible(content.is_some());
-        panel.shown.replace(content.clone());
-        let Some(content) = content else { return };
         let task = &content.task;
+        let (mut draft, mut base) = match before {
+            Some(parts) => parts.draft().carried_over(&parts.base, task, settled),
+            None => (Draft::of(task), task.clone()),
+        };
+        if !content.lanes.iter().any(|lane| lane.id == draft.lane_id) {
+            // The chosen lane was deleted.
+            draft.lane_id.clone_from(&task.lane_id);
+            base.lane_id.clone_from(&task.lane_id);
+        }
+        let on_history = before.is_some_and(Parts::on_history);
+        widgets::clear(&panel.root);
+
+        let pages = gtk::Stack::new();
+        let tabs = gtk::StackSwitcher::builder().stack(&pages).build();
+        tabs.add_css_class("bb-tabs");
+        tabs.set_hexpand(true);
+        tabs.update_property(&[accessible::Property::Label("Task")]);
+        let tab_row = hbox(8);
+        tab_row.append(&tabs);
+        let close = widgets::icon_button(Icon::Close, "Close the panel");
+        let app = Rc::clone(self);
+        close.connect_clicked(move |_| app.close_task());
+        tab_row.append(&close);
+        panel.root.append(&tab_row);
 
         let top = hbox(8);
         top.add_css_class("bb-panel-top");
@@ -229,30 +334,25 @@ impl App {
         );
         id.set_ellipsize(gtk::pango::EllipsizeMode::None);
         id.set_selectable(true);
-        id.set_focusable(false);
+        id.set_can_focus(false);
         top.append(&id);
-        top.append(&spacer());
-        let close = widgets::icon_button(Icon::Close, "Close the panel");
-        let app = Rc::clone(self);
-        close.connect_clicked(move |_| app.close_task());
-        top.append(&close);
         panel.root.append(&top);
 
-        let title = text_view(&task.title, "Title");
+        let title = text_view(&draft.title, "Title");
         title.add_css_class("bb-title");
         panel.root.append(&growing(&title));
 
         let rows = vbox(0);
         rows.add_css_class("bb-properties");
         let lane_names: Vec<&str> = content.lanes.iter().map(|l| l.name.as_str()).collect();
-        let lane_at = content.lanes.iter().position(|l| l.id == task.lane_id);
+        let lane_at = content.lanes.iter().position(|l| l.id == draft.lane_id);
         let lane = widgets::select(&lane_names, lane_at.unwrap_or(0), "Status");
         rows.append(&property(Icon::Half, "Status", &lane));
         let kinds = TaskKind::ALL.map(TaskKind::label);
-        let kind = widgets::select(&kinds, position(&TaskKind::ALL, &task.kind), "Type");
+        let kind = widgets::select(&kinds, position(&TaskKind::ALL, &draft.kind), "Type");
         rows.append(&property(Icon::Grid, "Type", &kind));
         let priorities = Priority::ALL.map(Priority::label);
-        let priority_at = position(&Priority::ALL, &task.priority);
+        let priority_at = position(&Priority::ALL, &draft.priority);
         let priority = widgets::select(&priorities, priority_at, "Priority");
         rows.append(&property(Icon::Alert, "Priority", &priority));
         // Labels and module can't be changed here yet, so a task without them has no empty row.
@@ -260,14 +360,14 @@ impl App {
         if !labels.is_empty() {
             rows.append(&property(Icon::Tag, "Labels", &read_only(&labels)));
         }
-        let (due_box, due) = due_field(task.due_date.as_deref());
+        let (due_box, due) = due_field(&draft.due);
         rows.append(&property(Icon::Calendar, "Due date", &due_box));
         if let Some(module) = module_chip(task, &content.modules) {
             rows.append(&property(Icon::Cube, "Module", &read_only(&[module])));
         }
 
         rows.append(&label("Notes", "bb-notes-heading"));
-        let notes = text_view(&task.notes, "Notes");
+        let notes = text_view(&draft.notes, "Notes");
         let notes_scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .min_content_height(120)
@@ -276,13 +376,23 @@ impl App {
             .build();
         notes_scroll.add_css_class("bb-notes");
         rows.append(&notes_scroll);
-        rows.append(&label(&created(task), "bb-created"));
+        let created = format!("Created {}", date_and_time(task.created_at));
+        rows.append(&label(&created, "bb-created"));
         let body = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .vexpand(true)
             .child(&rows)
             .build();
-        panel.root.append(&body);
+        let history = HistoryList::new();
+        pages.add_titled(&body, Some(DETAILS), "Details");
+        pages.add_titled(&history.root, Some(HISTORY), "History");
+        pages.set_visible_child_name(if on_history { HISTORY } else { DETAILS });
+        panel.root.append(&pages);
+        let mut tab = tabs.first_child();
+        while let Some(each) = tab {
+            each.set_hexpand(true);
+            tab = each.next_sibling();
+        }
 
         let foot = hbox(8);
         foot.add_css_class("bb-panel-foot");
@@ -291,26 +401,32 @@ impl App {
         let app = Rc::clone(self);
         let task_id = task.id.clone();
         archive.connect_clicked(move |_| app.archive_task(&task_id));
+        let unsaved_note = widgets::paragraph("", "bb-unsaved");
+        unsaved_note.set_max_width_chars(1);
+        unsaved_note.set_hexpand(true);
         let save = widgets::text_button("Save", "bb-primary");
         foot.append(&archive);
-        foot.append(&spacer());
+        foot.append(&unsaved_note);
         foot.append(&save);
         panel.root.append(&foot);
-        panel.save.replace(Some(save.clone()));
 
         // Return saves from the fields of one line.
         let keys = gtk::EventControllerKey::new();
-        let save_button = save.clone();
+        let app = Rc::clone(self);
         keys.connect_key_pressed(move |_, key, _, _| {
             if matches!(key, gdk::Key::Return | gdk::Key::KP_Enter) {
-                save_button.emit_clicked();
+                app.save_task();
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
         });
         title.add_controller(keys);
-        let save_button = save.clone();
-        due.connect_activate(move |_| save_button.emit_clicked());
+        let app = Rc::clone(self);
+        due.connect_activate(move |_| app.save_task());
+        let app = Rc::clone(self);
+        save.connect_clicked(move |_| app.save_task());
+        let app = Rc::clone(self);
+        pages.connect_visible_child_notify(move |_| app.show_tab());
 
         let editor = Editor {
             title,
@@ -320,41 +436,79 @@ impl App {
             due,
             notes,
         };
-        let app = Rc::clone(self);
-        save.connect_clicked(move |_| app.save_task(&content, &editor));
+        let parts = Parts {
+            content,
+            base,
+            history,
+            pages,
+            tabs,
+            foot,
+            archive,
+            unsaved_note,
+            save,
+            editor,
+        };
+        self.connect_history(&parts);
+        Rc::new(parts)
     }
 
-    fn save_task(self: &Rc<Self>, content: &Content, editor: &Editor) {
-        let Some(bridge) = self.bridge_or_error() else {
+    /// Brings the parts around the two pages in line with the one that is open.
+    fn show_tab(self: &Rc<Self>) {
+        let Some(parts) = self.panel.parts() else {
             return;
         };
-        let base = &content.task;
-        // A title is one line, also when several were pasted.
-        let title = all_text(&editor.title).replace(['\n', '\r'], " ");
-        let priority = Priority::ALL
-            .get(editor.priority.selected() as usize)
-            .copied()
-            .unwrap_or(Priority::NoPriority);
-        let kind = TaskKind::ALL
-            .get(editor.kind.selected() as usize)
-            .copied()
-            .unwrap_or(TaskKind::Task);
-        let lane_id = content
-            .lanes
-            .get(editor.lane.selected() as usize)
-            .map_or(&base.lane_id, |lane| &lane.id);
-        let index = self.state.borrow().task_count_in_lane(lane_id) as u32;
-        let notes = all_text(&editor.notes);
-        let edited = apply_task_edits(base, &title, &notes, priority, kind, &editor.due.text());
+        let on_history = parts.on_history();
+        // The title belongs to both pages, but it is edited in Details.
+        let title = &parts.editor.title;
+        title.set_editable(!on_history);
+        title.set_can_focus(!on_history);
+        title.set_can_target(!on_history);
+        let unsaved = parts.unsaved();
+        parts.archive.set_visible(!on_history);
+        parts.foot.set_visible(!on_history || !unsaved.is_empty());
+        let names: Vec<String> = unsaved
+            .iter()
+            .map(|name| history::field_name(name))
+            .collect();
+        parts.unsaved_note.set_text(&if on_history {
+            format!("Not saved yet: {}", names.join(", "))
+        } else {
+            String::new()
+        });
+        if on_history {
+            self.update_history(&parts);
+        }
+    }
 
-        match save_task_changes(bridge, base, &edited, lane_id, index) {
+    fn save_task(self: &Rc<Self>) {
+        let (Some(bridge), Some(parts)) = (self.bridge_or_error(), self.panel.parts()) else {
+            return;
+        };
+        let (base, draft) = (&parts.base, parts.draft());
+        // A title is one line, also when several were pasted.
+        let title = draft.title.replace(['\n', '\r'], " ");
+        let index = self.state.borrow().task_count_in_lane(&draft.lane_id) as u32;
+        let edited = apply_task_edits(
+            base,
+            &title,
+            &draft.notes,
+            draft.priority,
+            draft.kind,
+            &draft.due,
+        );
+
+        match save_task_changes(bridge, base, &edited, &draft.lane_id, index) {
             Ok(_) => {
                 self.clear_error();
                 // Show the values as they were stored, even if nothing changed.
-                self.panel.shown.replace(None);
+                self.panel.settle(Settled::Everything);
                 self.refresh_from_core();
-                if let Some(save) = self.panel.save.borrow().as_ref() {
-                    save.grab_focus();
+                match self.panel.parts() {
+                    Some(parts) if parts.on_history() => parts.focus_tab(),
+                    Some(parts) => {
+                        parts.save.grab_focus();
+                    }
+                    None => (),
                 }
             }
             // The panel stays as it is, so that invalid input can be corrected.

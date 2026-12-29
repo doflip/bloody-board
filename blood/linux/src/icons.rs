@@ -19,6 +19,7 @@ pub enum Icon {
     Alert,
     Back,
     Calendar,
+    Clock,
     Close,
     Compose,
     Cube,
@@ -29,6 +30,7 @@ pub enum Icon {
     Layers,
     Next,
     Plus,
+    Restore,
     Tag,
 }
 
@@ -42,6 +44,7 @@ impl Icon {
                  Q2.4 13.6 2.4 12.6L2.4 4.4Q2.4 3.4 3.4 3.4Z M2.4 6.8L13.6 6.8 M5.4 1.8L5.4 4.8 \
                  M10.6 1.8L10.6 4.8"
             }
+            Icon::Clock => "M8 2A6 6 0 1 1 8 14A6 6 0 1 1 8 2Z M8 4.6L8 8L10.4 9.6",
             Icon::Close => "M3.6 3.6L12.4 12.4 M12.4 3.6L3.6 12.4",
             Icon::Compose => {
                 "M8.6 2.8L3.6 2.8Q2.6 2.8 2.6 3.8L2.6 12.4Q2.6 13.4 3.6 13.4L12.2 13.4\
@@ -65,6 +68,7 @@ impl Icon {
             Icon::Layers => "M8 2L14 5.2L8 8.4L2 5.2Z M2 8.2L8 11.4L14 8.2 M2 11L8 14.2L14 11",
             Icon::Next => "M6.2 3.8L10.2 8L6.2 12.2",
             Icon::Plus => "M8 2.6L8 13.4 M2.6 8L13.4 8",
+            Icon::Restore => "M2.8 2.8L2.8 6.4L6.4 6.4 M3 6.2A5.4 5.4 0 1 1 2.8 9.8",
             Icon::Tag => {
                 "M2.2 3.2Q2.2 2.2 3.2 2.2L7.6 2.2L13.6 8.2Q14.2 8.8 13.6 9.4L9.4 13.6\
                  Q8.8 14.2 8.2 13.6L2.2 7.6Z M5.3 4.5A0.8 0.8 0 1 1 5.3 6.1A0.8 0.8 0 1 1 5.3 4.5Z"
@@ -304,6 +308,7 @@ mod tests {
             Icon::Alert,
             Icon::Back,
             Icon::Calendar,
+            Icon::Clock,
             Icon::Close,
             Icon::Compose,
             Icon::Cube,
@@ -314,6 +319,7 @@ mod tests {
             Icon::Layers,
             Icon::Next,
             Icon::Plus,
+            Icon::Restore,
             Icon::Tag,
         ];
         for icon in icons {

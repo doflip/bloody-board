@@ -268,6 +268,99 @@ pub fn apply_task_edits(
     edited
 }
 
+/// What the panel's fields hold, saved or not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Draft {
+    pub title: String,
+    pub lane_id: String,
+    pub kind: TaskKind,
+    pub priority: Priority,
+    pub due: String,
+    pub notes: String,
+}
+
+/// The fields for which the stored value counts now, whatever was typed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Settled {
+    #[default]
+    Nothing,
+    /// One field, by its name in the history.
+    Field(String),
+    Everything,
+}
+
+impl Draft {
+    pub fn of(task: &Task) -> Self {
+        Self {
+            title: task.title.clone(),
+            lane_id: task.lane_id.clone(),
+            kind: task.kind,
+            priority: task.priority,
+            due: task.due_date.clone().unwrap_or_default(),
+            notes: task.notes.clone(),
+        }
+    }
+
+    /// The fields that differ from `base`, by their names in the history.
+    pub fn unsaved(&self, base: &Task) -> Vec<&'static str> {
+        let base = Self::of(base);
+        let fields = [
+            ("title", self.title != base.title),
+            ("status", self.lane_id != base.lane_id),
+            ("type", self.kind != base.kind),
+            ("priority", self.priority != base.priority),
+            ("due date", self.due != base.due),
+            ("notes", self.notes != base.notes),
+        ];
+        let changed = fields.into_iter().filter(|(_, changed)| *changed);
+        changed.map(|(name, _)| name).collect()
+    }
+
+    /// Carries unsaved edits over to `now`, the task as it is stored after another change. Returns
+    /// the fields' new content and what it is to be compared with when it is saved: an edited field
+    /// keeps the value it was edited from, every other field gets the stored one.
+    pub fn carried_over(&self, base: &Task, now: &Task, settled: &Settled) -> (Self, Task) {
+        let (mut draft, mut new_base) = (Self::of(now), now.clone());
+        for field in self.unsaved(base) {
+            let asked_for = match settled {
+                Settled::Nothing => false,
+                Settled::Field(name) => name == field,
+                Settled::Everything => true,
+            };
+            if asked_for {
+                continue;
+            }
+            match field {
+                "title" => {
+                    draft.title.clone_from(&self.title);
+                    new_base.title.clone_from(&base.title);
+                }
+                "status" => {
+                    draft.lane_id.clone_from(&self.lane_id);
+                    new_base.lane_id.clone_from(&base.lane_id);
+                }
+                "type" => {
+                    draft.kind = self.kind;
+                    new_base.kind = base.kind;
+                }
+                "priority" => {
+                    draft.priority = self.priority;
+                    new_base.priority = base.priority;
+                }
+                "due date" => {
+                    draft.due.clone_from(&self.due);
+                    new_base.due_date.clone_from(&base.due_date);
+                }
+                _ => {
+                    draft.notes.clone_from(&self.notes);
+                    new_base.notes.clone_from(&base.notes);
+                }
+            }
+        }
+        (draft, new_base)
+    }
+}
+
 /// Applies editable field changes first via `update_task_from`, then moves the task if the chosen
 /// lane differs from `base.lane_id`. Validation errors in `update_task_from` abort before moving.
 pub fn save_task_changes(
@@ -411,6 +504,58 @@ mod tests {
         state.refresh_from(&bridge).expect("refresh after archive");
         assert!(state.selected_task_id.is_none());
         assert_eq!(state.task_count_in_lane(&done_lane_id), 0);
+    }
+
+    #[test]
+    fn a_restore_leaves_other_unsaved_edits_alone() {
+        let bridge = Bridge::open("").expect("open in-memory core");
+        let project = bridge.create_project("Drafts", None).unwrap();
+        let lanes = bridge.lanes(&project.id).unwrap();
+        let first = bridge.create_task(&lanes[1].id, "First", false).unwrap();
+        let edited = apply_task_edits(&first, "Second", "", Priority::High, TaskKind::Bug, "");
+        let base = save_task_changes(&bridge, &first, &edited, &lanes[2].id, 0).unwrap();
+
+        let mut draft = Draft::of(&base);
+        assert!(draft.unsaved(&base).is_empty());
+        draft.notes = " typed ".to_string();
+        draft.due = "soo".to_string();
+        draft.priority = Priority::Low;
+        assert_eq!(draft.unsaved(&base), ["priority", "due date", "notes"]);
+
+        // The lane goes back; then the priority, which has an unsaved edit of its own.
+        bridge.move_task(&base.id, &lanes[1].id, 0).unwrap();
+        let now = bridge.tasks(&project.id).unwrap().remove(0);
+        let status = Settled::Field("status".to_string());
+        let (draft, base) = draft.carried_over(&base, &now, &status);
+        assert_eq!(draft.lane_id, lanes[1].id);
+        assert_eq!(draft.unsaved(&base), ["priority", "due date", "notes"]);
+        let priority = Settled::Field("priority".to_string());
+        let (mut draft, base) = draft.carried_over(&base, &now, &priority);
+        assert_eq!(draft.priority, Priority::High);
+        assert_eq!(draft.unsaved(&base), ["due date", "notes"]);
+        assert_eq!((draft.due.as_str(), draft.notes.as_str()), ("soo", " typed "));
+
+        // Meanwhile another program sets a value that was not edited here. Saving keeps it.
+        let other = apply_task_edits(&now, "Third", "", now.priority, now.kind, "");
+        bridge.update_task_from(&now, &other).unwrap();
+        draft.due = "2026-12-31".to_string();
+        let edited = apply_task_edits(
+            &base,
+            &draft.title,
+            &draft.notes,
+            draft.priority,
+            draft.kind,
+            &draft.due,
+        );
+        let saved = save_task_changes(&bridge, &base, &edited, &draft.lane_id, 0).unwrap();
+        assert_eq!(saved.title, "Third");
+        assert_eq!(saved.lane_id, lanes[1].id);
+        assert_eq!(saved.priority, Priority::High);
+        assert_eq!(saved.due_date.as_deref(), Some("2026-12-31"));
+        assert!(saved.notes.contains("typed"));
+
+        let everything = draft.carried_over(&base, &saved, &Settled::Everything);
+        assert_eq!(everything, (Draft::of(&saved), saved));
     }
 
     #[test]

@@ -208,9 +208,8 @@ pub struct Module {
 
 /// One history entry of a task, project, lane, label or module.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub struct Change {
-    /// The argument of `restore_change`.
+    /// The argument of `restore_change` and `undo_change`.
     pub change: String,
     pub item: String,
     pub item_id: String,
@@ -221,9 +220,13 @@ pub struct Change {
     /// Empty for the person using this app.
     pub actor: String,
     pub outcome: String,
+    #[allow(dead_code)] // No screen shows it.
     pub reason: String,
     /// Whether `restore_change` would succeed now.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub restorable: bool,
+    /// Whether `undo_change` would succeed now.
+    pub undoable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -515,7 +518,6 @@ impl Bridge {
     }
 
     /// Newest first.
-    #[cfg_attr(not(test), allow(dead_code))] // The redesigned UI shows history.
     pub fn task_history(&self, task_id: &str) -> Result<Vec<Change>, BridgeError> {
         #[derive(Serialize)]
         struct Args<'a> {
@@ -534,8 +536,17 @@ impl Bridge {
         self.call_typed("project_history", Some(&Args { project_id }))
     }
 
+    /// Makes the value that `change` replaced the value again, as a new edit.
+    pub fn undo_change(&self, change: &str) -> Result<(), BridgeError> {
+        #[derive(Serialize)]
+        struct Args<'a> {
+            change: &'a str,
+        }
+        self.call_typed("undo_change", Some(&Args { change }))
+    }
+
     /// Makes the value that `change` set the value again, as a new edit.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))] // The panel goes back with `undo_change`.
     pub fn restore_change(&self, change: &str) -> Result<(), BridgeError> {
         #[derive(Serialize)]
         struct Args<'a> {

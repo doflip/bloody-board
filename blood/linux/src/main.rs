@@ -1,6 +1,8 @@
 mod assets;
 mod board;
 mod bridge;
+mod history;
+mod history_tab;
 mod icons;
 mod panel;
 mod sidebar;

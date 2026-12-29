@@ -236,11 +236,20 @@ button.bb-card:focus-visible { outline-offset: -2px; }
 
 /* The task panel. Its parts leave 6 px at the sides for focus rings. */
 .bb-panel { min-width: 372px; padding: 12px 10px; }
-.bb-panel-top { min-height: 28px; padding: 0 2px 0 8px; }
+.bb-tabs > button {
+  min-height: 25px; margin-left: 6px; border-bottom: 1px solid @edge; padding-bottom: 2px;
+  font-family: "IBM Plex Mono", monospace; font-size: 9pt; text-transform: uppercase; color: @dim;
+}
+.bb-tabs > button:hover { color: @ink; background-color: @raised; }
+.bb-tabs > button:checked { border-bottom: 3px solid @accent; padding-bottom: 0; color: @ink; }
+.bb-tabs > button:focus-visible { outline-offset: 0; }
+.bb-panel-top { min-height: 28px; margin-top: 6px; padding: 0 2px 0 8px; }
 .bb-crumb { font-size: 9pt; font-weight: 600; }
 .bb-title-field { margin: 6px 4px 4px; border: 1px solid transparent; border-radius: 2px; }
 .bb-title-field:hover, .bb-title-field:focus-within { background-color: @field; border-color: @field_edge; }
-.bb-title { padding: 3px 1px; font-size: 12.75pt; font-weight: 700; }
+/* Letters reach a little above what GTK takes for their box, and it would leave those pixels behind
+   when the title changes. The shadow, which can't be seen, makes the box larger. */
+.bb-title { padding: 3px 1px; font-size: 12.75pt; font-weight: 700; text-shadow: 0 -2px alpha(@ground, 0.01); }
 .bb-properties { padding: 2px 6px 4px; }
 .bb-property { min-height: 49px; border-bottom: 1px solid @rule; }
 .bb-property entry { min-width: 110px; }
@@ -249,3 +258,13 @@ button.bb-card:focus-visible { outline-offset: -2px; }
 .bb-notes textview { padding: 6px 5px; }
 .bb-created { margin-top: 10px; font-size: 8.625pt; color: @dim; }
 .bb-panel-foot { padding: 8px 6px 0; }
+.bb-unsaved { font-size: 9pt; color: @dim; }
+
+/* History */
+.bb-history { padding: 0 6px 6px; }
+.bb-change { padding: 6px 4px 6px 0; }
+.bb-change-field { font-size: 9.75pt; font-weight: 600; }
+.bb-change-values { font-size: 9.75pt; }
+.bb-change-source { font-size: 9pt; color: @dim; }
+.bb-change-time { font-family: "IBM Plex Mono", monospace; font-size: 8.625pt; color: @dim; }
+.bb-history-empty { padding: 48px 12px; }
