@@ -1,10 +1,14 @@
-use crate::bridge::{Bridge, BridgeError, Lane, Priority, Project, Task, TaskKind, TaskStatus};
+use crate::bridge::{
+    Bridge, BridgeError, Label, Lane, Module, Priority, Project, Task, TaskKind, TaskStatus,
+};
 
 #[derive(Debug, Default)]
 pub struct BoardState {
     pub projects: Vec<Project>,
     pub selected_project_id: Option<String>,
     pub lanes: Vec<Lane>,
+    pub labels: Vec<Label>,
+    pub modules: Vec<Module>,
     pub tasks: Vec<Task>,
     pub selected_task_id: Option<String>,
     pub data_version: u64,
@@ -21,9 +25,14 @@ impl BoardState {
             _ => projects.first().map(|p| p.id.clone()),
         };
 
-        let (lanes, tasks) = match &selected_project_id {
-            Some(project_id) => (bridge.lanes(project_id)?, bridge.tasks(project_id)?),
-            None => (Vec::new(), Vec::new()),
+        let (lanes, labels, modules, tasks) = match &selected_project_id {
+            Some(id) => (
+                bridge.lanes(id)?,
+                bridge.labels(id)?,
+                bridge.modules(id)?,
+                bridge.tasks(id)?,
+            ),
+            None => Default::default(),
         };
 
         let selected_task_id = self
@@ -35,6 +44,8 @@ impl BoardState {
         self.projects = projects;
         self.selected_project_id = selected_project_id;
         self.lanes = lanes;
+        self.labels = labels;
+        self.modules = modules;
         self.tasks = tasks;
         self.selected_task_id = selected_task_id;
         self.data_version = data_version;
@@ -44,6 +55,11 @@ impl BoardState {
     pub fn active_project(&self) -> Option<&Project> {
         let id = self.selected_project_id.as_deref()?;
         self.projects.iter().find(|p| p.id == id)
+    }
+
+    pub fn active_project_index(&self) -> Option<usize> {
+        let id = self.selected_project_id.as_deref()?;
+        self.projects.iter().position(|p| p.id == id)
     }
 
     pub fn selected_task(&self) -> Option<&Task> {
@@ -102,69 +118,137 @@ pub fn normalize_optional_due_date(input: &str) -> Option<String> {
     }
 }
 
+/// A property shown on a card.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BadgeChip {
-    pub label: String,
-    pub css_class: &'static str,
+pub enum Chip {
+    Priority(Priority),
+    Label { name: String, color: String },
+    Module(String),
+    Due { date: String, state: DueState },
 }
 
-pub fn lane_status_css_class(status: TaskStatus) -> &'static str {
-    match status {
-        TaskStatus::Backlog => "bb-status-backlog",
-        TaskStatus::Todo => "bb-status-todo",
-        TaskStatus::Doing => "bb-status-doing",
-        TaskStatus::Done => "bb-status-done",
-    }
-}
-
-pub fn priority_badge_css_class(priority: Priority) -> &'static str {
-    match priority {
-        Priority::Urgent => "bb-badge-urgent",
-        Priority::High => "bb-badge-high",
-        Priority::Medium | Priority::Low | Priority::NoPriority => "bb-badge-neutral",
-    }
-}
-
-pub fn kind_badge_css_class(kind: TaskKind) -> &'static str {
-    match kind {
-        TaskKind::Bug => "bb-badge-bug",
-        TaskKind::Feature | TaskKind::Improvement | TaskKind::Task => "bb-badge-neutral",
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DueState {
+    Later,
+    Today,
+    Overdue,
 }
 
 pub fn is_task_done(task: &Task) -> bool {
     task.status == TaskStatus::Done || task.completed_at.is_some()
 }
 
-pub fn task_badge_chips(task: &Task) -> Vec<BadgeChip> {
+/// The labels of a task, in the project's order.
+pub fn label_chips(task: &Task, labels: &[Label]) -> Vec<Chip> {
+    let used = labels
+        .iter()
+        .filter(|label| task.label_ids.contains(&label.id));
+    used.map(|label| Chip::Label {
+        name: label.name.clone(),
+        color: label.color.clone(),
+    })
+    .collect()
+}
+
+pub fn module_chip(task: &Task, modules: &[Module]) -> Option<Chip> {
+    let id = task.module_id.as_deref()?;
+    let module = modules.iter().find(|module| module.id == id)?;
+    Some(Chip::Module(module.name.clone()))
+}
+
+/// The chips of a card. `today` is `YYYY-MM-DD`; the task's type is an icon of its own.
+pub fn card_chips(task: &Task, labels: &[Label], modules: &[Module], today: &str) -> Vec<Chip> {
     let mut chips = Vec::new();
     if !task.priority.is_default() {
-        chips.push(BadgeChip {
-            label: task.priority.label().to_string(),
-            css_class: priority_badge_css_class(task.priority),
-        });
+        chips.push(Chip::Priority(task.priority));
     }
-    if !task.kind.is_default() {
-        chips.push(BadgeChip {
-            label: task.kind.label().to_string(),
-            css_class: kind_badge_css_class(task.kind),
-        });
-    }
-    if let Some(due) = task.due_date.as_deref().filter(|d| !d.is_empty()) {
-        chips.push(BadgeChip {
-            label: format!("Due {due}"),
-            css_class: "bb-badge-due",
+    chips.extend(label_chips(task, labels));
+    chips.extend(module_chip(task, modules));
+    if let Some(date) = task.due_date.as_deref().filter(|date| !date.is_empty()) {
+        let state = if date == today {
+            DueState::Today
+        } else if date < today && !is_task_done(task) {
+            DueState::Overdue
+        } else {
+            DueState::Later
+        };
+        chips.push(Chip::Due {
+            date: date.to_string(),
+            state,
         });
     }
     chips
 }
 
-#[allow(dead_code)]
-pub fn task_badges(task: &Task) -> Vec<String> {
-    task_badge_chips(task)
-        .into_iter()
-        .map(|chip| chip.label)
-        .collect()
+/// `2026-11-17` as `Nov 17`.
+pub fn short_date(date: &str) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mut parts = date.split('-').skip(1).map(str::parse::<usize>);
+    match (parts.next(), parts.next()) {
+        (Some(Ok(month @ 1..=12)), Some(Ok(day))) => format!("{} {day}", MONTHS[month - 1]),
+        _ => date.to_string(),
+    }
+}
+
+/// What a chip says to a screen reader and in its tooltip, where colour and icon don't.
+pub fn chip_description(chip: &Chip) -> String {
+    match chip {
+        Chip::Priority(priority) => format!("Priority: {}", priority.label()),
+        Chip::Label { name, .. } => format!("Label: {name}"),
+        Chip::Module(name) => format!("Module: {name}"),
+        Chip::Due { date, state } => match state {
+            DueState::Later => format!("Due {date}"),
+            DueState::Today => format!("Due today, {date}"),
+            DueState::Overdue => format!("Overdue since {date}"),
+        },
+    }
+}
+
+/// A card's accessible name.
+pub fn card_name(project_key: &str, task: &Task, chips: &[Chip]) -> String {
+    let id = display_task_id(project_key, task.number);
+    let mut name = format!("{id}, {}: {}", task.kind.label(), task.title);
+    for chip in chips {
+        name.push_str(". ");
+        name.push_str(&chip_description(chip));
+    }
+    name
+}
+
+/// The part of the projects that the switcher in the sidebar shows.
+pub mod switcher {
+    use std::ops::Range;
+
+    /// All of them up to this many.
+    const FIT: usize = 6;
+    /// With more, this many between two arrows.
+    pub const PAGE: usize = 4;
+
+    pub fn has_arrows(count: usize) -> bool {
+        count > FIT
+    }
+
+    pub fn shown(count: usize, start: usize) -> Range<usize> {
+        if !has_arrows(count) {
+            return 0..count;
+        }
+        let start = start.min(count - PAGE);
+        start..start + PAGE
+    }
+
+    /// The start that shows project `index`, moving no further than needed.
+    pub fn reveal(count: usize, start: usize, index: usize) -> usize {
+        let shown = shown(count, start);
+        if index < shown.start {
+            index
+        } else if index >= shown.end {
+            index + 1 - PAGE
+        } else {
+            shown.start
+        }
+    }
 }
 
 pub fn apply_task_edits(
@@ -265,29 +349,6 @@ mod tests {
     }
 
     #[test]
-    fn task_badges_omit_defaults_and_include_non_defaults() {
-        let plain = sample_task(
-            "t1",
-            "l1",
-            1,
-            Priority::NoPriority,
-            TaskKind::Task,
-            None,
-        );
-        assert!(task_badges(&plain).is_empty());
-
-        let rich = sample_task(
-            "t2",
-            "l1",
-            2,
-            Priority::Urgent,
-            TaskKind::Bug,
-            Some("2026-11-15"),
-        );
-        assert_eq!(task_badges(&rich), vec!["Urgent", "Bug", "Due 2026-11-15"]);
-    }
-
-    #[test]
     fn board_state_groups_tasks_and_tracks_selection_across_refreshes() {
         let bridge = Bridge::open("").expect("open in-memory core");
         let mut state = BoardState::default();
@@ -379,92 +440,134 @@ mod tests {
         assert!(current[0].completed_at.is_none());
     }
 
-    #[test]
-    fn semantic_css_classes_cover_all_statuses_priorities_and_kinds() {
-        assert_eq!(lane_status_css_class(TaskStatus::Backlog), "bb-status-backlog");
-        assert_eq!(lane_status_css_class(TaskStatus::Todo), "bb-status-todo");
-        assert_eq!(lane_status_css_class(TaskStatus::Doing), "bb-status-doing");
-        assert_eq!(lane_status_css_class(TaskStatus::Done), "bb-status-done");
-
-        assert_eq!(priority_badge_css_class(Priority::Urgent), "bb-badge-urgent");
-        assert_eq!(priority_badge_css_class(Priority::High), "bb-badge-high");
-        assert_eq!(priority_badge_css_class(Priority::Medium), "bb-badge-neutral");
-        assert_eq!(priority_badge_css_class(Priority::Low), "bb-badge-neutral");
-        assert_eq!(priority_badge_css_class(Priority::NoPriority), "bb-badge-neutral");
-
-        assert_eq!(kind_badge_css_class(TaskKind::Bug), "bb-badge-bug");
-        assert_eq!(kind_badge_css_class(TaskKind::Feature), "bb-badge-neutral");
-        assert_eq!(kind_badge_css_class(TaskKind::Improvement), "bb-badge-neutral");
-        assert_eq!(kind_badge_css_class(TaskKind::Task), "bb-badge-neutral");
+    fn sample_labels() -> Vec<Label> {
+        [("l-bug", "Bug", "red"), ("l-rust", "Rust", "orange")]
+            .map(|(id, name, color)| Label {
+                id: id.to_string(),
+                name: name.to_string(),
+                color: color.to_string(),
+            })
+            .to_vec()
     }
 
     #[test]
-    fn task_badge_chips_assign_semantic_classes_and_skip_defaults() {
-        let plain = sample_task("t1", "l1", 1, Priority::NoPriority, TaskKind::Task, Some(""));
-        assert!(task_badge_chips(&plain).is_empty());
+    fn card_chips_skip_defaults_and_unknown_ids() {
+        let mut plain = sample_task("t1", "l1", 1, Priority::NoPriority, TaskKind::Bug, Some(""));
+        plain.label_ids = vec!["gone".to_string()];
+        plain.module_id = Some("gone".to_string());
+        assert_eq!(
+            card_chips(&plain, &sample_labels(), &[], "2026-12-29"),
+            vec![]
+        );
+    }
 
-        let urgent_bug = sample_task(
+    #[test]
+    fn card_chips_follow_the_projects_label_order() {
+        let mut task = sample_task(
             "t2",
             "l1",
             2,
             Priority::Urgent,
             TaskKind::Bug,
-            Some("2026-12-31"),
+            Some("2026-11-17"),
         );
+        task.label_ids = vec!["l-rust".to_string(), "l-bug".to_string()];
+        task.module_id = Some("m1".to_string());
+        let modules = [Module {
+            id: "m1".to_string(),
+            name: "Board".to_string(),
+        }];
+        let chips = card_chips(&task, &sample_labels(), &modules, "2026-12-29");
+        let label = |name: &str, color: &str| Chip::Label {
+            name: name.to_string(),
+            color: color.to_string(),
+        };
         assert_eq!(
-            task_badge_chips(&urgent_bug),
+            chips,
             vec![
-                BadgeChip {
-                    label: "Urgent".to_string(),
-                    css_class: "bb-badge-urgent",
-                },
-                BadgeChip {
-                    label: "Bug".to_string(),
-                    css_class: "bb-badge-bug",
-                },
-                BadgeChip {
-                    label: "Due 2026-12-31".to_string(),
-                    css_class: "bb-badge-due",
+                Chip::Priority(Priority::Urgent),
+                label("Bug", "red"),
+                label("Rust", "orange"),
+                Chip::Module("Board".to_string()),
+                Chip::Due {
+                    date: "2026-11-17".to_string(),
+                    state: DueState::Overdue,
                 },
             ]
         );
+        assert_eq!(
+            card_name("OB", &task, &chips),
+            "OB-2, Bug: Task 2. Priority: Urgent. Label: Bug. Label: Rust. Module: Board. \
+             Overdue since 2026-11-17"
+        );
+    }
 
-        let high_feature = sample_task("t3", "l1", 3, Priority::High, TaskKind::Feature, None);
-        assert_eq!(
-            task_badge_chips(&high_feature),
-            vec![
-                BadgeChip {
-                    label: "High".to_string(),
-                    css_class: "bb-badge-high",
-                },
-                BadgeChip {
-                    label: "Feature".to_string(),
-                    css_class: "bb-badge-neutral",
-                },
-            ]
-        );
+    #[test]
+    fn only_open_tasks_before_today_are_overdue() {
+        let state = |due: &str, done: bool| {
+            let mut task =
+                sample_task("t", "l", 1, Priority::NoPriority, TaskKind::Task, Some(due));
+            task.completed_at = done.then_some(1);
+            match card_chips(&task, &[], &[], "2026-12-29").as_slice() {
+                [Chip::Due { state, .. }] => *state,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(state("2026-12-28", false), DueState::Overdue);
+        assert_eq!(state("2026-12-28", true), DueState::Later);
+        assert_eq!(state("2026-12-29", false), DueState::Today);
+        assert_eq!(state("2027-01-01", false), DueState::Later);
+    }
 
-        let medium_improvement = sample_task(
-            "t4",
-            "l1",
-            4,
-            Priority::Medium,
-            TaskKind::Improvement,
-            None,
+    #[test]
+    fn short_date_names_the_month() {
+        assert_eq!(short_date("2026-11-07"), "Nov 7");
+        assert_eq!(short_date("2026-13-07"), "2026-13-07");
+        assert_eq!(short_date("soon"), "soon");
+    }
+
+    #[test]
+    fn switcher_pages_through_many_projects() {
+        assert!(!switcher::has_arrows(6));
+        assert_eq!(switcher::shown(6, 3), 0..6);
+        assert_eq!(switcher::shown(0, 0), 0..0);
+        assert!(switcher::has_arrows(7));
+        // The last page is always full: with 10 projects it starts at the seventh.
+        assert_eq!(switcher::shown(10, 8), 6..10);
+        assert_eq!(switcher::reveal(12, 4, 5), 4);
+        assert_eq!(switcher::reveal(12, 4, 2), 2);
+        assert_eq!(switcher::reveal(12, 4, 8), 5);
+        assert_eq!(switcher::reveal(3, 0, 2), 0);
+    }
+
+    #[test]
+    fn labels_and_modules_come_from_the_core() {
+        let bridge = Bridge::open("").expect("open in-memory core");
+        let project = bridge.create_project("Labels", None).expect("project");
+        let call = |method: &str, args: serde_json::Value| {
+            bridge
+                .call_raw(method, Some(&args.to_string()))
+                .expect(method)
+        };
+        let id = &project.id;
+        call(
+            "create_label",
+            serde_json::json!({"project_id": id, "name": "Rust", "color": "orange"}),
         );
-        assert_eq!(
-            task_badge_chips(&medium_improvement),
-            vec![
-                BadgeChip {
-                    label: "Medium".to_string(),
-                    css_class: "bb-badge-neutral",
-                },
-                BadgeChip {
-                    label: "Improvement".to_string(),
-                    css_class: "bb-badge-neutral",
-                },
-            ]
+        call(
+            "create_module",
+            serde_json::json!({"project_id": id, "name": "Board", "description": ""}),
         );
+        let mut state = BoardState::default();
+        state.refresh_from(&bridge).expect("refresh");
+        assert!(
+            state
+                .labels
+                .iter()
+                .any(|label| label.name == "Rust" && label.color == "orange")
+        );
+        assert_eq!(state.modules.len(), 1);
+        assert_eq!(state.modules[0].name, "Board");
     }
 
     #[test]

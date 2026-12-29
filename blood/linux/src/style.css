@@ -1,742 +1,251 @@
-/* Bloody Board — Blood theme for GTK4
- * Palette derived from blood/site/builder/styles.css and blood/site/home-preview.css.
- * All selectors and properties are pure GTK4 CSS (no CSS custom properties or ::before/::after).
- */
-
-@define-color bb_bg #0b0909;
-@define-color bb_surface #131010;
-@define-color bb_elevated #1d1818;
-@define-color bb_hover #241e1e;
-@define-color bb_line #2b2424;
-@define-color bb_line_strong #473c3c;
-@define-color bb_ink #f3efe6;
-@define-color bb_muted #9c938d;
-@define-color bb_accent #e01e32;
-@define-color bb_ember #ff4254;
-@define-color bb_ok #58c48a;
-@define-color bb_warn #e5a93c;
-
-/* ── Window, Typography & Tooltips ────────────────────────────────────────── */
-
-window.bb-window,
-popover {
-    font-family: "Inter Variable", Inter, sans-serif;
-    font-size: 13px;
-}
-
-window.bb-window {
-    background-color: @bb_bg;
-    color: @bb_ink;
-}
-
-window.bb-window headerbar {
-    background-color: @bb_surface;
-    background-image: none;
-    color: @bb_ink;
-    border-bottom: 1px solid @bb_line;
-    box-shadow: none;
-}
-
-tooltip.background {
-    background-color: @bb_elevated;
-    color: @bb_ink;
-    border: 1px solid @bb_line_strong;
-    border-radius: 2px;
-}
-
-.bb-dim {
-    color: @bb_muted;
-}
-
-.bb-small {
-    font-size: 0.88em;
-}
-
-.bb-eyebrow {
-    font-family: "JetBrains Mono", "IBM Plex Mono", ui-monospace, monospace;
-    font-size: 10.5px;
-    font-weight: 700;
-    letter-spacing: 0.08em;
-    color: @bb_muted;
-}
-
-.bb-field-label {
-    font-family: "JetBrains Mono", "IBM Plex Mono", ui-monospace, monospace;
-    font-size: 10.5px;
-    font-weight: 600;
-    letter-spacing: 0.06em;
-    color: @bb_muted;
-    margin-top: 2px;
-}
-
-separator.bb-vsep {
-    background-color: @bb_line;
-    min-width: 1px;
-    margin-top: 2px;
-    margin-bottom: 2px;
-}
-
-separator.bb-hsep {
-    background-color: @bb_line;
-    min-height: 1px;
-    margin-top: 4px;
-    margin-bottom: 4px;
-}
-
-/* ── Top Header & Brand Lockup ────────────────────────────────────────────── */
-
-.bb-header {
-    background-color: @bb_surface;
-    border-bottom: 1px solid @bb_line;
-    padding: 9px 14px;
-}
-
-.bb-wordmark {
-    font-weight: 800;
-    font-size: 14px;
-    letter-spacing: 0.08em;
-    color: @bb_ink;
-}
-
-.bb-key-stamp {
-    font-family: "JetBrains Mono", "IBM Plex Mono", ui-monospace, monospace;
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: 0.04em;
-    padding: 1px 6px;
-    border-radius: 2px;
-    background-color: alpha(@bb_accent, 0.16);
-    border: 1px solid alpha(@bb_accent, 0.78);
-    color: @bb_ember;
-}
-
-.bb-project-title {
-    font-weight: 600;
-    font-size: 13.5px;
-    color: @bb_ink;
-}
-
-.bb-project-title.bb-dim {
-    font-weight: 400;
-    color: @bb_muted;
-}
-
-.bb-version {
-    font-family: "JetBrains Mono", "IBM Plex Mono", ui-monospace, monospace;
-    font-size: 0.78em;
-    color: @bb_muted;
-    opacity: 0.78;
-}
-
-/* ── Error Banner ─────────────────────────────────────────────────────────── */
-
-.bb-error-banner {
-    padding: 8px 14px;
-    background-color: alpha(@bb_accent, 0.16);
-    border-bottom: 1px solid @bb_accent;
-}
-
-.bb-error-tag {
-    font-family: "JetBrains Mono", "IBM Plex Mono", ui-monospace, monospace;
-    font-size: 10.5px;
-    font-weight: 700;
-    letter-spacing: 0.06em;
-    padding: 1px 6px;
-    border-radius: 2px;
-    background-color: @bb_accent;
-    color: @bb_bg;
-}
-
-.bb-error-text {
-    color: @bb_ink;
-    font-weight: 500;
-}
-
-button.bb-btn-error-dismiss {
-    background-color: @bb_elevated;
-    background-image: none;
-    color: @bb_ink;
-    border: 1px solid alpha(@bb_ember, 0.6);
-    border-radius: 2px;
-    box-shadow: none;
-    padding: 3px 10px;
-    min-height: 24px;
-    font-family: "JetBrains Mono", "IBM Plex Mono", ui-monospace, monospace;
-    font-size: 11px;
-    font-weight: 600;
-}
-
-button.bb-btn-error-dismiss:hover {
-    background-color: @bb_hover;
-    border-color: @bb_ember;
-    color: @bb_ember;
-}
-
-/* ── Paned Divider & Projects Sidebar ─────────────────────────────────────── */
-
-paned.bb-paned > separator {
-    background-color: @bb_line;
-    min-width: 2px;
-    min-height: 2px;
-    transition: background-color 120ms ease;
-}
-
-paned.bb-paned > separator:hover {
-    background-color: @bb_line_strong;
-}
-
-paned.bb-paned > separator:active {
-    background-color: @bb_accent;
-}
-
-.bb-sidebar {
-    background-color: @bb_surface;
-    padding: 12px;
-}
-
-button.bb-project-row {
-    background-color: transparent;
-    background-image: none;
-    color: @bb_ink;
-    border: 1px solid transparent;
-    border-radius: 2px;
-    box-shadow: none;
-    padding: 6px 8px;
-    min-height: 30px;
-    transition: background-color 120ms ease, border-color 120ms ease;
-}
-
-button.bb-project-row:hover {
-    background-color: @bb_hover;
-    border-color: @bb_line;
-}
-
-button.bb-project-row.bb-selected {
-    background-color: @bb_elevated;
-    border-color: @bb_line;
-    box-shadow: inset 3px 0 0 @bb_accent;
-}
-
-button.bb-project-row.bb-selected:hover {
-    background-color: @bb_hover;
-    border-color: @bb_line_strong;
-    box-shadow: inset 3px 0 0 @bb_ember;
-}
-
-.bb-project-key {
-    font-family: "JetBrains Mono", "IBM Plex Mono", ui-monospace, monospace;
-    font-size: 10.5px;
-    font-weight: 600;
-    padding: 1px 5px;
-    border-radius: 2px;
-    background-color: @bb_elevated;
-    border: 1px solid @bb_line;
-    color: @bb_muted;
-}
-
-button.bb-project-row.bb-selected .bb-project-key {
-    background-color: @bb_accent;
-    border-color: @bb_accent;
-    color: @bb_bg;
-    font-weight: 700;
-}
-
-.bb-project-name {
-    font-weight: 500;
-    color: @bb_ink;
-}
-
-.bb-key-preview {
-    font-family: "JetBrains Mono", "IBM Plex Mono", ui-monospace, monospace;
-    font-size: 11px;
-    color: @bb_muted;
-}
-
-/* ── Board Canvas, Empty State & Toolbar ──────────────────────────────────── */
-
-.bb-board-canvas {
-    background-color: @bb_bg;
-}
-
-.bb-empty-state {
-    background-color: @bb_surface;
-    border: 1px solid @bb_line;
-    border-top: 2px solid @bb_accent;
-    border-radius: 3px;
-    padding: 24px 28px;
-}
-
-.bb-empty-title {
-    font-weight: 700;
-    font-size: 15px;
-    color: @bb_ink;
-}
-
-.bb-empty-hint {
-    color: @bb_muted;
-    font-size: 12.5px;
-}
-
-.bb-toolbar {
-    background-color: @bb_surface;
-    border-bottom: 1px solid @bb_line;
-    padding: 9px 12px;
-}
-
-/* ── Lane Columns & Semantic Status Accents ───────────────────────────────── */
-
-.bb-lane {
-    background-color: @bb_surface;
-    border: 1px solid @bb_line;
-    border-top-width: 2px;
-    border-radius: 3px;
-    padding: 10px;
-}
-
-.bb-lane.bb-status-backlog {
-    border-top-color: @bb_muted;
-}
-
-.bb-lane.bb-status-todo {
-    border-top-color: @bb_line_strong;
-}
-
-.bb-lane.bb-status-doing {
-    border-top-color: @bb_warn;
-}
-
-.bb-lane.bb-status-done {
-    border-top-color: @bb_ok;
-}
-
-.bb-lane-title {
-    font-weight: 700;
-    font-size: 13.5px;
-    color: @bb_ink;
-}
-
-.bb-status-dot {
-    min-width: 6px;
-    min-height: 6px;
-    border-radius: 1px;
-    background-color: @bb_muted;
-}
-
-.bb-status-dot.bb-status-backlog {
-    background-color: @bb_muted;
-}
-
-.bb-status-dot.bb-status-todo {
-    background-color: @bb_ink;
-}
-
-.bb-status-dot.bb-status-doing {
-    background-color: @bb_warn;
-}
-
-.bb-status-dot.bb-status-done {
-    background-color: @bb_ok;
-}
-
-.bb-lane-status {
-    font-family: "JetBrains Mono", "IBM Plex Mono", ui-monospace, monospace;
-    font-size: 10.5px;
-    font-weight: 600;
-    letter-spacing: 0.04em;
-    color: @bb_muted;
-}
-
-.bb-lane-status.bb-status-backlog {
-    color: @bb_muted;
-}
-
-.bb-lane-status.bb-status-todo {
-    color: @bb_ink;
-    opacity: 0.78;
-}
-
-.bb-lane-status.bb-status-doing {
-    color: @bb_warn;
-}
-
-.bb-lane-status.bb-status-done {
-    color: @bb_ok;
-}
-
-.bb-lane-count {
-    font-family: "JetBrains Mono", "IBM Plex Mono", ui-monospace, monospace;
-    font-size: 11px;
-    font-weight: 600;
-    padding: 1px 6px;
-    border-radius: 2px;
-    background-color: @bb_elevated;
-    border: 1px solid @bb_line;
-    color: @bb_muted;
-}
-
-/* ── Task Cards & Semantic Stamps ─────────────────────────────────────────── */
-
-button.bb-card {
-    background-color: @bb_elevated;
-    background-image: none;
-    color: @bb_ink;
-    border: 1px solid @bb_line;
-    border-radius: 3px;
-    box-shadow: none;
-    padding: 9px 10px;
-    transition: background-color 120ms ease, border-color 120ms ease;
-}
-
-button.bb-card:hover {
-    background-color: @bb_hover;
-    border-color: @bb_line_strong;
-}
-
-button.bb-card.bb-selected {
-    background-color: @bb_elevated;
-    background-image: linear-gradient(to right, alpha(@bb_accent, 0.10), alpha(@bb_accent, 0.10));
-    border-color: @bb_accent;
-    box-shadow: inset 2px 0 0 @bb_accent;
-}
-
-button.bb-card.bb-selected:hover {
-    background-color: @bb_hover;
-    background-image: linear-gradient(to right, alpha(@bb_accent, 0.12), alpha(@bb_accent, 0.12));
-    border-color: @bb_ember;
-    box-shadow: inset 2px 0 0 @bb_ember;
-}
-
-.bb-card-id {
-    font-family: "JetBrains Mono", "IBM Plex Mono", ui-monospace, monospace;
-    font-size: 11px;
-    font-weight: 600;
-    color: @bb_muted;
-}
-
-.bb-card-title {
-    font-weight: 500;
-    font-size: 13px;
-    color: @bb_ink;
-}
-
-button.bb-card.bb-card-done .bb-card-title {
-    color: @bb_muted;
-    opacity: 0.72;
-}
-
-.bb-badge {
-    font-family: "JetBrains Mono", "IBM Plex Mono", ui-monospace, monospace;
-    font-size: 10px;
-    font-weight: 600;
-    padding: 1px 5px;
-    border-radius: 2px;
-    border: 1px solid @bb_line_strong;
-    background-color: @bb_surface;
-    color: @bb_muted;
-}
-
-.bb-badge.bb-badge-urgent,
-.bb-badge.bb-badge-bug {
-    background-color: alpha(@bb_accent, 0.16);
-    border-color: alpha(@bb_accent, 0.78);
-    color: @bb_ember;
-}
-
-.bb-badge.bb-badge-high {
-    background-color: alpha(@bb_warn, 0.14);
-    border-color: alpha(@bb_warn, 0.65);
-    color: @bb_warn;
-}
-
-.bb-badge.bb-badge-neutral,
-.bb-badge.bb-badge-due {
-    background-color: @bb_surface;
-    border-color: @bb_line_strong;
-    color: @bb_muted;
-}
-
-/* ── Right Task Detail Pane ───────────────────────────────────────────────── */
-
-.bb-detail {
-    background-color: @bb_surface;
-    border-left: 1px solid @bb_line;
-    padding: 14px;
-}
-
-.bb-detail-id {
-    font-family: "JetBrains Mono", "IBM Plex Mono", ui-monospace, monospace;
-    font-size: 13px;
-    font-weight: 700;
-    letter-spacing: 0.04em;
-    padding: 2px 8px;
-    border-radius: 2px;
-    background-color: alpha(@bb_accent, 0.14);
-    border: 1px solid alpha(@bb_accent, 0.75);
-    color: @bb_ember;
-}
-
-.bb-notes-frame {
-    background-color: @bb_elevated;
-    border: 1px solid @bb_line;
-    border-radius: 2px;
-}
-
-.bb-notes-frame:hover {
-    border-color: @bb_line_strong;
-}
-
-.bb-notes-frame:focus-within {
-    border-color: @bb_ember;
-    box-shadow: 0 0 0 1px alpha(@bb_ember, 0.35);
-}
-
-textview.bb-notes-view {
-    background-color: @bb_elevated;
-    color: @bb_ink;
-    padding: 8px;
-}
-
-textview.bb-notes-view > text {
-    background-color: @bb_elevated;
-    color: @bb_ink;
-    caret-color: @bb_ember;
-}
-
-textview.bb-notes-view > text > selection {
-    background-color: @bb_accent;
-    color: @bb_ink;
-}
-
-/* ── Inputs, DropDowns & Dark Popovers ────────────────────────────────────── */
-
-window.bb-window entry {
-    background-color: @bb_elevated;
-    background-image: none;
-    color: @bb_ink;
-    border: 1px solid @bb_line;
-    border-radius: 2px;
-    box-shadow: none;
-    padding: 5px 8px;
-    min-height: 30px;
-    caret-color: @bb_ember;
-    transition: border-color 120ms ease;
-}
-
-window.bb-window entry:hover {
-    border-color: @bb_line_strong;
-}
-
-window.bb-window entry:focus-within {
-    border-color: @bb_ember;
-    box-shadow: 0 0 0 1px alpha(@bb_ember, 0.35);
-}
-
-window.bb-window entry > placeholder {
-    color: @bb_muted;
-    opacity: 0.72;
-}
-
-window.bb-window entry > text > selection {
-    background-color: @bb_accent;
-    color: @bb_ink;
-}
-
-window.bb-window dropdown > button {
-    background-color: @bb_elevated;
-    background-image: none;
-    color: @bb_ink;
-    border: 1px solid @bb_line;
-    border-radius: 2px;
-    box-shadow: none;
-    padding: 5px 8px;
-    min-height: 30px;
-    transition: background-color 120ms ease, border-color 120ms ease;
-}
-
-window.bb-window dropdown > button:hover {
-    background-color: @bb_hover;
-    border-color: @bb_line_strong;
-}
-
-window.bb-window dropdown > button:checked,
-window.bb-window dropdown > button:focus-visible {
-    border-color: @bb_ember;
-}
-
+/* The Blood theme. First every property that the desktop's theme or the user's gtk.css may have set
+   goes back to nothing, so what a widget looks like is written here and nowhere else.
+   Font sizes are in points (3/4 of the design's pixels) because GTK enlarges only those when the
+   user asks for larger text. */
+* { all: unset; }
+
+@define-color ground #0A0A0A;
+@define-color lane #121212;
+@define-color card #1E1E1E;
+@define-color raised #282828;
+@define-color pressed #333333;
+@define-color field #151515;
+@define-color popover #1C1C1C;
+@define-color rule #282828;
+@define-color ink #F2F2F2;
+@define-color dim #A4A4A4;
+@define-color done #989898;
+@define-color chip #2A2A2A;
+@define-color chip_edge #454545;
+@define-color chip_ink #DADADA;
+@define-color edge #717171;
+@define-color field_edge #6E6E6E;
+@define-color accent #FF2438;
+@define-color accent_hover #FF5060;
+@define-color accent_pressed #EC2036;
+@define-color on_accent #090909;
+@define-color danger #FF909E;
+@define-color danger_ground #2B1216;
+@define-color danger_edge #C8485A;
+
+window, popover, tooltip {
+  font-family: "Inter Variable", "Inter", sans-serif;
+  font-size: 10.5pt;
+  color: @ink;
+}
+window { background-color: @ground; }
+/* For desktops where the window draws its own frame. */
+window.csd { box-shadow: 0 0 0 1px @chip_edge, 0 3px 10px 2px rgba(0, 0, 0, 0.5); }
+window.csd.maximized, window.csd.fullscreen, window.csd.tiled { box-shadow: none; }
+headerbar { min-height: 30px; padding: 0 6px; border-bottom: 1px solid @rule; }
+headerbar .title { font-size: 9pt; color: @dim; }
+windowcontrols > button { min-width: 24px; min-height: 24px; border-radius: 2px; }
+windowcontrols > button:hover { background-color: @raised; }
+windowcontrols image { -gtk-icon-size: 16px; }
+
+selection { background-color: #4A4A4A; color: @ink; }
+placeholder { color: @dim; }
+:disabled { color: alpha(@ink, 0.3); }
+
+/* Keyboard focus: a light ring with a gap. Never red. */
+button:focus-visible, entry:focus-within, .bb-notes:focus-within, .bb-title-field:focus-within {
+  outline: 2px solid @ink;
+  outline-offset: 2px;
+}
+
+scrollbar { transition: opacity 200ms; }
+scrollbar.vertical { padding: 0 1px; }
+scrollbar.horizontal { padding: 1px 0; }
+scrollbar slider { min-width: 3px; min-height: 3px; background-color: @edge; border-radius: 2px; }
+scrollbar.vertical slider { min-height: 40px; }
+scrollbar.horizontal slider { min-width: 40px; }
+scrollbar slider:hover, scrollbar slider:active { background-color: @dim; }
+scrollbar.vertical.hovering slider { min-width: 6px; }
+scrollbar.horizontal.hovering slider { min-height: 6px; }
+scrollbar.overlay-indicator { opacity: 0.9; }
+
+/* Shared text */
+.bb-mono, .bb-wordmark, .bb-heading, .bb-section, .bb-count, .bb-id, .bb-chip, .bb-tile, .bb-face,
+.bb-shortcut, .bb-key-preview, .bb-version {
+  font-family: "IBM Plex Mono", monospace;
+}
+.bb-heading { font-size: 9.75pt; font-weight: 700; text-transform: uppercase; }
+.bb-section { font-size: 8.25pt; color: @dim; text-transform: uppercase; }
+.bb-count {
+  min-height: 23px; min-width: 8px; padding: 0 7px;
+  background-color: @chip; font-size: 8.625pt; font-weight: 700;
+}
+
+/* Buttons. What can be clicked is 28 px high, what is painted is a little smaller. */
+.bb-icon-button > button, button.bb-icon-button { min-width: 28px; min-height: 28px; border-radius: 2px; }
+.bb-icon-button > button:hover, button.bb-icon-button:hover,
+.bb-icon-button > button:checked { background-color: @raised; }
+.bb-icon-button > button:active, button.bb-icon-button:active { background-color: @pressed; }
+
+button.bb-primary, .bb-primary > button, button.bb-secondary { padding: 3px 0; border-radius: 2px; }
+.bb-face { min-height: 22px; padding: 0 10px; border-radius: 2px; font-size: 8.625pt; }
+.bb-primary .bb-face { background-color: @accent; color: @on_accent; font-weight: 700; }
+button.bb-primary:hover > .bb-face, .bb-primary > button:hover > .bb-face { background-color: @accent_hover; }
+button.bb-primary:active > .bb-face, .bb-primary > button:active > .bb-face { background-color: @accent_pressed; }
+.bb-secondary .bb-face { background-color: @chip; color: @ink; }
+.bb-secondary:hover .bb-face { background-color: #363636; }
+.bb-secondary:active .bb-face { background-color: @chip_edge; }
+
+/* Fields */
+entry, dropdown > button, .bb-notes, .bb-field-button > button {
+  background-color: @field; border: 1px solid @field_edge; border-radius: 2px;
+}
+entry { min-height: 32px; padding: 0 9px; caret-color: @ink; }
+entry.bb-mono { font-size: 9.75pt; }
+dropdown > button { min-height: 32px; padding: 0 9px; }
+dropdown > button:hover, .bb-field-button > button:hover { background-color: @raised; }
+dropdown > button:active, .bb-field-button > button:active { background-color: @pressed; }
+.bb-field-button > button { min-width: 32px; min-height: 32px; }
+textview { caret-color: @ink; }
+
+/* Menus and forms that open over the page */
 popover > contents {
-    background-color: @bb_elevated;
-    background-image: none;
-    color: @bb_ink;
-    border: 1px solid @bb_line_strong;
-    border-radius: 3px;
-    box-shadow: 0 8px 24px alpha(black, 0.6);
-    padding: 4px;
+  background-color: @popover; border: 1px solid @edge; border-radius: 2px; padding: 4px 0;
+}
+popover listview > row, button.bb-menu-item { min-height: 28px; padding: 0 10px; }
+popover listview > row { font-size: 9.75pt; }
+popover listview > row:hover, popover listview > row:selected,
+button.bb-menu-item:hover { background-color: #363636; }
+popover listview > row:focus-visible, button.bb-menu-item:focus-visible {
+  outline: 2px solid @ink; outline-offset: -2px;
+}
+.bb-form { padding: 8px 12px 10px; min-width: 260px; }
+.bb-key-preview { font-size: 8.25pt; color: @dim; }
+.bb-about { margin-top: 4px; padding: 10px 10px 6px; border-top: 1px solid @chip_edge; min-width: 260px; }
+.bb-version { font-size: 8.25pt; color: @dim; }
+
+tooltip > box {
+  background-color: @popover; border: 1px solid @edge; border-radius: 2px; padding: 4px 7px;
+  font-size: 8.25pt; font-weight: 600;
 }
 
-popover > arrow {
-    background-color: @bb_elevated;
-    border: 1px solid @bb_line_strong;
+calendar { padding: 2px 10px 8px; font-size: 9.75pt; }
+calendar > header { padding: 2px 0 6px; }
+calendar > header button { min-width: 28px; min-height: 28px; border-radius: 2px; }
+calendar > header button:hover { background-color: #363636; }
+calendar label.day-name { color: @dim; font-size: 8.25pt; min-height: 22px; }
+calendar label.day-number { min-width: 28px; min-height: 26px; margin: 1px; border-radius: 2px; }
+calendar label.other-month { color: @dim; }
+calendar label.day-number:hover { background-color: #363636; }
+calendar label.today { box-shadow: inset 0 0 0 1px @edge; }
+calendar label.day-number:selected { background-color: @accent; color: @on_accent; font-weight: 700; }
+calendar label.day-number:focus-visible, calendar:focus-visible label.day-number:selected {
+  outline: 2px solid @ink; outline-offset: -2px;
 }
 
-popover listview {
-    background-color: transparent;
-    color: @bb_ink;
+/* Sidebar */
+.bb-sidebar { padding: 0 10px; min-width: 220px; }
+.bb-mark { color: @accent; }
+.bb-brand { padding: 34px 10px 12px 9px; }
+.bb-wordmark { font-size: 10.5pt; font-weight: 700; text-transform: uppercase; letter-spacing: 0.3px; }
+.bb-nav { min-height: 28px; padding: 0 9px 0 7px; border-left: 3px solid transparent; }
+button.bb-nav:hover { background-color: @raised; }
+button.bb-nav:active { background-color: @pressed; }
+.bb-here { background-color: @raised; border-left-color: @accent; margin-top: 10px; }
+.bb-shortcut { font-size: 8.25pt; color: @dim; }
+button:disabled .bb-shortcut { color: inherit; }
+.bb-switcher { padding: 0 0 8px; }
+.bb-tile { min-width: 20px; min-height: 20px; background-color: @raised; font-size: 8.25pt; font-weight: 700; color: @ink; }
+.bb-strip { min-width: 3px; }
+button.bb-project { min-width: 28px; min-height: 25px; border-bottom: 3px solid transparent; }
+button.bb-project:hover { background-color: @raised; }
+button.bb-project:hover .bb-tile { background-color: @pressed; }
+button.bb-project.bb-selected, .bb-leads { border-bottom: 3px solid @accent; }
+button.bb-icon-button.bb-leads { min-height: 25px; }
+
+/* The page */
+.bb-page { margin: 8px 8px 8px 0; border: 1px solid @rule; }
+.bb-page.bb-no-sidebar { margin-left: 8px; }
+.bb-page.bb-beside-panel { margin-right: 0; }
+.bb-header { min-height: 56px; padding: 0 17px 0 26px; border-bottom: 1px solid @rule; }
+.bb-project-name { margin-left: 5px; font-size: 12.75pt; font-weight: 700; }
+.bb-page-name { color: @dim; }
+.bb-toolbar { min-height: 48px; padding: 0 17px; border-bottom: 1px solid @rule; }
+.bb-error {
+  margin: 12px 12px 0; padding: 6px 6px 6px 12px;
+  background-color: @danger_ground; border: 1px solid @danger_edge; border-radius: 2px; color: @danger;
+}
+.bb-error-word { font-weight: 700; }
+.bb-empty { padding: 24px; }
+.bb-empty-title { font-size: 12.75pt; font-weight: 700; }
+.bb-empty-hint { color: @dim; }
+
+/* Lanes */
+.bb-lanes { padding: 14px 13px 13px; }
+.bb-lane { background-color: @lane; border: 1px solid @rule; }
+.bb-lane-head { min-height: 38px; padding: 4px 7px 0 13px; }
+.bb-cards { padding: 0 3px 8px; }
+.bb-fade { background-image: linear-gradient(to top, @lane, alpha(@lane, 0)); }
+.bb-status-backlog, .bb-status-todo { color: @ink; }
+.bb-status-doing { color: #F0A33A; }
+.bb-status-done { color: #5FBF77; }
+button.bb-new-task { min-height: 32px; margin: 4px; padding: 0 10px; border-radius: 2px; color: @dim; }
+button.bb-new-task:hover { background-color: @raised; color: @ink; }
+button.bb-new-task:active { background-color: @pressed; }
+button.bb-new-task:focus-visible { outline-offset: 0; }
+.bb-composer {
+  margin: 4px; padding: 10px; background-color: @card; border: 1px solid @edge; border-radius: 2px;
 }
 
-popover listview > row {
-    background-color: transparent;
-    color: @bb_ink;
-    border-radius: 2px;
-    padding: 5px 8px;
+/* Cards. The ring sits in the 4 px around the face. */
+button.bb-card { padding: 4px; border-radius: 2px; }
+button.bb-card:focus-visible { outline-offset: -2px; }
+.bb-card-face { padding: 10px 11px 10px; background-color: @card; border: 1px solid @edge; border-radius: 2px; }
+.bb-card:hover > .bb-card-face { background-color: @raised; }
+.bb-card:active > .bb-card-face { background-color: @pressed; }
+.bb-card.bb-selected > .bb-card-face { padding: 9px 10px; border: 2px solid @accent; }
+.bb-id { font-size: 8.25pt; color: @dim; }
+.bb-card-title { margin-top: 7px; font-weight: 600; }
+.bb-done .bb-card-title { color: @done; }
+.bb-chips { margin-top: 6px; }
+
+.bb-kind { border-radius: 2px; }
+.bb-kind-task { color: #C4C4C4; background-color: #383838; }
+.bb-kind-bug { color: @danger; background-color: #43262A; }
+.bb-kind-feature { color: #6AC4DC; background-color: #1D3136; }
+.bb-kind-improvement { color: #5FCF7A; background-color: #1D3323; }
+
+.bb-chip {
+  min-height: 20px; padding: 0 7px; font-size: 8.25pt;
+  background-color: @chip; border: 1px solid @chip_edge; border-radius: 2px; color: @chip_ink;
 }
+.bb-chip.bb-overdue { background-color: @danger_ground; border-color: @danger_edge; color: @danger; }
+.bb-plain-chips .bb-chip { background-color: @ground; border-color: @chip_edge; color: @ink; }
+.bb-dot { min-width: 6px; min-height: 6px; border-radius: 3px; }
+.bb-priority-low { color: #9A9A9A; }
+.bb-priority-medium { color: #E8C24A; }
+.bb-priority-high { color: #FF9A4D; }
+.bb-priority-urgent { color: #FF8F9C; }
 
-popover listview > row:hover {
-    background-color: @bb_hover;
-    color: @bb_ink;
-}
+/* The colours of labels and projects */
+.bb-indigo { background-color: #5E5CE6; }
+.bb-blue { background-color: #0A84FF; }
+.bb-teal { background-color: #6AC4DC; }
+.bb-green { background-color: #32D74B; }
+.bb-yellow { background-color: #FFD60A; }
+.bb-orange { background-color: #FF9F0A; }
+.bb-red { background-color: #FF453A; }
+.bb-pink { background-color: #FF375F; }
+.bb-purple { background-color: #BF5AF2; }
+.bb-gray { background-color: #98989D; }
 
-popover listview > row:selected {
-    background-color: alpha(@bb_accent, 0.22);
-    color: @bb_ink;
-}
-
-popover label {
-    color: inherit;
-}
-
-/* ── Buttons ──────────────────────────────────────────────────────────────── */
-
-button.bb-btn-primary {
-    background-color: @bb_accent;
-    background-image: none;
-    color: @bb_ink;
-    border: 1px solid @bb_accent;
-    border-radius: 2px;
-    box-shadow: none;
-    font-weight: 700;
-    padding: 5px 12px;
-    min-height: 30px;
-    transition: background-color 120ms ease, border-color 120ms ease;
-}
-
-button.bb-btn-primary:hover {
-    background-color: @bb_ember;
-    border-color: @bb_ember;
-    color: @bb_ink;
-}
-
-button.bb-btn-primary:active {
-    background-color: @bb_accent;
-    border-color: @bb_accent;
-}
-
-button.bb-btn-secondary {
-    background-color: @bb_elevated;
-    background-image: none;
-    color: @bb_ink;
-    border: 1px solid @bb_line;
-    border-radius: 2px;
-    box-shadow: none;
-    font-weight: 600;
-    padding: 5px 10px;
-    min-height: 30px;
-    transition: background-color 120ms ease, border-color 120ms ease;
-}
-
-button.bb-btn-secondary:hover {
-    background-color: @bb_hover;
-    border-color: @bb_line_strong;
-    color: @bb_ink;
-}
-
-button.bb-btn-icon {
-    padding: 4px 10px;
-    min-width: 30px;
-    font-family: "JetBrains Mono", "IBM Plex Mono", ui-monospace, monospace;
-    font-weight: 700;
-}
-
-button.bb-btn-danger {
-    background-color: transparent;
-    background-image: none;
-    color: @bb_ember;
-    border: 1px solid alpha(@bb_accent, 0.7);
-    border-radius: 2px;
-    box-shadow: none;
-    font-weight: 600;
-    padding: 5px 12px;
-    min-height: 30px;
-    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
-}
-
-button.bb-btn-danger:hover {
-    background-color: alpha(@bb_accent, 0.16);
-    border-color: @bb_ember;
-    color: @bb_ink;
-}
-
-button.bb-btn-ghost {
-    background-color: transparent;
-    background-image: none;
-    color: @bb_muted;
-    border: 1px solid @bb_line;
-    border-radius: 2px;
-    box-shadow: none;
-    font-family: "JetBrains Mono", "IBM Plex Mono", ui-monospace, monospace;
-    font-size: 11px;
-    font-weight: 600;
-    padding: 3px 9px;
-    min-height: 26px;
-    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
-}
-
-button.bb-btn-ghost:hover {
-    background-color: @bb_hover;
-    border-color: @bb_line_strong;
-    color: @bb_ink;
-}
-
-/* ── Slim Dark Scrollbars ─────────────────────────────────────────────────── */
-
-window.bb-window scrollbar {
-    background-color: transparent;
-    border: none;
-}
-
-window.bb-window scrollbar > range > trough {
-    background-color: transparent;
-    border: none;
-    padding: 2px;
-}
-
-window.bb-window scrollbar slider {
-    background-color: @bb_line;
-    border: none;
-    border-radius: 2px;
-    min-width: 6px;
-    min-height: 6px;
-    transition: background-color 120ms ease;
-}
-
-window.bb-window scrollbar slider:hover {
-    background-color: @bb_line_strong;
-}
-
-window.bb-window scrollbar slider:active {
-    background-color: @bb_muted;
-}
-
-/* ── Keyboard Focus ───────────────────────────────────────────────────────── */
-
-window.bb-window button:focus-visible,
-window.bb-window dropdown > button:focus-visible,
-popover listview > row:focus-visible {
-    outline: 2px solid @bb_ember;
-    outline-offset: 1px;
-}
-
-button.bb-project-row:focus-visible,
-button.bb-card:focus-visible {
-    outline: 2px solid @bb_ember;
-    outline-offset: -2px;
-}
+/* The task panel. Its parts leave 6 px at the sides for focus rings. */
+.bb-panel { min-width: 372px; padding: 12px 10px; }
+.bb-panel-top { min-height: 28px; padding: 0 2px 0 8px; }
+.bb-crumb { font-size: 9pt; font-weight: 600; }
+.bb-title-field { margin: 6px 4px 4px; border: 1px solid transparent; border-radius: 2px; }
+.bb-title-field:hover, .bb-title-field:focus-within { background-color: @field; border-color: @field_edge; }
+.bb-title { padding: 3px 1px; font-size: 12.75pt; font-weight: 700; }
+.bb-properties { padding: 2px 6px 4px; }
+.bb-property { min-height: 49px; border-bottom: 1px solid @rule; }
+.bb-property entry { min-width: 110px; }
+.bb-property dropdown > button { min-width: 130px; }
+.bb-notes-heading { margin: 14px 0 8px; font-size: 9pt; font-weight: 600; }
+.bb-notes textview { padding: 6px 5px; }
+.bb-created { margin-top: 10px; font-size: 8.625pt; color: @dim; }
+.bb-panel-foot { padding: 8px 6px 0; }

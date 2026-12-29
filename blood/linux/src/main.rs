@@ -1,8 +1,14 @@
+mod assets;
+mod board;
 mod bridge;
+mod icons;
+mod panel;
+mod sidebar;
 mod state;
 #[cfg(test)]
 mod store_tests;
 mod ui;
+mod widgets;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -31,6 +37,8 @@ fn main() -> glib::ExitCode {
         // Use software rendering by default when no GPU renderer is requested.
         unsafe { std::env::set_var("GSK_RENDERER", "cairo") };
     }
+
+    assets::load_fonts();
 
     let application = gtk::Application::builder()
         .application_id("io.github.doflip.BloodyBoard.Skeleton")

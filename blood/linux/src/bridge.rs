@@ -110,10 +110,6 @@ impl TaskKind {
             TaskKind::Improvement => "Improvement",
         }
     }
-
-    pub fn is_default(self) -> bool {
-        self == TaskKind::Task
-    }
 }
 
 fn default_theme_mode() -> String {
@@ -194,6 +190,20 @@ pub struct Task {
     pub agent: String,
     #[serde(default)]
     pub agent_session: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Label {
+    pub id: String,
+    pub name: String,
+    /// A colour name such as `blue`.
+    pub color: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Module {
+    pub id: String,
+    pub name: String,
 }
 
 /// One history entry of a task, project, lane, label or module.
@@ -415,6 +425,22 @@ impl Bridge {
             project_id: &'a str,
         }
         self.call_typed("tasks", Some(&Args { project_id }))
+    }
+
+    pub fn labels(&self, project_id: &str) -> Result<Vec<Label>, BridgeError> {
+        #[derive(Serialize)]
+        struct Args<'a> {
+            project_id: &'a str,
+        }
+        self.call_typed("labels", Some(&Args { project_id }))
+    }
+
+    pub fn modules(&self, project_id: &str) -> Result<Vec<Module>, BridgeError> {
+        #[derive(Serialize)]
+        struct Args<'a> {
+            project_id: &'a str,
+        }
+        self.call_typed("modules", Some(&Args { project_id }))
     }
 
     pub fn create_task(
