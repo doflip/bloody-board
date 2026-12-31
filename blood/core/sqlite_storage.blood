@@ -62,6 +62,13 @@ CREATE TABLE IF NOT EXISTS links (
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_links_source ON links (source_id);
+
+CREATE TABLE IF NOT EXISTS search_tokens (
+    token TEXT NOT NULL,
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    PRIMARY KEY (token, task_id)
+);
+CREATE INDEX IF NOT EXISTS idx_search_tokens_task ON search_tokens (task_id);
 "
 
 priv fn sql_err(err: bsqlite.Error) -> BoardError {
@@ -202,6 +209,72 @@ priv fn resolve_lane_status(mut db: bsqlite.Database, project_key: str, lane_nam
     } catch { e => fail sql_err(e) }
     if rows.is_empty() { fail validation_failed("Unknown lane '${lane_name}' for project ${project_key}.") }
     cell_str(rows, 0, 0)?
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 95u8
+}
+
+priv fn to_lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        out.push_byte(lb)
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn extract_tokens(id: str, title: str, notes: str) -> Vec<str> {
+    let combined = "${id} ${title} ${notes}"
+    let lower = to_lower_ascii(combined)
+    let tokens: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    for i in 0..lower.len() {
+        let b = lower.byte(i)
+        if is_word_byte(b) {
+            cur.push_byte(b)
+        } else if cur.len() > 0 {
+            if cur.len() >= 2 {
+                let tok = try { cur.to_str()? } catch { std.Malformed { .. } => "" }
+                if !tok.is_empty() && !tokens.contains(tok) { tokens.push(tok) }
+            }
+            cur.clear()
+        }
+    }
+    if cur.len() >= 2 {
+        let tok = try { cur.to_str()? } catch { std.Malformed { .. } => "" }
+        if !tok.is_empty() && !tokens.contains(tok) { tokens.push(tok) }
+    }
+    tokens
+}
+
+priv fn prefix_upper_bound(prefix: str) -> str {
+    if prefix.is_empty() { return "~" }
+    let out = std.bytes.Bytes.with_capacity(prefix.len())
+    for i in 0..(prefix.len() - 1) {
+        out.push_byte(prefix.byte(i))
+    }
+    let last = prefix.byte(prefix.len() - 1)
+    if last < 255u8 { out.push_byte(last + 1u8) } else { out.push_byte(255u8); out.push_byte(0u8) }
+    try { out.to_str()? } catch { std.Malformed { .. } => "${prefix}~" }
+}
+
+priv fn index_task_tokens(mut db: bsqlite.Database, task_id: str, title: str, notes: str, replace: bool) needs { std.sys.Fs } fails { BoardError } {
+    if replace {
+        let dp: Vec<bsqlite.OwnedVal> = []
+        dp.push(bsqlite.OwnedVal.text(task_id))
+        let _ = try { db.exec_params("DELETE FROM search_tokens WHERE task_id = ?1", dp.view_of())? } catch { e => fail sql_err(e) }
+    }
+    let toks = extract_tokens(task_id, title, notes)
+    for i in 0..toks.len() {
+        let ip: Vec<bsqlite.OwnedVal> = []
+        ip.push(bsqlite.OwnedVal.text(toks[i]))
+        ip.push(bsqlite.OwnedVal.text(task_id))
+        let _ = try {
+            db.exec_params("INSERT OR IGNORE INTO search_tokens (token, task_id) VALUES (?1, ?2)", ip.view_of())?
+        } catch { e => fail sql_err(e) }
+    }
 }
 
 priv fn would_create_blocks_cycle(mut db: bsqlite.Database, source_id: str, target_id: str) -> bool needs { std.sys.Fs } fails { BoardError } {
@@ -490,6 +563,7 @@ pub layer SqliteStorage(shared: std.sync.Shared<std.sync.Mutex<bsqlite.Database>
 
             let actor = (req.actor ?? "user").clone()
             record_history(mut db, HistoryChange { task_id: id.clone(), actor, field: "created", old_v: "", new_v: lane.clone(), now })?
+            index_task_tokens(mut db, id, req.title, notes, false)?
 
             Task {
                 id,
@@ -572,10 +646,11 @@ pub layer SqliteStorage(shared: std.sync.Shared<std.sync.Mutex<bsqlite.Database>
             }
             let _ = try { db.exec_params(sql, up.view_of())? } catch { e => fail sql_err(e) }
 
-            record_history(mut db, HistoryChange { task_id: id.clone(), actor: actor.clone(), field: "title", old_v: cur.title, new_v: new_title, now })?
+            record_history(mut db, HistoryChange { task_id: id.clone(), actor: actor.clone(), field: "title", old_v: cur.title, new_v: new_title.clone(), now })?
             record_history(mut db, HistoryChange { task_id: id.clone(), actor: actor.clone(), field: "lane", old_v: cur.lane, new_v: new_lane, now })?
             record_history(mut db, HistoryChange { task_id: id.clone(), actor: actor.clone(), field: "priority", old_v: cur.priority, new_v: new_priority, now })?
-            record_history(mut db, HistoryChange { task_id: id.clone(), actor, field: "notes", old_v: cur.notes, new_v: new_notes, now })?
+            record_history(mut db, HistoryChange { task_id: id.clone(), actor, field: "notes", old_v: cur.notes, new_v: new_notes.clone(), now })?
+            index_task_tokens(mut db, id, new_title, new_notes, true)?
 
             fetch_task_by_id(mut db, id)?
         }
@@ -687,24 +762,55 @@ pub layer SqliteStorage(shared: std.sync.Shared<std.sync.Mutex<bsqlite.Database>
 
     fn search_tasks(query: str, project: Option<str>, limit: u64) -> Vec<Task> fails { BoardError } {
         shared.with_mutex { mut db =>
-            let needle = "%${query}%"
             let lim: i64 = limit.to_i64()
+            let lower_q = to_lower_ascii(query)
+            let toks = extract_tokens("", lower_q, "")
+            if toks.is_empty() {
+                let needle = "%${query}%"
+                let rows = match project {
+                    .Some(proj) => {
+                        let p: Vec<bsqlite.OwnedVal> = []
+                        p.push(bsqlite.OwnedVal.text(proj))
+                        p.push(bsqlite.OwnedVal.text(needle))
+                        p.push(bsqlite.OwnedVal.Int(lim))
+                        try {
+                            db.query_params("SELECT ${TASK_SELECT_COLS} FROM tasks WHERE archived = 0 AND project_key = ?1 AND (id LIKE ?2 OR title LIKE ?2 OR notes LIKE ?2) ORDER BY updated_at DESC LIMIT ?3", p.view_of())?
+                        } catch { e => fail sql_err(e) }
+                    },
+                    .None => {
+                        let p: Vec<bsqlite.OwnedVal> = []
+                        p.push(bsqlite.OwnedVal.text(needle))
+                        p.push(bsqlite.OwnedVal.Int(lim))
+                        try {
+                            db.query_params("SELECT ${TASK_SELECT_COLS} FROM tasks WHERE archived = 0 AND (id LIKE ?1 OR title LIKE ?1 OR notes LIKE ?1) ORDER BY updated_at DESC LIMIT ?2", p.view_of())?
+                        } catch { e => fail sql_err(e) }
+                    },
+                }
+                let out: Vec<Task> = []
+                for i in 0..rows.len() { out.push(read_task_row(rows, i)?) }
+                return out
+            }
+
+            let lo = toks[0].clone()
+            let hi = prefix_upper_bound(lo)
             let rows = match project {
                 .Some(proj) => {
                     let p: Vec<bsqlite.OwnedVal> = []
+                    p.push(bsqlite.OwnedVal.text(lo))
+                    p.push(bsqlite.OwnedVal.text(hi))
                     p.push(bsqlite.OwnedVal.text(proj))
-                    p.push(bsqlite.OwnedVal.text(needle))
                     p.push(bsqlite.OwnedVal.Int(lim))
                     try {
-                        db.query_params("SELECT ${TASK_SELECT_COLS} FROM tasks WHERE archived = 0 AND project_key = ?1 AND (id LIKE ?2 OR title LIKE ?2 OR notes LIKE ?2) ORDER BY updated_at DESC LIMIT ?3", p.view_of())?
+                        db.query_params("SELECT DISTINCT t.id, t.project_key, t.number, t.title, t.notes, t.lane, t.status, t.priority, t.task_type, t.labels_json, t.due, t.commit_id, t.agent, t.agent_session, t.archived, t.created_at, t.updated_at, t.completed_at FROM search_tokens s JOIN tasks t ON t.id = s.task_id WHERE s.token >= ?1 AND s.token < ?2 AND t.archived = 0 AND t.project_key = ?3 LIMIT ?4", p.view_of())?
                     } catch { e => fail sql_err(e) }
                 },
                 .None => {
                     let p: Vec<bsqlite.OwnedVal> = []
-                    p.push(bsqlite.OwnedVal.text(needle))
+                    p.push(bsqlite.OwnedVal.text(lo))
+                    p.push(bsqlite.OwnedVal.text(hi))
                     p.push(bsqlite.OwnedVal.Int(lim))
                     try {
-                        db.query_params("SELECT ${TASK_SELECT_COLS} FROM tasks WHERE archived = 0 AND (id LIKE ?1 OR title LIKE ?1 OR notes LIKE ?1) ORDER BY updated_at DESC LIMIT ?2", p.view_of())?
+                        db.query_params("SELECT DISTINCT t.id, t.project_key, t.number, t.title, t.notes, t.lane, t.status, t.priority, t.task_type, t.labels_json, t.due, t.commit_id, t.agent, t.agent_session, t.archived, t.created_at, t.updated_at, t.completed_at FROM search_tokens s JOIN tasks t ON t.id = s.task_id WHERE s.token >= ?1 AND s.token < ?2 AND t.archived = 0 LIMIT ?3", p.view_of())?
                     } catch { e => fail sql_err(e) }
                 },
             }
