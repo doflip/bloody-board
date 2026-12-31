@@ -1,0 +1,56 @@
+namespace bloody_board_core
+
+test "project, task, claim, search, and json round-trip on bsqlite" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bb-core-test-")?
+        defer { let _ = try dir.close() }
+        let db_path = std.path.join(dir.path(), "board.db")
+        let shared = open_sqlite_db(db_path)?
+        defer close_sqlite_db(move shared)
+
+        provide { SqliteStorage(shared), Live.Noop } {
+            let proj = create_project(CreateProjectReq {
+                name: "Bloody Board",
+                key: "BB",
+            })?
+            assert proj.key == "BB"
+            assert proj.lanes.len() == 5
+
+            let t1 = create_task(CreateTaskReq {
+                project: "BB",
+                title: "Build contract-first core",
+                priority: .Some("high"),
+                task_type: .Some("feature"),
+                labels: .Some(["Core", "Plan"]),
+            })?
+            assert t1.id == "BB-1"
+            assert t1.status == "todo"
+            assert t1.labels.len() == 2
+
+            // JSON encode/decode round-trip
+            let encoded = std.json.encode(t1.clone())
+            let decoded = std.json.decode<Task>(encoded)?
+            assert decoded == t1
+
+            // Claim and conflict check
+            let c1 = claim_task("BB-1", ClaimReq { agent: "antigravity" })?
+            assert c1.task.status == "doing"
+            assert c1.task.agent == .Some("antigravity")
+            assert c1.task.agent_session == "working"
+
+            let other = try claim_task("BB-1", ClaimReq { agent: "claude" })
+            assert other.is_err()
+
+            let released = release_task("BB-1", ReleaseReq { agent: "antigravity", claim: c1.claim })?
+            assert released.agent_session == "idle"
+
+            // Search & detail
+            let hits = search_tasks("contract-first", .Some("BB"), 10)?
+            assert hits.len() == 1
+            assert hits[0].id == "BB-1"
+
+            let detail = get_task_detail("BB-1")?
+            assert detail.history.len() >= 2
+        }
+    }
+}

@@ -1,0 +1,29 @@
+namespace bloody_board_core
+
+/// Persistence contract for Bloody Board. Default implementation uses `bsqlite` in WAL mode.
+pub service Storage {
+    fn list_projects() -> Vec<Project> fails { BoardError }
+    fn get_project(key: str) -> Project fails { BoardError }
+    fn create_project(req: CreateProjectReq, now: i64) -> Project fails { BoardError }
+    fn update_project(key: str, req: UpdateProjectReq) -> Project fails { BoardError }
+
+    fn list_tasks(project: str, status_filter: Option<str>, include_archived: bool) -> Vec<Task> fails { BoardError }
+    fn get_task_detail(id: str) -> TaskDetail fails { BoardError }
+    fn create_task(req: CreateTaskReq, now: i64) -> Task fails { BoardError }
+    fn update_task(id: str, req: UpdateTaskReq, now: i64) -> Task fails { BoardError }
+    fn set_task_archived(id: str, archived: bool, actor: str, now: i64) -> Task fails { BoardError }
+
+    fn claim_task(id: str, req: ClaimReq, new_claim_token: str, now: i64) -> ClaimResult fails { BoardError }
+    fn release_task(id: str, req: ReleaseReq, now: i64) -> Task fails { BoardError }
+
+    fn search_tasks(query: str, project: Option<str>, limit: u64) -> Vec<Task> fails { BoardError }
+}
+
+/// Live domain event broadcast contract (wired to SSE in `blood/server`, no-op in CLI/tests).
+pub service Live {
+    fn emit(event_name: str, payload_json: str)
+}
+
+pub layer Live.Noop: Live {
+    fn emit(_event_name: str, _payload_json: str) {}
+}

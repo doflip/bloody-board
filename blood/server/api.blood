@@ -1,0 +1,259 @@
+namespace bloody_board_server
+
+@derive(std.Json)
+priv struct ProjectsResp {
+    projects: Vec<bloody_board_core.Project>
+}
+
+@derive(std.Json)
+priv struct ProjectResp {
+    project: bloody_board_core.Project
+}
+
+@derive(std.Json)
+priv struct TasksResp {
+    tasks: Vec<bloody_board_core.Task>
+}
+
+@derive(std.Json)
+priv struct TaskResp {
+    task: bloody_board_core.Task
+}
+
+@derive(std.Json)
+priv struct SearchResp {
+    results: Vec<bloody_board_core.Task>
+}
+
+priv fn error_status(kind: bloody_board_core.ErrorKind) -> u16 {
+    match kind {
+        .BadRequest => 400u16,
+        .NotFound => 404u16,
+        .Conflict => 409u16,
+        .ValidationFailed => 422u16,
+        .Internal => 500u16,
+    }
+}
+
+priv fn board_error_resp(err: bloody_board_core.BoardError) -> http.Response {
+    http.Response.error_json(error_status(err.kind), err.code, err.message)
+}
+
+priv fn decode_body<T: std.Json>(body: [u8]) -> T fails { http.Response } {
+    let text = try { std.text.from_utf8_slice(body)? } catch {
+        std.Malformed { .. } => fail http.Response.error_json(400, "bad_request", "Request body must be valid UTF-8.")
+    }
+    try { std.json.decode<T>(text)? } catch {
+        bad => fail http.Response.error_json(400, "invalid_json", bad.format_in(body))
+    }
+}
+
+priv fn content_type_for(path: str) -> str {
+    if path.ends_with(".js") || path.ends_with(".mjs") { return "application/javascript; charset=utf-8" }
+    if path.ends_with(".css") { return "text/css; charset=utf-8" }
+    if path.ends_with(".svg") { return "image/svg+xml" }
+    if path.ends_with(".png") { return "image/png" }
+    if path.ends_with(".html") { return "text/html; charset=utf-8" }
+    "application/octet-stream"
+}
+
+priv fn serve_static(web_dir: str, rel_path: str) -> http.Response needs { std.sys.Fs } {
+    if rel_path.contains("..") {
+        return http.Response.error_json(400, "bad_request", "Invalid path.")
+    }
+    let full = std.path.join(web_dir, rel_path)
+    let has_file = try { std.sys.Fs.exists(full)? } catch { std.sys.IoError { .. } => false }
+    if !has_file {
+        return http.Response.error_json(404, "not_found", "Asset not found.")
+    }
+    let bytes = try { std.sys.Fs.read(full)? } catch {
+        std.sys.IoError { .. } => return http.Response.error_json(500, "internal_error", "Failed to read asset.")
+    }
+    http.Response.bytes(200u16, move bytes).with_header("Content-Type", content_type_for(rel_path))
+}
+
+priv fn query_param(req: http.Request, key: str) -> Option<str> {
+    let raw = try { std.text.from_utf8_slice(req.query())? } catch { std.Malformed { .. } => return .None }
+    if raw.is_empty() { return .None }
+    let parts = raw.split("&")
+    let prefix = "${key}="
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p.starts_with(prefix) {
+            return .Some(p[prefix.len()..p.len()].clone())
+        }
+    }
+    .None
+}
+
+priv fn dispatch(web_dir: str, req: http.Request) -> http.Response
+    needs { bloody_board_core.Storage, std.sys.Clock, std.sys.Random, bloody_board_core.Live, std.sys.Fs } {
+    match req.route_id {
+        0u32 => http.Response.json(200, bloody_board_core.health_info()),
+        1u32 => {
+            match try bloody_board_core.list_projects() {
+                .Ok(projects) => http.Response.json(200, ProjectsResp { projects }),
+                .Err(e) => board_error_resp(e),
+            }
+        },
+        2u32 => {
+            let body_req = match try decode_body<bloody_board_core.CreateProjectReq>(req.body_bytes()) {
+                .Ok(v) => v,
+                .Err(r) => return r,
+            }
+            match try bloody_board_core.create_project(body_req) {
+                .Ok(project) => http.Response.json(201, ProjectResp { project }),
+                .Err(e) => board_error_resp(e),
+            }
+        },
+        3u32 => {
+            let key = req.param(0) ?? ""
+            let body_req = match try decode_body<bloody_board_core.UpdateProjectReq>(req.body_bytes()) {
+                .Ok(v) => v,
+                .Err(r) => return r,
+            }
+            match try bloody_board_core.update_project(key, body_req) {
+                .Ok(project) => http.Response.json(200, ProjectResp { project }),
+                .Err(e) => board_error_resp(e),
+            }
+        },
+        4u32 => {
+            let key = req.param(0) ?? ""
+            let status_filter = query_param(req, "status")
+            let inc_arch = (query_param(req, "archived") ?? "false") == "true"
+            match try bloody_board_core.list_tasks(key, status_filter, inc_arch) {
+                .Ok(tasks) => http.Response.json(200, TasksResp { tasks }),
+                .Err(e) => board_error_resp(e),
+            }
+        },
+        5u32 => {
+            let id = req.param(0) ?? ""
+            match try bloody_board_core.get_task_detail(id) {
+                .Ok(detail) => http.Response.json(200, detail),
+                .Err(e) => board_error_resp(e),
+            }
+        },
+        6u32 => {
+            let body_req = match try decode_body<bloody_board_core.CreateTaskReq>(req.body_bytes()) {
+                .Ok(v) => v,
+                .Err(r) => return r,
+            }
+            match try bloody_board_core.create_task(body_req) {
+                .Ok(task) => http.Response.json(201, TaskResp { task }),
+                .Err(e) => board_error_resp(e),
+            }
+        },
+        7u32 => {
+            let id = req.param(0) ?? ""
+            let body_req = match try decode_body<bloody_board_core.UpdateTaskReq>(req.body_bytes()) {
+                .Ok(v) => v,
+                .Err(r) => return r,
+            }
+            match try bloody_board_core.update_task(id, body_req) {
+                .Ok(task) => http.Response.json(200, TaskResp { task }),
+                .Err(e) => board_error_resp(e),
+            }
+        },
+        8u32 => {
+            let id = req.param(0) ?? ""
+            match try bloody_board_core.archive_task(id, "user") {
+                .Ok(task) => http.Response.json(200, TaskResp { task }),
+                .Err(e) => board_error_resp(e),
+            }
+        },
+        9u32 => {
+            let id = req.param(0) ?? ""
+            match try bloody_board_core.restore_task(id, "user") {
+                .Ok(task) => http.Response.json(200, TaskResp { task }),
+                .Err(e) => board_error_resp(e),
+            }
+        },
+        10u32 => {
+            let id = req.param(0) ?? ""
+            let body_req = match try decode_body<bloody_board_core.ClaimReq>(req.body_bytes()) {
+                .Ok(v) => v,
+                .Err(r) => return r,
+            }
+            match try bloody_board_core.claim_task(id, body_req) {
+                .Ok(res) => http.Response.json(200, res),
+                .Err(e) => board_error_resp(e),
+            }
+        },
+        11u32 => {
+            let id = req.param(0) ?? ""
+            let body_req = match try decode_body<bloody_board_core.ReleaseReq>(req.body_bytes()) {
+                .Ok(v) => v,
+                .Err(r) => return r,
+            }
+            match try bloody_board_core.release_task(id, body_req) {
+                .Ok(task) => http.Response.json(200, TaskResp { task }),
+                .Err(e) => board_error_resp(e),
+            }
+        },
+        12u32 => {
+            let q = query_param(req, "q") ?? ""
+            let proj = query_param(req, "project")
+            let lim = match query_param(req, "limit") {
+                .Some(s) => try { std.num.parse_u64(s)? } catch { std.Malformed { .. } | std.Overflow { .. } => 20u64 },
+                .None => 20u64,
+            }
+            match try bloody_board_core.search_tasks(q, proj, lim) {
+                .Ok(results) => http.Response.json(200, SearchResp { results }),
+                .Err(e) => board_error_resp(e),
+            }
+        },
+        13u32 => {
+            let index_path = std.path.join(web_dir, "index.html")
+            let has_index = try { std.sys.Fs.exists(index_path)? } catch { std.sys.IoError { .. } => false }
+            if has_index {
+                serve_static(web_dir, "index.html")
+            } else {
+                http.Response.text(200, "Bloody Board API is running. Build web/ or run ./bb dev.")
+            }
+        },
+        14u32 => {
+            let file = req.param(0) ?? ""
+            serve_static(web_dir, std.path.join("assets", file))
+        },
+        15u32 => {
+            let metrics_path = "bench/results.json"
+            let has_metrics = try { std.sys.Fs.exists(metrics_path)? } catch { std.sys.IoError { .. } => false }
+            if !has_metrics {
+                return http.Response.text(200u16, r#"{"available":false,"results":[]}"#).with_header("Content-Type", "application/json; charset=utf-8")
+            }
+            let raw = try { std.sys.Fs.read_text(metrics_path)? } catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => return http.Response.text(200u16, r#"{"available":false,"results":[]}"#).with_header("Content-Type", "application/json; charset=utf-8")
+            }
+            http.Response.text(200u16, move raw).with_header("Content-Type", "application/json; charset=utf-8")
+        },
+        _ => http.Response.error_json(404, "not_found", "Route not found."),
+    }
+}
+
+pub layer BoardApp(web_dir: str): http.App needs { bloody_board_core.Storage, std.sys.Clock, std.sys.Random, bloody_board_core.Live, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/api/health", 0u32)?
+        b.add(.Get, "/api/projects", 1u32)?
+        b.add(.Post, "/api/projects", 2u32)?
+        b.add(.Patch, "/api/projects/{key}", 3u32)?
+        b.add(.Get, "/api/projects/{key}/tasks", 4u32)?
+        b.add(.Get, "/api/tasks/{id}", 5u32)?
+        b.add(.Post, "/api/tasks", 6u32)?
+        b.add(.Patch, "/api/tasks/{id}", 7u32)?
+        b.add(.Post, "/api/tasks/{id}/archive", 8u32)?
+        b.add(.Post, "/api/tasks/{id}/restore", 9u32)?
+        b.add(.Post, "/api/tasks/{id}/claim", 10u32)?
+        b.add(.Post, "/api/tasks/{id}/release", 11u32)?
+        b.add(.Get, "/api/search", 12u32)?
+        b.add(.Get, "/", 13u32)?
+        b.add(.Get, "/assets/{file}", 14u32)?
+        b.add(.Get, "/api/metrics", 15u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) {
+            return res
+        }
+        dispatch(web_dir, req)
+    }
+}

@@ -1,8 +1,0 @@
-Package {
-    name: "bloody_board_web"
-    entry: "bloody_board_web.main"
-    deps: [
-        Dep { name: "bloody_board_core", source: .Path { path: "../core" }, caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true },
-        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
-    ]
-}

@@ -1,6 +1,0 @@
-/// OpenBoard JSON compatibility contract tests for the Blood port.
-Package {
-    name: "bloody_board_compat"
-    src: "."
-    test_caps: [.Fs]
-}

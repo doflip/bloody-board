@@ -1,722 +1,178 @@
 namespace bloody_board_core
 
-// Persistent identities are opaque. Adapters allocate them; the domain never parses or rewrites them.
-// Logical scalar representations: ProjectId, LaneId, TaskId, LabelId, ModuleId and ChangeId are
-// opaque str; ProjectKey and CalendarDate are validated str; TaskNumber and Timestamp are i64;
-// Markdown is str. Validation is explicit so malformed input fails instead of trapping.
-
-@derive(Copy, Eq, Show)
-pub enum TaskStatus {
-    Backlog
-    Todo
-    Doing
-    Done
+@derive(std.Json, Eq, Show)
+pub struct Lane {
+    pub id: str
+    pub name: str
+    pub status: str
+    pub sort_order: i64
 }
 
-@derive(Copy, Eq, Show)
-pub enum Priority {
-    NoPriority
-    Low
-    Medium
-    High
-    Urgent
+@derive(std.Json, Eq, Show)
+pub struct Project {
+    pub key: str
+    pub name: str
+    pub notes: str
+    pub repository: Option<str>
+    pub next_number: i64
+    pub created_at: i64
+    pub lanes: Vec<Lane>
 }
 
-@derive(Copy, Eq, Show)
-pub enum TaskKind {
-    Task
-    Bug
-    Feature
-    Improvement
+@derive(std.Json, Eq, Show)
+pub struct Task {
+    pub id: str
+    pub project: str
+    pub number: i64
+    pub title: str
+    pub notes: str
+    pub lane: str
+    pub status: str
+    pub priority: str
+    pub task_type: str
+    pub labels: Vec<str>
+    pub due: Option<str>
+    pub commit_id: Option<str>
+    pub agent: Option<str>
+    pub agent_session: str
+    pub archived: bool
+    pub created_at: i64
+    pub updated_at: i64
+    pub completed_at: Option<i64>
 }
 
-@derive(Copy, Eq, Show)
-pub enum ThemeMode {
-    Auto
-    Light
-    Dark
+@derive(std.Json, Eq, Show)
+pub struct HistoryEntry {
+    pub id: i64
+    pub task_id: str
+    pub actor: str
+    pub field: str
+    pub old_value: str
+    pub new_value: str
+    pub created_at: i64
 }
 
-// Absent is the empty wire value. Working and Blocked are the only holding sessions.
-@derive(Copy, Eq, Show)
-pub enum AgentSession {
-    Absent
-    Working
-    Blocked
-    Idle
+@derive(std.Json, Eq, Show)
+pub struct TaskLink {
+    pub id: i64
+    pub source_id: str
+    pub kind: str
+    pub target: str
+    pub created_at: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TaskDetail {
+    pub task: Task
+    pub history: Vec<HistoryEntry>
+    pub links: Vec<TaskLink>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CreateProjectReq {
+    pub name: str
+    pub key: str
+    pub repository: Option<str> = .None
+    pub notes: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UpdateProjectReq {
+    pub name: Option<str> = .None
+    pub repository: Option<str> = .None
+    pub clear_repository: bool = false
+    pub notes: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CreateTaskReq {
+    pub project: str
+    pub title: str
+    pub notes: Option<str> = .None
+    pub lane: Option<str> = .None
+    pub priority: Option<str> = .None
+    pub task_type: Option<str> = .None
+    pub labels: Option<Vec<str>> = .None
+    pub due: Option<str> = .None
+    pub actor: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UpdateTaskReq {
+    pub title: Option<str> = .None
+    pub notes: Option<str> = .None
+    pub append_notes: Option<str> = .None
+    pub lane: Option<str> = .None
+    pub priority: Option<str> = .None
+    pub task_type: Option<str> = .None
+    pub labels: Option<Vec<str>> = .None
+    pub due: Option<str> = .None
+    pub clear_due: bool = false
+    pub commit_id: Option<str> = .None
+    pub clear_commit_id: bool = false
+    pub actor: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ClaimReq {
+    pub agent: str
+    pub claim: Option<str> = .None
+    pub force: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReleaseReq {
+    pub agent: str
+    pub claim: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ClaimResult {
+    pub task: Task
+    pub claim: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HealthInfo {
+    pub ok: bool
+    pub version: str
+    pub protocol: u64
+    pub storage: str
+    pub blood_version: str
 }
 
 @derive(Copy, Eq, Show)
 pub enum ErrorKind {
-    InvalidInput
+    BadRequest
     NotFound
-    Storage
-    Import
-    BadCall
     Conflict
-    Unsupported
-    Panic
-}
-
-/// Context of a refused checked save: every field (wire name) edited differently by the caller and
-/// another writer, plus the task as currently stored.
-@derive(Eq, Show)
-pub struct TaskConflict {
-    pub fields: Vec<str>
-    pub current: Task
+    ValidationFailed
+    Internal
 }
 
 @derive(Eq, Show)
-pub struct Error {
+pub struct BoardError {
     pub kind: ErrorKind
+    pub code: str
     pub message: str
-    pub id: Option<str> = .None
-    pub field: Option<str> = .None
-    pub conflict: Option<TaskConflict> = .None
-    /// The commit to look up before trying again; see git.blood. No caller outside gets one.
-    priv lookup: Option<CommitLookup> = .None
 }
 
-@derive(Eq, Show)
-pub struct Project {
-    pub id: str
-    pub name: str
-    pub key: str
-    pub notes: str = ""
-    pub archived: bool = false
-    pub sort_order: i64
-    pub created_at: i64
-    pub icon: str = ""
-    pub color: str = ""
-    pub theme_colors: Vec<str> = []
-    pub theme_mode: ThemeMode = .Auto
-    pub theme_intensity: i64 = 50
-    pub theme_grain: i64 = 0
+pub fn bad_request(message: str) -> BoardError {
+    BoardError { kind: .BadRequest, code: "bad_request", message: message.clone() }
 }
 
-@derive(Eq, Show)
-pub struct NewProject {
-    pub name: str
-    pub key: str = ""
-    pub icon: str = ""
-    pub color: str = ""
-    pub theme_colors: Vec<str> = []
-    pub theme_mode: ThemeMode = .Auto
-    pub theme_intensity: i64 = 50
-    pub theme_grain: i64 = 0
+pub fn not_found(message: str) -> BoardError {
+    BoardError { kind: .NotFound, code: "not_found", message: message.clone() }
 }
 
-@derive(Eq, Show)
-pub struct Lane {
-    pub id: str
-    pub project_id: str
-    pub name: str
-    pub status: TaskStatus
-    pub sort_order: i64
+pub fn conflict(message: str) -> BoardError {
+    BoardError { kind: .Conflict, code: "conflict", message: message.clone() }
 }
 
-@derive(Eq, Show)
-pub struct Label {
-    pub id: str
-    pub project_id: str
-    pub name: str
-    pub color: str
-    pub sort_order: i64
+pub fn validation_failed(message: str) -> BoardError {
+    BoardError { kind: .ValidationFailed, code: "validation_failed", message: message.clone() }
 }
 
-@derive(Eq, Show)
-pub struct Module {
-    pub id: str
-    pub project_id: str
-    pub name: str
-    pub description: str = ""
-    pub sort_order: i64
-    pub archived: bool = false
-}
-
-/// An imported cycle, kept so that a task's `cycle_id` keeps naming something. There are no cycle
-/// operations yet.
-@derive(Eq, Show)
-pub struct Cycle {
-    pub id: str
-    pub project_id: str
-    pub name: str
-    pub start_date: str
-    pub end_date: str
-    pub sort_order: i64
-}
-
-@derive(Eq, Show)
-pub struct Task {
-    pub id: str
-    pub project_id: str
-    pub lane_id: str
-    pub number: i64
-    pub title: str
-    pub notes: str = ""
-    pub status: TaskStatus
-    pub priority: Priority = .NoPriority
-    pub due_date: Option<str> = .None
-    pub sort_order: i64
-    pub created_at: i64
-    pub completed_at: Option<i64> = .None
-    pub label_ids: Vec<str> = []
-    pub kind: TaskKind = .Task
-    /// Reserved opaque compatibility field; no cycle behavior is implemented here.
-    pub cycle_id: Option<str> = .None
-    pub module_id: Option<str> = .None
-    /// The full id of a Git commit, and Git's time for it. See git.blood.
-    pub commit_id: Option<str> = .None
-    pub commit_date: Option<str> = .None
-    pub archived_at: Option<i64> = .None
-    pub agent: str = ""
-    pub agent_session: AgentSession = .Absent
-}
-
-@derive(Copy, Eq, Show)
-pub enum LinkKind {
-    /// The source task blocks the target task.
-    Blocks
-    Relates
-    Evidence
-}
-
-/// A link from a task to another task (`target_item`), or to a URL or file path as evidence
-/// (`target_ref`).
-@derive(Eq, Show)
-pub struct ItemLink {
-    pub id: str
-    pub source_item: str
-    pub kind: LinkKind
-    pub target_item: Option<str> = .None
-    pub target_ref: Option<str> = .None
-    pub created_at: i64
-}
-
-pub const MAX_THEME_COLORS: u64 = 3
-
-priv const DEFAULT_LANE_NAMES: [str; 4] = ["Backlog", "To Do", "In Progress", "Done"]
-priv const DEFAULT_LANE_STATUSES: [TaskStatus; 4] = [.Backlog, .Todo, .Doing, .Done]
-priv const PROJECT_COLORS: [str; 8] = ["indigo", "blue", "teal", "green", "orange", "pink", "purple", "red"]
-priv const LABEL_COLORS: [str; 10] = ["indigo", "blue", "teal", "green", "yellow", "orange", "red", "pink", "purple", "gray"]
-
-priv fn invalid(message: str) -> Error {
-    Error { kind: .InvalidInput, message: message.clone() }
-}
-
-priv fn require_id(value: str, field: str) fails { Error } {
-    if value.trim().is_empty() {
-        fail invalid("${field} cannot be empty.")
-    }
-}
-
-/// Trim a required name or title without accepting whitespace-only input.
-pub fn required_text(value: str, field: str) -> str fails { Error } {
-    let trimmed = value.trim()
-    if trimmed.is_empty() {
-        fail invalid("${field} cannot be empty.")
-    } else {
-        trimmed
-    }
-}
-
-pub fn error_kind_text(kind: ErrorKind) -> str {
-    match kind {
-        .InvalidInput => "invalid_input",
-        .NotFound => "not_found",
-        .Storage => "storage",
-        .Import => "import",
-        .BadCall => "bad_call",
-        .Conflict => "conflict",
-        .Unsupported => "unsupported",
-        .Panic => "panic",
-    }
-}
-
-pub fn task_status_text(status: TaskStatus) -> str {
-    match status {
-        .Backlog => "backlog",
-        .Todo => "todo",
-        .Doing => "doing",
-        .Done => "done",
-    }
-}
-
-pub fn parse_task_status(value: str) -> Option<TaskStatus> {
-    if value == "backlog" { Option.Some(TaskStatus.Backlog) }
-    else if value == "todo" { Option.Some(TaskStatus.Todo) }
-    else if value == "doing" { Option.Some(TaskStatus.Doing) }
-    else if value == "done" { Option.Some(TaskStatus.Done) }
-    else { Option.None }
-}
-
-pub fn priority_text(priority: Priority) -> str {
-    match priority {
-        .NoPriority => "none",
-        .Low => "low",
-        .Medium => "medium",
-        .High => "high",
-        .Urgent => "urgent",
-    }
-}
-
-/// The name people see, in history too.
-pub fn priority_name(priority: Priority) -> str {
-    match priority {
-        .NoPriority => "No priority",
-        .Low => "Low",
-        .Medium => "Medium",
-        .High => "High",
-        .Urgent => "Urgent",
-    }
-}
-
-pub fn parse_priority(value: str) -> Option<Priority> {
-    if value == "none" || value == "normal" { Option.Some(Priority.NoPriority) }
-    else if value == "low" { Option.Some(Priority.Low) }
-    else if value == "medium" { Option.Some(Priority.Medium) }
-    else if value == "high" { Option.Some(Priority.High) }
-    else if value == "urgent" { Option.Some(Priority.Urgent) }
-    else { Option.None }
-}
-
-pub fn task_kind_text(kind: TaskKind) -> str {
-    match kind {
-        .Task => "task",
-        .Bug => "bug",
-        .Feature => "feature",
-        .Improvement => "improvement",
-    }
-}
-
-/// The name people see, in history too.
-pub fn task_kind_name(kind: TaskKind) -> str {
-    match kind {
-        .Task => "Task",
-        .Bug => "Bug",
-        .Feature => "Feature",
-        .Improvement => "Improvement",
-    }
-}
-
-pub fn parse_task_kind(value: str) -> Option<TaskKind> {
-    if value == "task" { Option.Some(TaskKind.Task) }
-    else if value == "bug" { Option.Some(TaskKind.Bug) }
-    else if value == "feature" { Option.Some(TaskKind.Feature) }
-    else if value == "improvement" { Option.Some(TaskKind.Improvement) }
-    else { Option.None }
-}
-
-pub fn link_kind_text(kind: LinkKind) -> str {
-    match kind {
-        .Blocks => "blocks",
-        .Relates => "relates",
-        .Evidence => "evidence",
-    }
-}
-
-pub fn parse_link_kind(value: str) -> Option<LinkKind> {
-    if value == "blocks" { Option.Some(LinkKind.Blocks) }
-    else if value == "relates" { Option.Some(LinkKind.Relates) }
-    else if value == "evidence" { Option.Some(LinkKind.Evidence) }
-    else { Option.None }
-}
-
-pub fn theme_mode_text(mode: ThemeMode) -> str {
-    match mode {
-        .Auto => "auto",
-        .Light => "light",
-        .Dark => "dark",
-    }
-}
-
-pub fn parse_theme_mode(value: str) -> Option<ThemeMode> {
-    if value == "auto" { Option.Some(ThemeMode.Auto) }
-    else if value == "light" { Option.Some(ThemeMode.Light) }
-    else if value == "dark" { Option.Some(ThemeMode.Dark) }
-    else { Option.None }
-}
-
-pub fn agent_session_text(session: AgentSession) -> str {
-    match session {
-        .Absent => "",
-        .Working => "working",
-        .Blocked => "blocked",
-        .Idle => "idle",
-    }
-}
-
-pub fn parse_agent_session(value: str) -> Option<AgentSession> {
-    if value == "" { Option.Some(AgentSession.Absent) }
-    else if value == "working" { Option.Some(AgentSession.Working) }
-    else if value == "blocked" { Option.Some(AgentSession.Blocked) }
-    else if value == "idle" { Option.Some(AgentSession.Idle) }
-    else { Option.None }
-}
-
-pub fn agent_session_holds(session: AgentSession) -> bool {
-    session is .Working | .Blocked
-}
-
-/// Normalize and validate the short, uppercase project key used in display ids.
-pub fn normalize_project_key(value: str) -> str fails { Error } {
-    let key = std.text.ascii_upper_str(value.trim())
-    if key.len() == 0 || key.len() > 5 {
-        fail invalid("A project key is 1 to 5 letters or digits and starts with a letter.")
-    }
-    if !std.text.is_ascii_alpha(key.byte(0)) {
-        fail invalid("A project key is 1 to 5 letters or digits and starts with a letter.")
-    }
-    for i in 0..key.len() {
-        if !std.text.is_ascii_alnum(key.byte(i)) {
-            fail invalid("A project key is 1 to 5 letters or digits and starts with a letter.")
-        }
-    }
-    key
-}
-
-/// Suggest a key using OpenBoard's ASCII word-initial rule, with PRJ as the safe fallback.
-pub fn suggest_project_key(name: str) -> str {
-    let words: Vec<str> = []
-    let word = std.text.with_capacity(16)
-    for i in 0..name.len() {
-        let c: u8 = name.byte(i)
-        if std.text.is_ascii_alnum(c) {
-            std.text.push_byte(mut word, c)
-        } else if !word.is_empty() {
-            words.push(word)
-            word = std.text.with_capacity(16)
-        }
-    }
-    if !word.is_empty() {
-        words.push(word)
-    }
-    let raw = std.text.with_capacity(5)
-    if words.len() == 1 {
-        let one = words[0]
-        let count = if one.len() < 3 { one.len() } else { 3 }
-        for i in 0..count {
-            let c: u8 = one.byte(i)
-            if c < 128 {
-                std.text.push_byte(mut raw, c)
-            }
-        }
-    } else {
-        for one in words {
-            if raw.len() >= 5 { break }
-            if !one.is_empty() {
-                let c: u8 = one.byte(0)
-                if c < 128 {
-                    std.text.push_byte(mut raw, c)
-                }
-            }
-        }
-    }
-    let key = std.text.ascii_upper_str(raw)
-    if key.is_empty() || !std.text.is_ascii_alpha(key.byte(0)) { "PRJ" } else { key }
-}
-
-/// Resolve a draft's optional key; uniqueness is checked by the project collection/store boundary.
-pub fn project_key_for_draft(name: str, key: str) -> str fails { Error } {
-    let trimmed_name = required_text(name, "Project name")?
-    if key.trim().is_empty() {
-        suggest_project_key(trimmed_name)
-    } else {
-        normalize_project_key(key)?
-    }
-}
-
-pub fn validate_task_number(number: i64) -> i64 fails { Error } {
-    if number <= 0 {
-        fail invalid("Task number must be positive.")
-    } else {
-        number
-    }
-}
-
-/// Build the display/lookup form without changing the opaque str.
-pub fn display_task_id(key: str, number: i64) -> str fails { Error } {
-    let normalized_key = normalize_project_key(key)?
-    let normalized_number = validate_task_number(number)?
-    "${normalized_key}-${normalized_number}"
-}
-
-priv fn decimal_at(value: str, at: u64) -> u64 {
-    (value.byte(at) - '0').to_u64()
-}
-
-priv fn days_in_month(year: u64, month: u64) -> u64 {
-    if month == 2 {
-        if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 }
-    } else if month == 4 || month == 6 || month == 9 || month == 11 {
-        30
-    } else {
-        31
-    }
-}
-
-priv fn date_is_valid(value: str) -> bool {
-    if value.len() != 10 { return false }
-    for i in 0..value.len() {
-        let c: u8 = value.byte(i)
-        if i == 4 || i == 7 {
-            if c != '-' { return false }
-        } else if !std.text.is_ascii_digit(c) {
-            return false
-        }
-    }
-    let year: u64 = decimal_at(value, 0) * 1000 + decimal_at(value, 1) * 100
-        + decimal_at(value, 2) * 10 + decimal_at(value, 3)
-    let month: u64 = decimal_at(value, 5) * 10 + decimal_at(value, 6)
-    let day: u64 = decimal_at(value, 8) * 10 + decimal_at(value, 9)
-    if month < 1 || month > 12 || day == 0 { return false }
-    day <= days_in_month(year, month)
-}
-
-/// Validate a calendar date and return it unchanged for use in a domain record.
-pub fn validate_calendar_date(value: str) -> str fails { Error } {
-    if !date_is_valid(value) {
-        fail invalid("${value} is not a date in YYYY-MM-DD form.")
-    } else {
-        value.clone()
-    }
-}
-
-/// Normalize theme colors to upper-case #RRGGBB and enforce the three-color limit.
-pub fn normalize_theme_colors(colors: Vec<str>) -> Vec<str> fails { Error } {
-    if colors.len() > MAX_THEME_COLORS {
-        fail invalid("A theme has at most 3 colors.")
-    }
-    let normalized: Vec<str> = []
-    for color in colors {
-        let value = std.text.ascii_upper_str(color.trim())
-        if value.len() != 7 || !value.starts_with("#") {
-            fail invalid("${value} is not a #RRGGBB color.")
-        }
-        for i in 1..value.len() {
-            if !std.text.is_ascii_hexdigit(value.byte(i)) {
-                fail invalid("${value} is not a #RRGGBB color.")
-            }
-        }
-        normalized.push(value)
-    }
-    normalized
-}
-
-pub fn default_project_color(project_count: u64) -> str {
-    PROJECT_COLORS[project_count % PROJECT_COLORS.len()].clone()
-}
-
-/// Resolve an optional draft color using the same rotation as project creation.
-pub fn project_color_for_draft(color: str, project_count: u64) -> str {
-    let trimmed_color = color.trim()
-    if trimmed_color.is_empty() { default_project_color(project_count) } else { trimmed_color }
-}
-
-pub fn normalize_label_color(value: str) -> str fails { Error } {
-    let color = std.text.ascii_lower_str(value.trim())
-    for token in LABEL_COLORS {
-        if color == token { return color.clone() }
-    }
-    fail invalid("${value} is not a label palette color.")
-}
-
-/// Validate and normalize editable project fields; identity and creation metadata are preserved.
-pub fn normalize_project(project: Project) -> Project fails { Error } {
-    require_id(project.id, "Project id")?
-    let name = required_text(project.name, "Project name")?
-    let key = normalize_project_key(project.key)?
-    let icon = project.icon.trim()
-    let color = project.color.trim()
-    let theme_colors = normalize_theme_colors(project.theme_colors)?
-    Project {
-        name,
-        key,
-        icon,
-        color,
-        theme_colors,
-        theme_intensity: std.num.clamp(project.theme_intensity, 0, 100),
-        theme_grain: std.num.clamp(project.theme_grain, 0, 100),
-        ..project.clone()
-    }
-}
-
-/// Validate project collection identity and key uniqueness without imposing a store.
-pub fn normalize_projects(projects: Vec<Project>) -> Vec<Project> fails { Error } {
-    let normalized: Vec<Project> = []
-    for project in projects {
-        let item = normalize_project(project)?
-        for existing in normalized {
-            if existing.id == item.id {
-                fail invalid("Project id appears twice.")
-            }
-            if existing.key == item.key {
-                fail invalid("Another project already uses the key ${item.key}.")
-            }
-        }
-        normalized.push(item)
-    }
-    normalized
-}
-
-pub fn normalize_lane(lane: Lane) -> Lane fails { Error } {
-    require_id(lane.id, "Lane id")?
-    require_id(lane.project_id, "Project id")?
-    let name = required_text(lane.name, "Lane name")?
-    Lane { name, ..lane.clone() }
-}
-
-/// Validate a project's lane collection, including its singular, first Backlog lane.
-pub fn normalize_project_lanes(project_id: str, lanes: Vec<Lane>) -> Vec<Lane> fails { Error } {
-    require_id(project_id, "Project id")?
-    let normalized: Vec<Lane> = []
-    let backlog_count: u64 = 0
-    for lane in lanes {
-        if lane.project_id != project_id {
-            fail invalid("A lane must belong to its owning project.")
-        }
-        let item = normalize_lane(lane)?
-        for existing in normalized {
-            if existing.id == item.id {
-                fail invalid("Lane id appears twice.")
-            }
-        }
-        if item.status == .Backlog {
-            backlog_count += 1
-        }
-        normalized.push(item)
-    }
-    if backlog_count != 1 {
-        fail invalid("A project must have exactly one Backlog lane.")
-    }
-    if normalized.len() > 0 && normalized[0].status != .Backlog {
-        fail invalid("The Backlog lane must be first.")
-    }
-    normalized
-}
-
-/// Construct the four default lane records with adapter-supplied stable ids.
-/// Atomic creation remains the store's responsibility.
-pub fn default_lanes(project_id: str, ids: Vec<str>) -> Vec<Lane> fails { Error } {
-    require_id(project_id, "Project id")?
-    if ids.len() != 4 {
-        fail invalid("Four default lane ids are required.")
-    }
-    let lanes: Vec<Lane> = []
-    for i in 0..4 {
-        require_id(ids[i], "Lane id")?
-        lanes.push(Lane {
-            id: ids[i].clone(),
-            project_id: project_id.clone(),
-            name: DEFAULT_LANE_NAMES[i].clone(),
-            status: DEFAULT_LANE_STATUSES[i],
-            sort_order: i.to_i64(),
-        })
-    }
-    normalize_project_lanes(project_id, lanes)?
-}
-
-/// Only non-Backlog lanes may change status; Backlog is immutable.
-pub fn validate_lane_status_transition(current: TaskStatus, next: TaskStatus) -> TaskStatus fails { Error } {
-    if current == .Backlog || next == .Backlog {
-        fail invalid("The backlog stays the backlog; other lanes cannot become Backlog.")
-    } else {
-        next
-    }
-}
-
-pub fn normalize_label(label: Label) -> Label fails { Error } {
-    require_id(label.id, "Label id")?
-    require_id(label.project_id, "Project id")?
-    let name = required_text(label.name, "Label name")?
-    let color = normalize_label_color(label.color)?
-    Label { name, color, ..label.clone() }
-}
-
-pub fn normalize_module(module: Module) -> Module fails { Error } {
-    require_id(module.id, "Module id")?
-    require_id(module.project_id, "Project id")?
-    let name = required_text(module.name, "Module name")?
-    let description = module.description.trim()
-    Module { name, description, ..module.clone() }
-}
-
-/// Remove duplicate assignments while preserving first-seen order and checking project ownership.
-pub fn normalize_task_labels(project_id: str, label_ids: Vec<str>, labels: Vec<Label>) -> Vec<str> fails { Error } {
-    require_id(project_id, "Project id")?
-    let normalized: Vec<str> = []
-    for id in label_ids {
-        require_id(id, "Label id")?
-        let found = false
-        for label in labels {
-            if label.id == id {
-                if label.project_id != project_id {
-                    fail invalid("A task label must belong to the task's project.")
-                }
-                found = true
-            }
-        }
-        if !found {
-            fail invalid("A task label does not exist.")
-        }
-        if !normalized.contains(id) {
-            normalized.push(id.clone())
-        }
-    }
-    normalized
-}
-
-/// Validate a task against its lane and related records, and normalize its editable text and labels.
-pub fn normalize_task(task: Task, lane: Lane, labels: Vec<Label>, module: Option<Module>) -> Task fails { Error } {
-    require_id(task.id, "Task id")?
-    require_id(task.project_id, "Project id")?
-    require_id(task.lane_id, "Lane id")?
-    let number = validate_task_number(task.number)?
-    let title = required_text(task.title, "Task title")?
-    if task.project_id != lane.project_id || task.lane_id != lane.id {
-        fail invalid("A task lane must belong to the task's project.")
-    }
-    if task.status != lane.status {
-        fail invalid("A task status must match its lane.")
-    }
-    if task.due_date is .Some(date) && !date_is_valid(date) {
-        fail invalid("${date} is not a date in YYYY-MM-DD form.")
-    }
-    let label_ids = normalize_task_labels(task.project_id, task.label_ids, labels)?
-    if task.module_id is .Some(id) {
-        require_id(id, "Module id")?
-        let valid = if module is .Some(item) {
-            item.id == id && item.project_id == task.project_id
-        } else {
-            false
-        }
-        if !valid {
-            fail invalid("A task module must belong to the task's project.")
-        }
-    }
-    if task.status != .Done && task.completed_at.is_some() {
-        fail invalid("A task outside Done cannot have a completion timestamp.")
-    }
-    Task { number, title, label_ids, ..task.clone() }
-}
-
-priv fn with_status(task: Task, status: TaskStatus, at: i64) -> Task {
-    let completed_at: Option<i64> = if task.status == .Done && status == .Done {
-        task.completed_at
-    } else if status == .Done {
-        Option.Some(at)
-    } else {
-        Option.None
-    }
-    Task { status, completed_at, ..task.clone() }
-}
-
-/// Move to a same-project lane, deriving status and completion metadata together.
-pub fn move_to_lane(task: Task, lane: Lane, at: i64) -> Task fails { Error } {
-    let normalized_lane = normalize_lane(lane)?
-    if task.project_id != normalized_lane.project_id {
-        fail invalid("A task can only move to a lane in its own project.")
-    }
-    let moved = Task { lane_id: normalized_lane.id.clone(), ..task.clone() }
-    with_status(moved, normalized_lane.status, at)
+pub fn internal_error(message: str) -> BoardError {
+    BoardError { kind: .Internal, code: "internal_error", message: message.clone() }
 }

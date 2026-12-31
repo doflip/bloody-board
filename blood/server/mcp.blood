@@ -1,0 +1,111 @@
+namespace bloody_board_server
+
+@derive(std.Json)
+priv struct McpListTasksArgs {
+    project: str
+    status: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct McpCreateTaskArgs {
+    project: str
+    title: str
+    notes: Option<str> = .None
+    priority: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct McpClaimTaskArgs {
+    id: str
+    agent: str
+}
+
+@derive(std.Json)
+priv struct McpReleaseTaskArgs {
+    id: str
+    agent: str
+    claim: str
+}
+
+priv fn ok_json<T: std.Json>(v: T) -> mcp.Tool.Result {
+    mcp.Tool.Result.text(std.json.encode(v))
+}
+
+priv fn err_board(e: bloody_board_core.BoardError) -> mcp.Tool.Result {
+    mcp.Tool.Result.error("${e.code}: ${e.message}")
+}
+
+pub fn run_mcp() -> u8 needs { std.sys.Stdio, bloody_board_core.Storage, std.sys.Clock, std.sys.Random, bloody_board_core.Live } {
+    try {
+        let s_empty = mcp.Schema.parse(r#"{"type":"object","properties":{}}"#)?
+        let s_list_tasks = mcp.Schema.parse(r#"{"type":"object","properties":{"project":{"type":"string"},"status":{"type":"string"}},"required":["project"]}"#)?
+        let s_create_task = mcp.Schema.parse(r#"{"type":"object","properties":{"project":{"type":"string"},"title":{"type":"string"},"notes":{"type":"string"},"priority":{"type":"string"}},"required":["project","title"]}"#)?
+        let s_claim = mcp.Schema.parse(r#"{"type":"object","properties":{"id":{"type":"string"},"agent":{"type":"string"}},"required":["id","agent"]}"#)?
+        let s_release = mcp.Schema.parse(r#"{"type":"object","properties":{"id":{"type":"string"},"agent":{"type":"string"},"claim":{"type":"string"}},"required":["id","agent","claim"]}"#)?
+
+        let catalog = mcp.Catalog.new(
+            tools: [
+                mcp.Tool.new("list_projects", "List all projects on the board.", move s_empty),
+                mcp.Tool.new("list_tasks", "List tasks in a project.", move s_list_tasks),
+                mcp.Tool.new("create_task", "Create a new task.", move s_create_task),
+                mcp.Tool.new("claim_task", "Claim a task for an agent.", move s_claim),
+                mcp.Tool.new("release_task", "Release a claimed task.", move s_release),
+            ],
+        )?
+        let session = mcp.Session.new(mcp.Session.Config.new("bloody-board", "0.1.0"), move catalog)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            match move event {
+                .CallTool(call) => {
+                    let out = match call.name {
+                        "list_projects" => match try bloody_board_core.list_projects() {
+                            .Ok(ps) => ok_json(ps),
+                            .Err(e) => err_board(e),
+                        },
+                        "list_tasks" => match try call.decode<McpListTasksArgs>() {
+                            .Ok(a) => match try bloody_board_core.list_tasks(a.project, a.status, false) {
+                                .Ok(ts) => ok_json(ts),
+                                .Err(e) => err_board(e),
+                            },
+                            .Err(bad) => mcp.Tool.Result.error(bad.format()),
+                        },
+                        "create_task" => match try call.decode<McpCreateTaskArgs>() {
+                            .Ok(a) => match try bloody_board_core.create_task(bloody_board_core.CreateTaskReq {
+                                project: a.project,
+                                title: a.title,
+                                notes: a.notes,
+                                priority: a.priority,
+                                actor: .Some("mcp"),
+                            }) {
+                                .Ok(t) => ok_json(t),
+                                .Err(e) => err_board(e),
+                            },
+                            .Err(bad) => mcp.Tool.Result.error(bad.format()),
+                        },
+                        "claim_task" => match try call.decode<McpClaimTaskArgs>() {
+                            .Ok(a) => match try bloody_board_core.claim_task(a.id, bloody_board_core.ClaimReq { agent: a.agent }) {
+                                .Ok(c) => ok_json(c),
+                                .Err(e) => err_board(e),
+                            },
+                            .Err(bad) => mcp.Tool.Result.error(bad.format()),
+                        },
+                        "release_task" => match try call.decode<McpReleaseTaskArgs>() {
+                            .Ok(a) => match try bloody_board_core.release_task(a.id, bloody_board_core.ReleaseReq { agent: a.agent, claim: a.claim }) {
+                                .Ok(t) => ok_json(t),
+                                .Err(e) => err_board(e),
+                            },
+                            .Err(bad) => mcp.Tool.Result.error(bad.format()),
+                        },
+                        _ => mcp.Tool.Result.error("Unknown tool: ${call.name}"),
+                    }
+                    let _ = session.reply_tool(call.id, move out)
+                }
+                _ => ()
+            }
+        }
+        0u8
+    } catch {
+        mcp.Error { message, .. } => { std.sys.Stdio.eprintln("bb mcp: ${message}"); 1u8 }
+        mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("bb mcp: ${message}"); 1u8 }
+    }
+}

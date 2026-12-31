@@ -1,0 +1,696 @@
+namespace bloody_board_core
+
+priv const CREATE_SCHEMA_SQL: str = r"
+CREATE TABLE IF NOT EXISTS projects (
+    key TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    notes TEXT NOT NULL DEFAULT '',
+    repository TEXT,
+    next_number INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS lanes (
+    id TEXT PRIMARY KEY,
+    project_key TEXT NOT NULL REFERENCES projects(key) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('backlog', 'todo', 'doing', 'done')),
+    sort_order INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_lanes_project ON lanes (project_key, sort_order);
+
+CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY,
+    project_key TEXT NOT NULL REFERENCES projects(key) ON DELETE CASCADE,
+    number INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    notes TEXT NOT NULL DEFAULT '',
+    lane TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('backlog', 'todo', 'doing', 'done')),
+    priority TEXT NOT NULL DEFAULT 'none',
+    task_type TEXT NOT NULL DEFAULT 'task',
+    labels_json TEXT NOT NULL DEFAULT '[]',
+    due TEXT,
+    commit_id TEXT,
+    agent TEXT,
+    agent_session TEXT NOT NULL DEFAULT 'idle',
+    claim_token TEXT,
+    archived INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    completed_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_board ON tasks (project_key, archived, status, number);
+CREATE INDEX IF NOT EXISTS idx_tasks_agent ON tasks (agent, agent_session);
+
+CREATE TABLE IF NOT EXISTS history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    actor TEXT NOT NULL,
+    field TEXT NOT NULL,
+    old_value TEXT NOT NULL,
+    new_value TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_history_task ON history (task_id, created_at);
+
+CREATE TABLE IF NOT EXISTS links (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    target TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_links_source ON links (source_id);
+"
+
+priv fn sql_err(err: bsqlite.Error) -> BoardError {
+    internal_error("sqlite error: ${bsqlite.error_text(err)}")
+}
+
+priv fn cell_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 fails { BoardError } {
+    let .Some(cell) = rows.cell(row, col) else { fail internal_error("missing cell") }
+    let .Some(v) = cell.as_i64() else { fail internal_error("expected integer cell") }
+    v
+}
+
+priv fn cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str fails { BoardError } {
+    let .Some(cell) = rows.cell(row, col) else { fail internal_error("missing cell") }
+    match cell {
+        .Text(bytes) => try { std.text.from_utf8_slice(bytes.view_of())? } catch { _ => fail internal_error("invalid utf8 in cell") },
+        _ => fail internal_error("expected text cell"),
+    }
+}
+
+priv fn cell_opt_str(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<str> fails { BoardError } {
+    let .Some(cell) = rows.cell(row, col) else { fail internal_error("missing cell") }
+    if cell.is_null() { return .None }
+    .Some(cell_str(rows, row, col)?)
+}
+
+priv fn cell_opt_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> fails { BoardError } {
+    let .Some(cell) = rows.cell(row, col) else { fail internal_error("missing cell") }
+    if cell.is_null() { return .None }
+    .Some(cell_i64(rows, row, col)?)
+}
+
+priv fn opt_text_param(v: Option<str>) -> bsqlite.OwnedVal {
+    match v {
+        .Some(s) => bsqlite.OwnedVal.text(s),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+priv fn opt_i64_param(v: Option<i64>) -> bsqlite.OwnedVal {
+    match v {
+        .Some(n) => bsqlite.OwnedVal.Int(n),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+priv fn encode_labels(labels: Vec<str>) -> str {
+    std.json.encode<Vec<str>>(labels)
+}
+
+priv fn decode_labels(raw: str) -> Vec<str> {
+    try { std.json.decode<Vec<str>>(raw)? } catch { std.json.Bad { .. } => [] }
+}
+
+priv fn load_lanes(mut db: bsqlite.Database, project_key: str) -> Vec<Lane> needs { std.sys.Fs } fails { BoardError } {
+    let params: Vec<bsqlite.OwnedVal> = []
+    params.push(bsqlite.OwnedVal.text(project_key))
+    let rows = try {
+        db.query_params("SELECT id, name, status, sort_order FROM lanes WHERE project_key = ?1 ORDER BY sort_order ASC", params.view_of())?
+    } catch { e => fail sql_err(e) }
+    let out: Vec<Lane> = []
+    for i in 0..rows.len() {
+        out.push(Lane {
+            id: cell_str(rows, i, 0)?,
+            name: cell_str(rows, i, 1)?,
+            status: cell_str(rows, i, 2)?,
+            sort_order: cell_i64(rows, i, 3)?,
+        })
+    }
+    out
+}
+
+priv fn read_task_row(rows: bsqlite.RowSet, i: u64) -> Task fails { BoardError } {
+    Task {
+        id: cell_str(rows, i, 0)?,
+        project: cell_str(rows, i, 1)?,
+        number: cell_i64(rows, i, 2)?,
+        title: cell_str(rows, i, 3)?,
+        notes: cell_str(rows, i, 4)?,
+        lane: cell_str(rows, i, 5)?,
+        status: cell_str(rows, i, 6)?,
+        priority: cell_str(rows, i, 7)?,
+        task_type: cell_str(rows, i, 8)?,
+        labels: decode_labels(cell_str(rows, i, 9)?),
+        due: cell_opt_str(rows, i, 10)?,
+        commit_id: cell_opt_str(rows, i, 11)?,
+        agent: cell_opt_str(rows, i, 12)?,
+        agent_session: cell_str(rows, i, 13)?,
+        archived: cell_i64(rows, i, 14)? != 0,
+        created_at: cell_i64(rows, i, 15)?,
+        updated_at: cell_i64(rows, i, 16)?,
+        completed_at: cell_opt_i64(rows, i, 17)?,
+    }
+}
+
+priv const TASK_SELECT_COLS: str =
+    "id, project_key, number, title, notes, lane, status, priority, task_type, labels_json, due, commit_id, agent, agent_session, archived, created_at, updated_at, completed_at"
+
+priv fn fetch_task_by_id(mut db: bsqlite.Database, id: str) -> Task needs { std.sys.Fs } fails { BoardError } {
+    let params: Vec<bsqlite.OwnedVal> = []
+    params.push(bsqlite.OwnedVal.text(id))
+    let rows = try {
+        db.query_params("SELECT ${TASK_SELECT_COLS} FROM tasks WHERE id = ?1", params.view_of())?
+    } catch { e => fail sql_err(e) }
+    if rows.is_empty() { fail not_found("Task ${id} does not exist.") }
+    read_task_row(rows, 0)?
+}
+
+priv struct HistoryChange {
+    task_id: str
+    actor: str
+    field: str
+    old_v: str
+    new_v: str
+    now: i64
+}
+
+priv fn record_history(mut db: bsqlite.Database, change: HistoryChange) needs { std.sys.Fs } fails { BoardError } {
+    if change.old_v == change.new_v { return }
+    let p: Vec<bsqlite.OwnedVal> = []
+    p.push(bsqlite.OwnedVal.text(change.task_id))
+    p.push(bsqlite.OwnedVal.text(change.actor))
+    p.push(bsqlite.OwnedVal.text(change.field))
+    p.push(bsqlite.OwnedVal.text(change.old_v))
+    p.push(bsqlite.OwnedVal.text(change.new_v))
+    p.push(bsqlite.OwnedVal.Int(change.now))
+    let _ = try {
+        db.exec_params("INSERT INTO history (task_id, actor, field, old_value, new_value, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", p.view_of())?
+    } catch { e => fail sql_err(e) }
+}
+
+priv fn resolve_lane_status(mut db: bsqlite.Database, project_key: str, lane_name: str) -> str needs { std.sys.Fs } fails { BoardError } {
+    let p: Vec<bsqlite.OwnedVal> = []
+    p.push(bsqlite.OwnedVal.text(project_key))
+    p.push(bsqlite.OwnedVal.text(lane_name))
+    let rows = try {
+        db.query_params("SELECT status FROM lanes WHERE project_key = ?1 AND name = ?2", p.view_of())?
+    } catch { e => fail sql_err(e) }
+    if rows.is_empty() { fail validation_failed("Unknown lane '${lane_name}' for project ${project_key}.") }
+    cell_str(rows, 0, 0)?
+}
+
+pub fn open_sqlite_db(path: str) -> std.sync.Shared<std.sync.Mutex<bsqlite.Database>> needs { std.sys.Fs } fails { BoardError } {
+    let db = try { bsqlite.Database.open_rw(path)? } catch { e => fail sql_err(e) }
+    errdefer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.millis(5000))
+    let _ = try { db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")? } catch { e => fail sql_err(e) }
+    let _ = try { db.exec(CREATE_SCHEMA_SQL)? } catch { e => fail sql_err(e) }
+    std.sync.Shared.new_mutex(move db)
+}
+
+pub fn close_sqlite_db(move shared: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with(move shared) { move db =>
+        bsqlite.Database.close(move db)
+    }
+}
+
+pub layer SqliteStorage(shared: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>): Storage needs { std.sys.Fs } {
+    fn list_projects() -> Vec<Project> fails { BoardError } {
+        shared.with_mutex { mut db =>
+            let rows = try {
+                db.query("SELECT key, name, notes, repository, next_number, created_at FROM projects ORDER BY created_at ASC")?
+            } catch { e => fail sql_err(e) }
+            let out: Vec<Project> = []
+            for i in 0..rows.len() {
+                let key = cell_str(rows, i, 0)?
+                let lanes = load_lanes(mut db, key)?
+                out.push(Project {
+                    key,
+                    name: cell_str(rows, i, 1)?,
+                    notes: cell_str(rows, i, 2)?,
+                    repository: cell_opt_str(rows, i, 3)?,
+                    next_number: cell_i64(rows, i, 4)?,
+                    created_at: cell_i64(rows, i, 5)?,
+                    lanes,
+                })
+            }
+            out
+        }
+    }
+
+    fn get_project(key: str) -> Project fails { BoardError } {
+        shared.with_mutex { mut db =>
+            let p: Vec<bsqlite.OwnedVal> = []
+            p.push(bsqlite.OwnedVal.text(key.clone()))
+            let rows = try {
+                db.query_params("SELECT key, name, notes, repository, next_number, created_at FROM projects WHERE key = ?1", p.view_of())?
+            } catch { e => fail sql_err(e) }
+            if rows.is_empty() { fail not_found("Project ${key} does not exist.") }
+            let lanes = load_lanes(mut db, key.clone())?
+            Project {
+                key: cell_str(rows, 0, 0)?,
+                name: cell_str(rows, 0, 1)?,
+                notes: cell_str(rows, 0, 2)?,
+                repository: cell_opt_str(rows, 0, 3)?,
+                next_number: cell_i64(rows, 0, 4)?,
+                created_at: cell_i64(rows, 0, 5)?,
+                lanes,
+            }
+        }
+    }
+
+    fn create_project(req: CreateProjectReq, now: i64) -> Project fails { BoardError } {
+        shared.with_mutex { mut db =>
+            let check_p: Vec<bsqlite.OwnedVal> = []
+            check_p.push(bsqlite.OwnedVal.text(req.key.clone()))
+            let existing = try { db.query_params("SELECT key FROM projects WHERE key = ?1", check_p.view_of())? } catch { e => fail sql_err(e) }
+            if !existing.is_empty() { fail conflict("Project ${req.key} already exists.") }
+
+            let notes = (req.notes ?? "").clone()
+            let p: Vec<bsqlite.OwnedVal> = []
+            p.push(bsqlite.OwnedVal.text(req.key))
+            p.push(bsqlite.OwnedVal.text(req.name))
+            p.push(bsqlite.OwnedVal.text(notes))
+            p.push(opt_text_param(req.repository))
+            p.push(bsqlite.OwnedVal.Int(now))
+            let _ = try {
+                db.exec_params("INSERT INTO projects (key, name, notes, repository, next_number, created_at) VALUES (?1, ?2, ?3, ?4, 1, ?5)", p.view_of())?
+            } catch { e => fail sql_err(e) }
+
+            let default_lanes: Vec<(str, str, i64)> = [
+                ("Backlog", "backlog", 0),
+                ("To Do", "todo", 1),
+                ("In Progress", "doing", 2),
+                ("Review", "doing", 3),
+                ("Done", "done", 4),
+            ]
+            let lanes: Vec<Lane> = []
+            for idx in 0..default_lanes.len() {
+                let (lname, lstatus, lorder) = default_lanes[idx]
+                let lid = "${req.key}-lane-${lorder}"
+                let lp: Vec<bsqlite.OwnedVal> = []
+                lp.push(bsqlite.OwnedVal.text(lid.clone()))
+                lp.push(bsqlite.OwnedVal.text(req.key))
+                lp.push(bsqlite.OwnedVal.text(lname))
+                lp.push(bsqlite.OwnedVal.text(lstatus))
+                lp.push(bsqlite.OwnedVal.Int(lorder))
+                let _ = try {
+                    db.exec_params("INSERT INTO lanes (id, project_key, name, status, sort_order) VALUES (?1, ?2, ?3, ?4, ?5)", lp.view_of())?
+                } catch { e => fail sql_err(e) }
+                lanes.push(Lane { id: lid, name: lname.clone(), status: lstatus.clone(), sort_order: lorder })
+            }
+
+            Project {
+                key: req.key.clone(),
+                name: req.name.clone(),
+                notes,
+                repository: req.repository.clone(),
+                next_number: 1,
+                created_at: now,
+                lanes,
+            }
+        }
+    }
+
+    fn update_project(key: str, req: UpdateProjectReq) -> Project fails { BoardError } {
+        shared.with_mutex { mut db =>
+            let check_p: Vec<bsqlite.OwnedVal> = []
+            check_p.push(bsqlite.OwnedVal.text(key.clone()))
+            let rows = try {
+                db.query_params("SELECT key, name, notes, repository, next_number, created_at FROM projects WHERE key = ?1", check_p.view_of())?
+            } catch { e => fail sql_err(e) }
+            if rows.is_empty() { fail not_found("Project ${key} does not exist.") }
+
+            let name = req.name.clone() ?? cell_str(rows, 0, 1)?
+            let notes = req.notes.clone() ?? cell_str(rows, 0, 2)?
+            let repo: Option<str> = if req.clear_repository { .None } else if req.repository.is_some() { req.repository.clone() } else { cell_opt_str(rows, 0, 3)? }
+
+            let up: Vec<bsqlite.OwnedVal> = []
+            up.push(bsqlite.OwnedVal.text(name))
+            up.push(bsqlite.OwnedVal.text(notes))
+            up.push(opt_text_param(repo))
+            up.push(bsqlite.OwnedVal.text(key))
+            let _ = try {
+                db.exec_params("UPDATE projects SET name = ?1, notes = ?2, repository = ?3 WHERE key = ?4", up.view_of())?
+            } catch { e => fail sql_err(e) }
+
+            let lanes = load_lanes(mut db, key.clone())?
+            Project {
+                key: key.clone(),
+                name,
+                notes,
+                repository: repo,
+                next_number: cell_i64(rows, 0, 4)?,
+                created_at: cell_i64(rows, 0, 5)?,
+                lanes,
+            }
+        }
+    }
+
+    fn list_tasks(project: str, status_filter: Option<str>, include_archived: bool) -> Vec<Task> fails { BoardError } {
+        shared.with_mutex { mut db =>
+            let arch_max: i64 = if include_archived { 1 } else { 0 }
+            let rows = match status_filter {
+                .Some(st) => {
+                    let p: Vec<bsqlite.OwnedVal> = []
+                    p.push(bsqlite.OwnedVal.text(project))
+                    p.push(bsqlite.OwnedVal.Int(arch_max))
+                    p.push(bsqlite.OwnedVal.text(st))
+                    try {
+                        db.query_params("SELECT ${TASK_SELECT_COLS} FROM tasks WHERE project_key = ?1 AND archived <= ?2 AND status = ?3 ORDER BY number ASC", p.view_of())?
+                    } catch { e => fail sql_err(e) }
+                },
+                .None => {
+                    let p: Vec<bsqlite.OwnedVal> = []
+                    p.push(bsqlite.OwnedVal.text(project))
+                    p.push(bsqlite.OwnedVal.Int(arch_max))
+                    try {
+                        db.query_params("SELECT ${TASK_SELECT_COLS} FROM tasks WHERE project_key = ?1 AND archived <= ?2 ORDER BY number ASC", p.view_of())?
+                    } catch { e => fail sql_err(e) }
+                },
+            }
+            let out: Vec<Task> = []
+            for i in 0..rows.len() {
+                out.push(read_task_row(rows, i)?)
+            }
+            out
+        }
+    }
+
+    fn get_task_detail(id: str) -> TaskDetail fails { BoardError } {
+        shared.with_mutex { mut db =>
+            let task = fetch_task_by_id(mut db, id.clone())?
+
+            let hp: Vec<bsqlite.OwnedVal> = []
+            hp.push(bsqlite.OwnedVal.text(id.clone()))
+            let hrows = try {
+                db.query_params("SELECT id, task_id, actor, field, old_value, new_value, created_at FROM history WHERE task_id = ?1 ORDER BY created_at DESC, id DESC", hp.view_of())?
+            } catch { e => fail sql_err(e) }
+            let history: Vec<HistoryEntry> = []
+            for i in 0..hrows.len() {
+                history.push(HistoryEntry {
+                    id: cell_i64(hrows, i, 0)?,
+                    task_id: cell_str(hrows, i, 1)?,
+                    actor: cell_str(hrows, i, 2)?,
+                    field: cell_str(hrows, i, 3)?,
+                    old_value: cell_str(hrows, i, 4)?,
+                    new_value: cell_str(hrows, i, 5)?,
+                    created_at: cell_i64(hrows, i, 6)?,
+                })
+            }
+
+            let lp: Vec<bsqlite.OwnedVal> = []
+            lp.push(bsqlite.OwnedVal.text(id))
+            let lrows = try {
+                db.query_params("SELECT id, source_id, kind, target, created_at FROM links WHERE source_id = ?1 ORDER BY id ASC", lp.view_of())?
+            } catch { e => fail sql_err(e) }
+            let links: Vec<TaskLink> = []
+            for i in 0..lrows.len() {
+                links.push(TaskLink {
+                    id: cell_i64(lrows, i, 0)?,
+                    source_id: cell_str(lrows, i, 1)?,
+                    kind: cell_str(lrows, i, 2)?,
+                    target: cell_str(lrows, i, 3)?,
+                    created_at: cell_i64(lrows, i, 4)?,
+                })
+            }
+
+            TaskDetail { task, history, links }
+        }
+    }
+
+    fn create_task(req: CreateTaskReq, now: i64) -> Task fails { BoardError } {
+        shared.with_mutex { mut db =>
+            let pp: Vec<bsqlite.OwnedVal> = []
+            pp.push(bsqlite.OwnedVal.text(req.project.clone()))
+            let prows = try { db.query_params("SELECT next_number FROM projects WHERE key = ?1", pp.view_of())? } catch { e => fail sql_err(e) }
+            if prows.is_empty() { fail not_found("Project ${req.project} does not exist.") }
+            let num = cell_i64(prows, 0, 0)?
+            let id = "${req.project}-${num}"
+
+            let lane = (req.lane ?? "To Do").clone()
+            let status = resolve_lane_status(mut db, req.project, lane)?
+            let priority = (req.priority ?? "none").clone()
+            let task_type = (req.task_type ?? "task").clone()
+            let notes = (req.notes ?? "").clone()
+            let labels = req.labels.clone() ?? []
+            let labels_json = encode_labels(labels)
+            let completed_at: Option<i64> = if status == "done" { .Some(now) } else { .None }
+
+            let inc_p: Vec<bsqlite.OwnedVal> = []
+            inc_p.push(bsqlite.OwnedVal.Int(num + 1))
+            inc_p.push(bsqlite.OwnedVal.text(req.project))
+            let _ = try { db.exec_params("UPDATE projects SET next_number = ?1 WHERE key = ?2", inc_p.view_of())? } catch { e => fail sql_err(e) }
+
+            let ip: Vec<bsqlite.OwnedVal> = []
+            ip.push(bsqlite.OwnedVal.text(id))
+            ip.push(bsqlite.OwnedVal.text(req.project))
+            ip.push(bsqlite.OwnedVal.Int(num))
+            ip.push(bsqlite.OwnedVal.text(req.title))
+            ip.push(bsqlite.OwnedVal.text(notes))
+            ip.push(bsqlite.OwnedVal.text(lane))
+            ip.push(bsqlite.OwnedVal.text(status))
+            ip.push(bsqlite.OwnedVal.text(priority))
+            ip.push(bsqlite.OwnedVal.text(task_type))
+            ip.push(bsqlite.OwnedVal.text(labels_json))
+            ip.push(opt_text_param(req.due))
+            ip.push(bsqlite.OwnedVal.Int(now))
+            ip.push(bsqlite.OwnedVal.Int(now))
+            ip.push(opt_i64_param(completed_at))
+            let _ = try {
+                db.exec_params("INSERT INTO tasks (id, project_key, number, title, notes, lane, status, priority, task_type, labels_json, due, created_at, updated_at, completed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)", ip.view_of())?
+            } catch { e => fail sql_err(e) }
+
+            let actor = (req.actor ?? "user").clone()
+            record_history(mut db, HistoryChange { task_id: id.clone(), actor, field: "created", old_v: "", new_v: lane.clone(), now })?
+
+            Task {
+                id,
+                project: req.project.clone(),
+                number: num,
+                title: req.title.clone(),
+                notes,
+                lane,
+                status,
+                priority,
+                task_type,
+                labels,
+                due: req.due.clone(),
+                commit_id: .None,
+                agent: .None,
+                agent_session: "idle",
+                archived: false,
+                created_at: now,
+                updated_at: now,
+                completed_at,
+            }
+        }
+    }
+
+    fn update_task(id: str, req: UpdateTaskReq, now: i64) -> Task fails { BoardError } {
+        shared.with_mutex { mut db =>
+            let cur = fetch_task_by_id(mut db, id.clone())?
+            let actor = (req.actor ?? "user").clone()
+
+            let new_title = req.title.clone() ?? cur.title.clone()
+            let new_notes = match req.append_notes.clone() {
+                .Some(extra) => if cur.notes.is_empty() { extra } else { "${cur.notes}\n\n${extra}" },
+                .None => req.notes.clone() ?? cur.notes.clone(),
+            }
+            let new_lane = req.lane.clone() ?? cur.lane.clone()
+            let new_status = if new_lane != cur.lane {
+                resolve_lane_status(mut db, cur.project, new_lane)?
+            } else {
+                cur.status.clone()
+            }
+            let new_priority = req.priority.clone() ?? cur.priority.clone()
+            let new_type = req.task_type.clone() ?? cur.task_type.clone()
+            let new_labels = req.labels.clone() ?? cur.labels.clone()
+            let new_due: Option<str> = if req.clear_due { .None } else if req.due.is_some() { req.due.clone() } else { cur.due.clone() }
+            let new_commit: Option<str> = if req.clear_commit_id { .None } else if req.commit_id.is_some() { req.commit_id.clone() } else { cur.commit_id.clone() }
+
+            let new_completed: Option<i64> = if new_status == "done" {
+                if cur.completed_at.is_some() { cur.completed_at } else { .Some(now) }
+            } else {
+                .None
+            }
+
+            // Moving a task to Done ends any active claim.
+            let (new_agent, new_session, keep_claim): (Option<str>, str, bool) = if new_status == "done" {
+                (.None, "idle", false)
+            } else {
+                (cur.agent.clone(), cur.agent_session.clone(), true)
+            }
+
+            let up: Vec<bsqlite.OwnedVal> = []
+            up.push(bsqlite.OwnedVal.text(new_title))
+            up.push(bsqlite.OwnedVal.text(new_notes))
+            up.push(bsqlite.OwnedVal.text(new_lane))
+            up.push(bsqlite.OwnedVal.text(new_status))
+            up.push(bsqlite.OwnedVal.text(new_priority))
+            up.push(bsqlite.OwnedVal.text(new_type))
+            up.push(bsqlite.OwnedVal.text(encode_labels(new_labels)))
+            up.push(opt_text_param(new_due))
+            up.push(opt_text_param(new_commit))
+            up.push(opt_text_param(new_agent))
+            up.push(bsqlite.OwnedVal.text(new_session))
+            up.push(bsqlite.OwnedVal.Int(now))
+            up.push(opt_i64_param(new_completed))
+            up.push(bsqlite.OwnedVal.text(id))
+
+            let sql = if keep_claim {
+                "UPDATE tasks SET title = ?1, notes = ?2, lane = ?3, status = ?4, priority = ?5, task_type = ?6, labels_json = ?7, due = ?8, commit_id = ?9, agent = ?10, agent_session = ?11, updated_at = ?12, completed_at = ?13 WHERE id = ?14"
+            } else {
+                "UPDATE tasks SET title = ?1, notes = ?2, lane = ?3, status = ?4, priority = ?5, task_type = ?6, labels_json = ?7, due = ?8, commit_id = ?9, agent = ?10, agent_session = ?11, claim_token = NULL, updated_at = ?12, completed_at = ?13 WHERE id = ?14"
+            }
+            let _ = try { db.exec_params(sql, up.view_of())? } catch { e => fail sql_err(e) }
+
+            record_history(mut db, HistoryChange { task_id: id.clone(), actor: actor.clone(), field: "title", old_v: cur.title, new_v: new_title, now })?
+            record_history(mut db, HistoryChange { task_id: id.clone(), actor: actor.clone(), field: "lane", old_v: cur.lane, new_v: new_lane, now })?
+            record_history(mut db, HistoryChange { task_id: id.clone(), actor: actor.clone(), field: "priority", old_v: cur.priority, new_v: new_priority, now })?
+            record_history(mut db, HistoryChange { task_id: id.clone(), actor, field: "notes", old_v: cur.notes, new_v: new_notes, now })?
+
+            fetch_task_by_id(mut db, id)?
+        }
+    }
+
+    fn set_task_archived(id: str, archived: bool, actor: str, now: i64) -> Task fails { BoardError } {
+        shared.with_mutex { mut db =>
+            let cur = fetch_task_by_id(mut db, id.clone())?
+            let arch_int: i64 = if archived { 1 } else { 0 }
+            let up: Vec<bsqlite.OwnedVal> = []
+            up.push(bsqlite.OwnedVal.Int(arch_int))
+            up.push(bsqlite.OwnedVal.Int(now))
+            up.push(bsqlite.OwnedVal.text(id.clone()))
+            let _ = try {
+                db.exec_params("UPDATE tasks SET archived = ?1, agent = NULL, agent_session = 'idle', claim_token = NULL, updated_at = ?2 WHERE id = ?3", up.view_of())?
+            } catch { e => fail sql_err(e) }
+            let old_s = if cur.archived { "true" } else { "false" }
+            let new_s = if archived { "true" } else { "false" }
+            record_history(mut db, HistoryChange { task_id: id.clone(), actor: actor.clone(), field: "archived", old_v: old_s, new_v: new_s, now })?
+            fetch_task_by_id(mut db, id)?
+        }
+    }
+
+    fn claim_task(id: str, req: ClaimReq, new_claim_token: str, now: i64) -> ClaimResult fails { BoardError } {
+        shared.with_mutex { mut db =>
+            let q: Vec<bsqlite.OwnedVal> = []
+            q.push(bsqlite.OwnedVal.text(id.clone()))
+            let rows = try {
+                db.query_params("SELECT status, archived, agent, agent_session, claim_token FROM tasks WHERE id = ?1", q.view_of())?
+            } catch { e => fail sql_err(e) }
+            if rows.is_empty() { fail not_found("Task ${id} does not exist.") }
+
+            let status = cell_str(rows, 0, 0)?
+            let archived = cell_i64(rows, 0, 1)? != 0
+            if archived { fail conflict("Cannot claim archived task ${id}.") }
+            if status == "done" { fail conflict("Cannot claim completed task ${id}.") }
+
+            let cur_agent = cell_opt_str(rows, 0, 2)?
+            let cur_session = cell_str(rows, 0, 3)?
+            let cur_token = cell_opt_str(rows, 0, 4)?
+
+            let held = cur_session == "working" || cur_session == "blocked"
+            let same_session = match (req.claim.clone(), cur_token.clone()) {
+                (.Some(given), .Some(stored)) => given == stored && cur_agent == .Some(req.agent.clone()),
+                _ => false,
+            }
+
+            if held && !same_session && !req.force {
+                let holder = cur_agent ?? "another agent"
+                fail conflict("Task ${id} is already claimed by ${holder} (${cur_session}).")
+            }
+
+            let active_token = if same_session { cur_token ?? new_claim_token } else { new_claim_token }
+
+            // Find an In Progress / doing lane in this project.
+            let cur = fetch_task_by_id(mut db, id.clone())?
+            let lp: Vec<bsqlite.OwnedVal> = []
+            lp.push(bsqlite.OwnedVal.text(cur.project.clone()))
+            let lrows = try {
+                db.query_params("SELECT name FROM lanes WHERE project_key = ?1 AND status = 'doing' ORDER BY sort_order ASC LIMIT 1", lp.view_of())?
+            } catch { e => fail sql_err(e) }
+            let target_lane = if lrows.is_empty() { cur.lane.clone() } else { cell_str(lrows, 0, 0)? }
+            let target_status = if lrows.is_empty() { cur.status.clone() } else { "doing" }
+
+            let up: Vec<bsqlite.OwnedVal> = []
+            up.push(bsqlite.OwnedVal.text(req.agent))
+            up.push(bsqlite.OwnedVal.text("working"))
+            up.push(bsqlite.OwnedVal.text(active_token.clone()))
+            up.push(bsqlite.OwnedVal.text(target_lane))
+            up.push(bsqlite.OwnedVal.text(target_status))
+            up.push(bsqlite.OwnedVal.Int(now))
+            up.push(bsqlite.OwnedVal.text(id))
+            let _ = try {
+                db.exec_params("UPDATE tasks SET agent = ?1, agent_session = ?2, claim_token = ?3, lane = ?4, status = ?5, updated_at = ?6 WHERE id = ?7", up.view_of())?
+            } catch { e => fail sql_err(e) }
+
+            record_history(mut db, HistoryChange { task_id: id.clone(), actor: req.agent.clone(), field: "claim", old_v: cur_agent ?? "", new_v: target_lane, now })?
+            let updated = fetch_task_by_id(mut db, id)?
+            ClaimResult { task: updated, claim: active_token }
+        }
+    }
+
+    fn release_task(id: str, req: ReleaseReq, now: i64) -> Task fails { BoardError } {
+        shared.with_mutex { mut db =>
+            let q: Vec<bsqlite.OwnedVal> = []
+            q.push(bsqlite.OwnedVal.text(id.clone()))
+            let rows = try {
+                db.query_params("SELECT agent, agent_session, claim_token FROM tasks WHERE id = ?1", q.view_of())?
+            } catch { e => fail sql_err(e) }
+            if rows.is_empty() { fail not_found("Task ${id} does not exist.") }
+
+            let cur_agent = cell_opt_str(rows, 0, 0)?
+            let cur_token = cell_opt_str(rows, 0, 2)?
+            if cur_agent != .Some(req.agent.clone()) || cur_token != .Some(req.claim.clone()) {
+                fail conflict("Claim key does not match the active holder for ${id}.")
+            }
+
+            let up: Vec<bsqlite.OwnedVal> = []
+            up.push(bsqlite.OwnedVal.Int(now))
+            up.push(bsqlite.OwnedVal.text(id.clone()))
+            let _ = try {
+                db.exec_params("UPDATE tasks SET agent_session = 'idle', claim_token = NULL, updated_at = ?1 WHERE id = ?2", up.view_of())?
+            } catch { e => fail sql_err(e) }
+
+            record_history(mut db, HistoryChange { task_id: id.clone(), actor: req.agent.clone(), field: "claim", old_v: "working", new_v: "released", now })?
+            fetch_task_by_id(mut db, id)?
+        }
+    }
+
+    fn search_tasks(query: str, project: Option<str>, limit: u64) -> Vec<Task> fails { BoardError } {
+        shared.with_mutex { mut db =>
+            let needle = "%${query}%"
+            let lim: i64 = limit.to_i64()
+            let rows = match project {
+                .Some(proj) => {
+                    let p: Vec<bsqlite.OwnedVal> = []
+                    p.push(bsqlite.OwnedVal.text(proj))
+                    p.push(bsqlite.OwnedVal.text(needle))
+                    p.push(bsqlite.OwnedVal.Int(lim))
+                    try {
+                        db.query_params("SELECT ${TASK_SELECT_COLS} FROM tasks WHERE archived = 0 AND project_key = ?1 AND (id LIKE ?2 OR title LIKE ?2 OR notes LIKE ?2) ORDER BY updated_at DESC LIMIT ?3", p.view_of())?
+                    } catch { e => fail sql_err(e) }
+                },
+                .None => {
+                    let p: Vec<bsqlite.OwnedVal> = []
+                    p.push(bsqlite.OwnedVal.text(needle))
+                    p.push(bsqlite.OwnedVal.Int(lim))
+                    try {
+                        db.query_params("SELECT ${TASK_SELECT_COLS} FROM tasks WHERE archived = 0 AND (id LIKE ?1 OR title LIKE ?1 OR notes LIKE ?1) ORDER BY updated_at DESC LIMIT ?2", p.view_of())?
+                    } catch { e => fail sql_err(e) }
+                },
+            }
+            let out: Vec<Task> = []
+            for i in 0..rows.len() {
+                out.push(read_task_row(rows, i)?)
+            }
+            out
+        }
+    }
+}
