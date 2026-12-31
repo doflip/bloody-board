@@ -2,6 +2,7 @@ import type { HealthInfo, MetricsReport, Project, Task, TaskDetail, TaskLink } f
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
+    signal: AbortSignal.timeout(15_000),
     ...init,
     headers: {
       'Content-Type': 'application/json',
@@ -29,6 +30,17 @@ export const api = {
   createProject: async (body: { name: string; key: string; repository?: string }): Promise<Project> => {
     const data = await req<{ project: Project }>('/api/projects', {
       method: 'POST',
+      body: JSON.stringify(body),
+    })
+    return data.project
+  },
+
+  updateProject: async (
+    key: string,
+    body: { name?: string; repository?: string; clear_repository?: boolean; notes?: string },
+  ): Promise<Project> => {
+    const data = await req<{ project: Project }>(`/api/projects/${encodeURIComponent(key)}`, {
+      method: 'PATCH',
       body: JSON.stringify(body),
     })
     return data.project
@@ -110,7 +122,10 @@ export const api = {
   },
 
   removeLink: async (linkId: number): Promise<void> => {
-    const res = await fetch(`/api/links/${linkId}`, { method: 'DELETE' })
+    const res = await fetch(`/api/links/${linkId}`, {
+      method: 'DELETE',
+      signal: AbortSignal.timeout(15_000),
+    })
     if (!res.ok) throw new Error(`Failed to remove link (${res.status})`)
   },
 

@@ -4,6 +4,7 @@ import { Board } from './Board'
 const meta: Meta<typeof Board> = {
   title: 'Components/Board',
   component: Board,
+  tags: ['autodocs'],
   decorators: [
     (Story) => (
       <div className="h-[600px] flex bg-[#0A0A0A]">
@@ -69,5 +70,13 @@ export const Default: Story = {
     onSelectTask: () => {},
     onNewInLane: () => {},
     onMoveTask: () => {},
+  },
+}
+
+export const EmptyBoard: Story = {
+  args: {
+    ...Default.args,
+    tasks: [],
+    selectedId: null,
   },
 }

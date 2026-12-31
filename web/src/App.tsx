@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Kanban, List, Plus, Search, RotateCcw } from 'lucide-react'
+import { Kanban, List, Plus, Search, RotateCcw, SlidersHorizontal } from 'lucide-react'
 import { api } from './api'
 import type { HealthInfo, MetricsReport, Project, Task, TaskDetail } from './types'
 import { Sidebar } from './components/Sidebar'
 import { Board } from './components/Board'
 import { TaskPanel } from './components/TaskPanel'
+import { ProjectPanel } from './components/ProjectPanel'
 import { MetricsView } from './components/MetricsView'
 import { NewProjectModal, NewTaskModal } from './components/Modals'
 import { PriorityBadge, TaskTypeIcon } from './components/Icons'
@@ -20,8 +21,12 @@ export function App() {
   const [metrics, setMetrics] = useState<MetricsReport | null>(null)
   const [archivedTasks, setArchivedTasks] = useState<Task[]>([])
   const [priorityFilter, setPriorityFilter] = useState<string>('all')
+  const [activeLabel, setActiveLabel] = useState<string | null>(null)
+  const [activeModule, setActiveModule] = useState<string | null>(null)
+  const [pinnedModulesByProj, setPinnedModulesByProj] = useState<Record<string, string[]>>({})
   const [newTaskLane, setNewTaskLane] = useState<string | null>(null)
   const [newProjectOpen, setNewProjectOpen] = useState(false)
+  const [projectPanelOpen, setProjectPanelOpen] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
@@ -38,7 +43,9 @@ export function App() {
     let cancelled = false
     api.health().then((h) => {
       if (!cancelled) setHealth(h)
-    }).catch(() => {})
+    }).catch(() => {
+      // Non-fatal: sidebar falls back to default version labels if health check fails.
+    })
     api
       .listProjects()
       .then(async (list) => {
@@ -79,7 +86,9 @@ export function App() {
     if (!activeKey) return
     const es = new EventSource('/api/events')
     const onEvent = () => {
-      refreshBoard(activeKey).catch(() => {})
+      refreshBoard(activeKey).catch((e) => {
+        setError(e instanceof Error ? e.message : String(e))
+      })
     }
     es.addEventListener('board.changed', onEvent)
     es.addEventListener('task.updated', onEvent)
@@ -94,6 +103,9 @@ export function App() {
       if (e.ctrlKey && e.key.toLowerCase() === 'k') {
         e.preventDefault()
         setSearchOpen((v) => !v)
+      } else if (e.ctrlKey && e.key.toLowerCase() === 'n') {
+        e.preventDefault()
+        setNewTaskLane('To Do')
       } else if (e.key === 'Escape') {
         setSearchOpen(false)
       }
@@ -102,10 +114,27 @@ export function App() {
     return () => window.removeEventListener('keydown', onKey)
   }, [])
 
-  const visibleTasks = priorityFilter === 'all' ? tasks : tasks.filter((t) => t.priority === priorityFilter)
+  const allLabels = Array.from(new Set(tasks.flatMap((t) => t.labels))).sort()
+  const pinnedModules = pinnedModulesByProj[activeKey] ?? []
+  const visibleTasks = tasks.filter((t) => {
+    if (priorityFilter !== 'all' && t.priority !== priorityFilter) return false
+    if (activeLabel && !t.labels.includes(activeLabel)) return false
+    if (activeModule && t.task_type !== activeModule) return false
+    return true
+  })
+
+  const handleTogglePinModule = (mod: string) => {
+    if (!activeKey) return
+    setPinnedModulesByProj((prev) => {
+      const cur = prev[activeKey] ?? []
+      const next = cur.includes(mod) ? cur.filter((m) => m !== mod) : [...cur, mod]
+      return { ...prev, [activeKey]: next }
+    })
+  }
 
   const handleSelectTask = async (id: string) => {
     const detail = await api.getTaskDetail(id)
+    setProjectPanelOpen(false)
     setSelectedDetail(detail)
   }
 
@@ -133,7 +162,16 @@ export function App() {
 
   const handleUpdateTask = async (
     id: string,
-    patch: { title?: string; notes?: string; lane?: string; priority?: string; task_type?: string },
+    patch: {
+      title?: string
+      notes?: string
+      lane?: string
+      priority?: string
+      task_type?: string
+      labels?: string[]
+      due?: string
+      clear_due?: boolean
+    },
   ) => {
     await api.updateTask(id, patch)
     if (activeKey) await refreshBoard(activeKey)
@@ -171,6 +209,14 @@ export function App() {
     setSelectedDetail(null)
   }
 
+  const handleUpdateProject = async (
+    key: string,
+    patch: { name?: string; repository?: string; clear_repository?: boolean; notes?: string },
+  ) => {
+    const updated = await api.updateProject(key, patch)
+    setProjects((prev) => prev.map((p) => (p.key === key ? updated : p)))
+  }
+
   const loadArchive = async (key: string) => {
     const all = await api.listTasks(key, true)
     setArchivedTasks(all.filter((t) => t.archived))
@@ -192,24 +238,53 @@ export function App() {
         activeKey={activeKey}
         page={page}
         health={health}
+        pinnedTasks={tasks.filter((t) => t.priority === 'urgent').slice(0, 5)}
+        pinnedModules={pinnedModules}
+        modules={Array.from(new Set(tasks.map((t) => t.task_type))).sort()}
+        activeModule={activeModule}
+        labels={allLabels}
+        activeLabel={activeLabel}
         onSelectProject={(k) => {
           setActiveKey(k)
           setPage('board')
+          setActiveLabel(null)
+          setActiveModule(null)
           setSelectedDetail(null)
         }}
         onSelectMetrics={() => {
           setPage('metrics')
           setSelectedDetail(null)
-          api.getMetrics().then(setMetrics).catch(() => {})
+          api.getMetrics().then(setMetrics).catch((e) => {
+            setError(e instanceof Error ? e.message : String(e))
+          })
         }}
         onSelectArchive={() => {
           setPage('archive')
           setSelectedDetail(null)
-          if (activeKey) loadArchive(activeKey).catch(() => {})
+          if (activeKey) {
+            loadArchive(activeKey).catch((e) => {
+              setError(e instanceof Error ? e.message : String(e))
+            })
+          }
+        }}
+        onSelectTask={handleSelectTask}
+        onSelectModule={(mod) => {
+          setPage('board')
+          setActiveModule(mod)
+        }}
+        onTogglePinModule={handleTogglePinModule}
+        onSelectLabel={(lbl) => {
+          setPage('board')
+          setActiveLabel(lbl)
         }}
         onNewTask={() => setNewTaskLane('To Do')}
         onOpenSearch={() => setSearchOpen(true)}
         onOpenNewProject={() => setNewProjectOpen(true)}
+        onOpenProjectPanel={() => {
+          setPage('board')
+          setSelectedDetail(null)
+          setProjectPanelOpen((v) => !v)
+        }}
       />
 
       <main className="flex-1 flex flex-col min-w-0 h-full">
@@ -220,8 +295,25 @@ export function App() {
             </span>
             <span className="text-[#A4A4A4]">&rsaquo;</span>
             <span className="text-[#A4A4A4]">
-              {page === 'metrics' ? 'Metrics Table' : page === 'archive' ? 'Archive' : 'Work items'}
+              {({ metrics: 'Metrics Table', archive: 'Archive', board: 'Work items' })[page]}
             </span>
+            {page === 'board' && activeProject && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedDetail(null)
+                  setProjectPanelOpen((v) => !v)
+                }}
+                title="Project overview & settings"
+                className={`ml-1 p-1 rounded-[2px] cursor-pointer ${
+                  projectPanelOpen
+                    ? 'bg-white/13 text-[#F2F2F2]'
+                    : 'text-[#A4A4A4] hover:text-[#F2F2F2] hover:bg-white/8'
+                }`}
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
           {error && (
             <span className="text-[12px] text-[#FF909E] bg-[#2B1216] border border-[#C8485A] px-2 py-0.5 rounded-[2px]">
@@ -356,6 +448,16 @@ export function App() {
           </div>
         )}
       </main>
+
+      {projectPanelOpen && activeProject && (
+        <ProjectPanel
+          key={activeProject.key}
+          project={activeProject}
+          tasks={tasks}
+          onClose={() => setProjectPanelOpen(false)}
+          onUpdate={handleUpdateProject}
+        />
+      )}
 
       {selectedDetail && activeProject && (
         <TaskPanel

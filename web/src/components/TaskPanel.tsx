@@ -8,7 +8,16 @@ interface TaskPanelProps {
   onClose: () => void
   onUpdate: (
     id: string,
-    patch: { title?: string; notes?: string; lane?: string; priority?: string; task_type?: string },
+    patch: {
+      title?: string
+      notes?: string
+      lane?: string
+      priority?: string
+      task_type?: string
+      labels?: string[]
+      due?: string
+      clear_due?: boolean
+    },
   ) => void
   onArchive: (id: string) => void
   onClaim: (id: string) => void
@@ -33,6 +42,7 @@ export function TaskPanel({
   const [linkKind, setLinkKind] = useState<'blocks' | 'relates' | 'evidence'>('blocks')
   const [linkTarget, setLinkTarget] = useState('')
   const [linkErr, setLinkErr] = useState<string | null>(null)
+  const [newLabel, setNewLabel] = useState('')
 
   return (
     <aside className="w-[360px] shrink-0 bg-[#0A0A0A] border-l border-[#282828] flex flex-col h-full">
@@ -121,6 +131,69 @@ export function TaskPanel({
                 <option value="high">High</option>
                 <option value="urgent">Urgent</option>
               </select>
+            </div>
+
+            <div className="grid grid-cols-[96px_1fr] items-center h-9 text-[13px]">
+              <span className="text-[#A4A4A4]">Due date</span>
+              <input
+                type="date"
+                value={task.due ?? ''}
+                onChange={(e) => {
+                  const v = e.target.value
+                  if (v) onUpdate(task.id, { due: v })
+                  else onUpdate(task.id, { clear_due: true })
+                }}
+                className="h-[34px] px-2.5 rounded-[2px] bg-[#151515] border border-[#282828] text-[#F2F2F2] text-[12px] font-mono"
+              />
+            </div>
+
+            <div className="grid grid-cols-[96px_1fr] items-start pt-1 text-[13px]">
+              <span className="text-[#A4A4A4] pt-1">Labels</span>
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap gap-1">
+                  {task.labels.map((lbl) => (
+                    <span
+                      key={lbl}
+                      className="inline-flex items-center gap-1 px-1.5 h-[22px] rounded-[2px] bg-[#2A2A2A] border border-[#454545] text-[#DADADA] text-[11px]"
+                    >
+                      {lbl}
+                      <button
+                        type="button"
+                        onClick={() => onUpdate(task.id, { labels: task.labels.filter((l) => l !== lbl) })}
+                        className="text-[#A4A4A4] hover:text-[#FF909E] cursor-pointer"
+                        aria-label={`Remove label ${lbl}`}
+                      >
+                        &times;
+                      </button>
+                    </span>
+                  ))}
+                </div>
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault()
+                    const v = newLabel.trim()
+                    if (!v) return
+                    if (!task.labels.includes(v)) {
+                      onUpdate(task.id, { labels: [...task.labels, v] })
+                    }
+                    setNewLabel('')
+                  }}
+                  className="flex gap-1"
+                >
+                  <input
+                    value={newLabel}
+                    onChange={(e) => setNewLabel(e.target.value)}
+                    placeholder="Add label..."
+                    className="flex-1 min-w-0 h-7 px-2 rounded-[2px] bg-[#151515] border border-[#282828] text-[12px] text-[#F2F2F2] focus:outline-none focus:border-[#FF2438]"
+                  />
+                  <button
+                    type="submit"
+                    className="h-7 px-2 rounded-[2px] bg-[#2A2A2A] hover:bg-[#363636] text-[11px] text-[#F2F2F2] cursor-pointer"
+                  >
+                    +
+                  </button>
+                </form>
+              </div>
             </div>
 
             <div className="grid grid-cols-[96px_1fr] items-center h-9 text-[13px]">

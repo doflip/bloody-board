@@ -6,6 +6,7 @@ const config: StorybookConfig = {
     name: '@storybook/react-vite',
     options: {},
   },
+  addons: ['@storybook/addon-docs', '@storybook/addon-mcp'],
 }
 
 export default config

@@ -1,4 +1,4 @@
-import { BarChart3, Cpu, History, Info } from 'lucide-react'
+import { BarChart3, Cpu, History, Info, Zap } from 'lucide-react'
 import type { BenchResult, MetricsReport } from '../types'
 
 interface SliceRow {
@@ -96,6 +96,20 @@ function bestValueForRow(slice: SliceRow, results: BenchResult[]): number | null
   return slice.direction === 'higher' ? Math.max(...vals) : Math.min(...vals)
 }
 
+function cellTextClass(val: string, isBest: boolean): string {
+  if (val === 'unimplemented') return 'text-[#FF909E]'
+  if (isBest) return 'text-[#5FBF77] font-semibold'
+  if (val === 'n/a') return 'text-[#A4A4A4]'
+  return 'text-[#F2F2F2]'
+}
+
+function formatSpeedup(bbVal: number | null, otherVal: number | null, higherIsBetter: boolean): string | null {
+  if (bbVal == null || otherVal == null || bbVal <= 0 || otherVal <= 0) return null
+  const ratio = higherIsBetter ? bbVal / otherVal : otherVal / bbVal
+  if (ratio >= 1) return `${ratio.toFixed(1)}× faster`
+  return `${(1 / ratio).toFixed(1)}× slower`
+}
+
 export function MetricsView({ report }: { report: MetricsReport | null }) {
   if (!report || !report.available) {
     return (
@@ -183,19 +197,10 @@ export function MetricsView({ report }: { report: MetricsReport | null }) {
                     const val = slice.render(r)
                     const score = slice.score ? slice.score(r) : null
                     const isBest = best != null && score != null && score === best
-                    const isMissing = val === 'unimplemented'
                     return (
                       <td
                         key={`${slice.id}-${r.name}`}
-                        className={`py-2.5 px-4 font-mono text-[12px] ${
-                          isMissing
-                            ? 'text-[#FF909E]'
-                            : isBest
-                              ? 'text-[#5FBF77] font-semibold'
-                              : val === 'n/a'
-                                ? 'text-[#A4A4A4]'
-                                : 'text-[#F2F2F2]'
-                        }`}
+                        className={`py-2.5 px-4 font-mono text-[12px] ${cellTextClass(val, isBest)}`}
                       >
                         {val}
                       </td>
@@ -207,6 +212,85 @@ export function MetricsView({ report }: { report: MetricsReport | null }) {
           </tbody>
         </table>
       </div>
+
+      {(() => {
+        const bb = report.results.find((r) => r.name === 'Bloody Board')
+        const others = report.results.filter((r) => r.name !== 'Bloody Board' && r.status === 'ok')
+        if (!bb || others.length === 0) return null
+        const keySlices = SLICES.filter((s) => s.id === 'S2' || s.id === 'S3' || s.id === 'S4' || s.id === 'S5')
+        const rb = others.find((o) => o.name === 'Rattleboard')
+        const ob = others.find((o) => o.name === 'OpenBoard')
+        const ratio = (bbV: number | undefined, oV: number | undefined, higher: boolean) =>
+          bbV && oV && bbV > 0 && oV > 0 ? (higher ? bbV / oV : oV / bbV).toFixed(1) : null
+        const cRb = ratio(bb.create_per_sec, rb?.create_per_sec, true)
+        const cOb = ratio(bb.create_per_sec, ob?.create_per_sec, true)
+        const lRb = ratio(bb.list?.p50_ms, rb?.list?.p50_ms, false)
+        const lOb = ratio(bb.list?.p50_ms, ob?.list?.p50_ms, false)
+        const sRb = ratio(bb.search?.p50_ms, rb?.search?.p50_ms, false)
+        const sOb = ratio(bb.search?.p50_ms, ob?.search?.p50_ms, false)
+        return (
+          <div className="p-4 rounded-[2px] bg-[#121212] border border-[#282828] space-y-3">
+            <div className="flex items-center gap-2 text-[12px] font-semibold uppercase tracking-wider text-[#F2F2F2]">
+              <Zap className="w-3.5 h-3.5 text-[#FF2438]" />
+              Bloody Board Relative Speedup
+            </div>
+            <p className="text-[13px] leading-relaxed text-[#DADADA]">
+              At <span className="font-mono text-[#F2F2F2]">N={report.count}</span> tasks,{' '}
+              <span className="font-semibold text-[#F2F2F2]">Bloody Board</span>{' '}
+              {cRb && cOb && (
+                <>
+                  creates tasks{' '}
+                  <span className="font-mono font-semibold text-[#5FBF77]">{cRb}× faster</span> than Rattleboard and{' '}
+                  <span className="font-mono font-semibold text-[#5FBF77]">{cOb}× faster</span> than OpenBoard
+                </>
+              )}
+              {lRb && lOb && (
+                <>
+                  , lists all {report.count} tasks{' '}
+                  <span className="font-mono font-semibold text-[#5FBF77]">{lRb}× faster</span> than Rattleboard and{' '}
+                  <span className="font-mono font-semibold text-[#5FBF77]">{lOb}× faster</span> than OpenBoard
+                </>
+              )}
+              {sRb && sOb && (
+                <>
+                  , and searches{' '}
+                  <span className="font-mono font-semibold text-[#5FBF77]">{sRb}× faster</span> than Rattleboard and{' '}
+                  <span className="font-mono font-semibold text-[#5FBF77]">{sOb}× faster</span> than OpenBoard
+                </>
+              )}
+              .
+            </p>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {others.map((other) => (
+                <div key={other.name} className="p-3 rounded-[2px] bg-[#151515] border border-[#282828] space-y-2">
+                  <div className="text-[12px] font-semibold text-[#F2F2F2]">
+                    vs {other.name} <span className="text-[11px] font-normal font-mono text-[#A4A4A4]">({other.impl})</span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 text-[12px]">
+                    {keySlices.map((s) => {
+                      const ratio = formatSpeedup(
+                        s.score ? s.score(bb) : null,
+                        s.score ? s.score(other) : null,
+                        s.direction === 'higher',
+                      )
+                      if (!ratio) return null
+                      const faster = ratio.endsWith('faster')
+                      return (
+                        <div key={s.id} className="flex items-center justify-between bg-[#0A0A0A] px-2.5 py-1.5 rounded-[2px] border border-[#282828]">
+                          <span className="text-[#A4A4A4] font-mono text-[11px]">{s.id}</span>
+                          <span className={`font-mono font-semibold ${faster ? 'text-[#5FBF77]' : 'text-[#FF909E]'}`}>
+                            {ratio}
+                          </span>
+                        </div>
+                      )
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )
+      })()}
 
       {report.history && report.history.length > 0 && (
         <div className="space-y-2.5">

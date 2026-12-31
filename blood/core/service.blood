@@ -50,7 +50,7 @@ priv fn next_claim_token(now: i64, id: str, agent: str) -> str needs { std.sys.R
 pub fn health_info() -> HealthInfo {
     HealthInfo {
         ok: true,
-        version: "0.1.0",
+        version: "0.2.0-rc.1",
         protocol: 1,
         storage: "bsqlite",
         blood_version: "0.0.25",

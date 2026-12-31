@@ -4,6 +4,7 @@ import { MetricsView } from './MetricsView'
 const meta: Meta<typeof MetricsView> = {
   title: 'Components/MetricsView',
   component: MetricsView,
+  tags: ['autodocs'],
   decorators: [
     (Story) => (
       <div className="min-h-[600px] flex bg-[#0A0A0A]">
@@ -72,5 +73,11 @@ export const WithComparison: Story = {
       ],
       history: [],
     },
+  },
+}
+
+export const EmptyState: Story = {
+  args: {
+    report: { available: false, results: [] },
   },
 }

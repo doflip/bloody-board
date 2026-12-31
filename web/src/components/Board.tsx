@@ -32,7 +32,7 @@ export function Board({
               const taskId = e.dataTransfer.getData('text/plain')
               if (taskId) onMoveTask(taskId, lane.name)
             }}
-            className="w-[304px] shrink-0 bg-[#121212] border border-[#282828] flex flex-col h-full"
+            className="flex-1 min-w-[210px] bg-[#121212] border border-[#282828] flex flex-col h-full"
           >
             <header className="px-3 h-10 flex items-center justify-between border-b border-[#282828]">
               <div className="flex items-center gap-2">
@@ -55,6 +55,14 @@ export function Board({
             </header>
 
             <div className="flex-1 overflow-y-auto p-2 space-y-2">
+              <button
+                type="button"
+                onClick={() => onNewInLane(lane.name)}
+                className="w-full h-7 px-2 rounded-[2px] flex items-center gap-1.5 text-[12px] text-[#A4A4A4] hover:text-[#F2F2F2] hover:bg-white/5 transition-colors cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                New task
+              </button>
               {laneTasks.map((task) => {
                 const selected = task.id === selectedId
                 return (
