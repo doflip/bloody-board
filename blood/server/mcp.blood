@@ -27,6 +27,18 @@ priv struct McpReleaseTaskArgs {
     claim: str
 }
 
+@derive(std.Json)
+priv struct McpLinkTaskArgs {
+    id: str
+    kind: str
+    target: str
+}
+
+@derive(std.Json)
+priv struct McpUnlinkTaskArgs {
+    link_id: i64
+}
+
 priv fn ok_json<T: std.Json>(v: T) -> mcp.Tool.Result {
     mcp.Tool.Result.text(std.json.encode(v))
 }
@@ -42,6 +54,8 @@ pub fn run_mcp() -> u8 needs { std.sys.Stdio, bloody_board_core.Storage, std.sys
         let s_create_task = mcp.Schema.parse(r#"{"type":"object","properties":{"project":{"type":"string"},"title":{"type":"string"},"notes":{"type":"string"},"priority":{"type":"string"}},"required":["project","title"]}"#)?
         let s_claim = mcp.Schema.parse(r#"{"type":"object","properties":{"id":{"type":"string"},"agent":{"type":"string"}},"required":["id","agent"]}"#)?
         let s_release = mcp.Schema.parse(r#"{"type":"object","properties":{"id":{"type":"string"},"agent":{"type":"string"},"claim":{"type":"string"}},"required":["id","agent","claim"]}"#)?
+        let s_link = mcp.Schema.parse(r#"{"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string"},"target":{"type":"string"}},"required":["id","kind","target"]}"#)?
+        let s_unlink = mcp.Schema.parse(r#"{"type":"object","properties":{"link_id":{"type":"integer"}},"required":["link_id"]}"#)?
 
         let catalog = mcp.Catalog.new(
             tools: [
@@ -50,6 +64,8 @@ pub fn run_mcp() -> u8 needs { std.sys.Stdio, bloody_board_core.Storage, std.sys
                 mcp.Tool.new("create_task", "Create a new task.", move s_create_task),
                 mcp.Tool.new("claim_task", "Claim a task for an agent.", move s_claim),
                 mcp.Tool.new("release_task", "Release a claimed task.", move s_release),
+                mcp.Tool.new("link_task", "Add a blocks, relates, or evidence link to a task.", move s_link),
+                mcp.Tool.new("unlink_task", "Remove a link by id.", move s_unlink),
             ],
         )?
         let session = mcp.Session.new(mcp.Session.Config.new("bloody-board", "0.1.0"), move catalog)?
@@ -92,6 +108,20 @@ pub fn run_mcp() -> u8 needs { std.sys.Stdio, bloody_board_core.Storage, std.sys
                         "release_task" => match try call.decode<McpReleaseTaskArgs>() {
                             .Ok(a) => match try bloody_board_core.release_task(a.id, bloody_board_core.ReleaseReq { agent: a.agent, claim: a.claim }) {
                                 .Ok(t) => ok_json(t),
+                                .Err(e) => err_board(e),
+                            },
+                            .Err(bad) => mcp.Tool.Result.error(bad.format()),
+                        },
+                        "link_task" => match try call.decode<McpLinkTaskArgs>() {
+                            .Ok(a) => match try bloody_board_core.add_link(a.id, bloody_board_core.AddLinkReq { kind: a.kind, target: a.target, actor: .Some("mcp") }) {
+                                .Ok(l) => ok_json(l),
+                                .Err(e) => err_board(e),
+                            },
+                            .Err(bad) => mcp.Tool.Result.error(bad.format()),
+                        },
+                        "unlink_task" => match try call.decode<McpUnlinkTaskArgs>() {
+                            .Ok(a) => match try bloody_board_core.remove_link(a.link_id, "mcp") {
+                                .Ok(_) => mcp.Tool.Result.text(r#"{"ok":true}"#),
                                 .Err(e) => err_board(e),
                             },
                             .Err(bad) => mcp.Tool.Result.error(bad.format()),

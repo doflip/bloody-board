@@ -51,6 +51,23 @@ test "project, task, claim, search, and json round-trip on bsqlite" {
 
             let detail = get_task_detail("BB-1")?
             assert detail.history.len() >= 2
+
+            // S9: Links, blocks cycle detection, and removal
+            let t2 = create_task(CreateTaskReq {
+                project: "BB",
+                title: "Dependent task",
+            })?
+            let l1 = add_link("BB-1", AddLinkReq { kind: "blocks", target: t2.id.clone() })?
+            assert l1.kind == "blocks"
+            let cycle = try add_link("BB-2", AddLinkReq { kind: "blocks", target: "BB-1" })
+            assert cycle.is_err()
+            let ev = add_link("BB-1", AddLinkReq { kind: "evidence", target: "https://example.com" })?
+            assert ev.kind == "evidence"
+            let detail2 = get_task_detail("BB-1")?
+            assert detail2.links.len() == 2
+            remove_link(l1.id, "test")?
+            let detail3 = get_task_detail("BB-1")?
+            assert detail3.links.len() == 1
         }
     }
 }

@@ -1,4 +1,4 @@
-import type { HealthInfo, MetricsReport, Project, Task, TaskDetail } from './types'
+import type { HealthInfo, MetricsReport, Project, Task, TaskDetail, TaskLink } from './types'
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
@@ -92,6 +92,19 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ agent }),
     })
+  },
+
+  addLink: async (id: string, kind: string, target: string): Promise<TaskLink> => {
+    const data = await req<{ link: TaskLink }>(`/api/tasks/${encodeURIComponent(id)}/links`, {
+      method: 'POST',
+      body: JSON.stringify({ kind, target }),
+    })
+    return data.link
+  },
+
+  removeLink: async (linkId: number): Promise<void> => {
+    const res = await fetch(`/api/links/${linkId}`, { method: 'DELETE' })
+    if (!res.ok) throw new Error(`Failed to remove link (${res.status})`)
   },
 
   searchTasks: async (q: string, project?: string): Promise<Task[]> => {

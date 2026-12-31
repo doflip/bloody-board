@@ -166,3 +166,21 @@ pub fn search_tasks(query: str, project: Option<str>, limit: u64) -> Vec<Task> n
     let bounded = if limit == 0 || limit > 100 { 20 } else { limit }
     Storage.search_tasks(query.trim(), project, bounded)?
 }
+
+pub fn add_link(source_id: str, req: AddLinkReq) -> TaskLink needs { Storage, std.sys.Clock, Live } fails { BoardError } {
+    let clean_source = validate_non_empty(source_id, "Source task id")?
+    let clean_kind = req.kind.trim()
+    if clean_kind != "blocks" && clean_kind != "relates" && clean_kind != "evidence" {
+        fail validation_failed("Link kind must be blocks, relates, or evidence.")
+    }
+    let clean_target = validate_non_empty(req.target, "Link target")?
+    let clean_req = AddLinkReq { kind: clean_kind, target: clean_target, actor: req.actor.clone() }
+    let link = Storage.add_link(clean_source.clone(), clean_req, now_ms())?
+    Live.emit("task.updated", std.json.encode(TaskUpdatedEvent { project: "", id: clean_source, kind: "updated" }))
+    link
+}
+
+pub fn remove_link(link_id: i64, actor: str) needs { Storage, std.sys.Clock, Live } fails { BoardError } {
+    Storage.remove_link(link_id, actor, now_ms())?
+    Live.emit("board.changed", std.json.encode(BoardChangedEvent { project: "" }))
+}

@@ -17,6 +17,9 @@ pub service Storage {
     fn release_task(id: str, req: ReleaseReq, now: i64) -> Task fails { BoardError }
 
     fn search_tasks(query: str, project: Option<str>, limit: u64) -> Vec<Task> fails { BoardError }
+
+    fn add_link(source_id: str, req: AddLinkReq, now: i64) -> TaskLink fails { BoardError }
+    fn remove_link(link_id: i64, actor: str, now: i64) fails { BoardError }
 }
 
 /// Live domain event broadcast contract (wired to SSE in `blood/server`, no-op in CLI/tests).

@@ -127,6 +127,13 @@ pub struct ReleaseReq {
 }
 
 @derive(std.Json, Eq, Show)
+pub struct AddLinkReq {
+    pub kind: str
+    pub target: str
+    pub actor: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
 pub struct ClaimResult {
     pub task: Task
     pub claim: str

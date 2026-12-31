@@ -204,6 +204,21 @@ async function benchBloodyBoard(n) {
       archiveSamples.push(performance.now() - s)
     }
 
+    const linkSamples = []
+    for (let i = 1; i <= Math.min(SAMPLES, Math.max(1, n - 1)); i++) {
+      const s = performance.now()
+      const lr = await fetch(`${base}/api/tasks/BN-${i}/links`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind: 'blocks', target: `BN-${i + 1}` }),
+      })
+      const ldata = await lr.json()
+      if (ldata.link?.id) {
+        await fetch(`${base}/api/links/${ldata.link.id}`, { method: 'DELETE' })
+      }
+      linkSamples.push(performance.now() - s)
+    }
+
     // S10: check if /api/events SSE exists
     const sseRes = await fetch(`${base}/api/events`)
     const sseStatus = sseRes.ok ? 'ok' : 'unimplemented'
@@ -224,7 +239,8 @@ async function benchBloodyBoard(n) {
         update: stats(updateSamples),
         claim_release: stats(claimSamples),
         archive_restore: stats(archiveSamples),
-        links_status: 'unimplemented',
+        links: stats(linkSamples),
+        links_status: 'ok',
         sse_status: sseStatus,
         peak_rss_mb: rssMb,
       },
@@ -306,6 +322,21 @@ async function benchMcpApp({ name, impl, bin, storePath, initStore, envVar, n })
       archiveSamples.push(performance.now() - s)
     }
 
+    const linkSamples = []
+    for (let i = 1; i <= Math.min(SAMPLES, Math.max(1, n - 1)); i++) {
+      const s = performance.now()
+      const lr = await mcp.tool('link_task', { id: `BN-${i}`, kind: 'blocks', target: `BN-${i + 1}` })
+      let lid = null
+      try {
+        const parsed = JSON.parse(lr?.content?.[0]?.text || '{}')
+        lid = parsed.id ?? parsed.link?.id ?? null
+      } catch {}
+      if (lid) {
+        await mcp.tool('unlink_task', { link_id: lid })
+      }
+      linkSamples.push(performance.now() - s)
+    }
+
     const rssMb = readVmHwmMb(mcp.proc.pid)
     return {
       name,
@@ -320,6 +351,7 @@ async function benchMcpApp({ name, impl, bin, storePath, initStore, envVar, n })
       update: stats(updateSamples),
       claim_release: stats(claimSamples),
       archive_restore: stats(archiveSamples),
+      links: stats(linkSamples),
       links_status: 'ok',
       sse_status: 'n/a',
       peak_rss_mb: rssMb,

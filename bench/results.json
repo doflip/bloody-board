@@ -1,9 +1,9 @@
 {
   "available": true,
-  "timestamp": "2026-12-31T00:10:11.112Z",
+  "timestamp": "2026-12-31T00:22:14.458Z",
   "app_version": "0.1.0",
   "blood_version": "0.0.25",
-  "git_commit": "3c52a66",
+  "git_commit": "ba6435b",
   "count": 5000,
   "samples": 10,
   "system": {
@@ -11,7 +11,7 @@
     "cores": 24,
     "ram_gb": 30.8,
     "platform": "linux 7.3.11-2-omarchy",
-    "timestamp": "2026-12-31T00:10:11.112Z"
+    "timestamp": "2026-12-31T00:22:14.458Z"
   },
   "results": [
     {
@@ -19,126 +19,296 @@
       "impl": "Blood + bsqlite (HTTP)",
       "status": "ok",
       "tasks": 5000,
-      "cold_start_ms": 21.5,
-      "create_per_sec": 5577,
+      "cold_start_ms": 23.3,
+      "create_per_sec": 6053.4,
       "list": {
-        "p50_ms": 5.58,
-        "p95_ms": 8.06,
-        "avg_ms": 5.85
+        "p50_ms": 5.64,
+        "p95_ms": 7.88,
+        "avg_ms": 5.95
       },
       "search": {
-        "p50_ms": 3.95,
-        "p95_ms": 5.28,
+        "p50_ms": 4.07,
+        "p95_ms": 4.59,
         "avg_ms": 4.11
       },
       "detail": {
-        "p50_ms": 0.12,
-        "p95_ms": 0.51,
-        "avg_ms": 0.18
+        "p50_ms": 0.23,
+        "p95_ms": 0.4,
+        "avg_ms": 0.24
       },
       "update": {
-        "p50_ms": 0.29,
-        "p95_ms": 0.38,
-        "avg_ms": 0.3
+        "p50_ms": 0.48,
+        "p95_ms": 0.58,
+        "avg_ms": 0.44
       },
       "claim_release": {
-        "p50_ms": 0.55,
-        "p95_ms": 0.84,
-        "avg_ms": 0.6
+        "p50_ms": 0.59,
+        "p95_ms": 0.89,
+        "avg_ms": 0.64
       },
       "archive_restore": {
-        "p50_ms": 0.27,
-        "p95_ms": 0.39,
-        "avg_ms": 0.29
+        "p50_ms": 0.29,
+        "p95_ms": 0.42,
+        "avg_ms": 0.3
       },
-      "links_status": "unimplemented",
+      "links": {
+        "p50_ms": 0.38,
+        "p95_ms": 0.68,
+        "avg_ms": 0.41
+      },
+      "links_status": "ok",
       "sse_status": "unimplemented",
-      "peak_rss_mb": 37.6
+      "peak_rss_mb": 36.1
     },
     {
       "name": "Rattleboard",
       "impl": "Rattle + JSONL (MCP)",
       "status": "ok",
       "tasks": 5000,
-      "cold_start_ms": 3.5,
-      "create_per_sec": 1593.5,
+      "cold_start_ms": 3,
+      "create_per_sec": 1602.5,
       "list": {
-        "p50_ms": 20.87,
-        "p95_ms": 23.85,
-        "avg_ms": 21.31
+        "p50_ms": 20.75,
+        "p95_ms": 33.12,
+        "avg_ms": 22.22
       },
       "search": {
-        "p50_ms": 2.65,
-        "p95_ms": 3.56,
-        "avg_ms": 2.74
+        "p50_ms": 2.64,
+        "p95_ms": 3.82,
+        "avg_ms": 2.76
       },
       "detail": {
-        "p50_ms": 0.11,
-        "p95_ms": 0.21,
-        "avg_ms": 0.13
+        "p50_ms": 0.22,
+        "p95_ms": 0.34,
+        "avg_ms": 0.21
       },
       "update": {
         "p50_ms": 0.09,
-        "p95_ms": 0.12,
+        "p95_ms": 0.1,
         "avg_ms": 0.09
       },
       "claim_release": {
-        "p50_ms": 0.12,
-        "p95_ms": 0.16,
-        "avg_ms": 0.11
+        "p50_ms": 0.09,
+        "p95_ms": 0.14,
+        "avg_ms": 0.09
       },
       "archive_restore": {
-        "p50_ms": 0.1,
+        "p50_ms": 0.08,
         "p95_ms": 0.12,
-        "avg_ms": 0.09
+        "avg_ms": 0.08
+      },
+      "links": {
+        "p50_ms": 0.06,
+        "p95_ms": 0.07,
+        "avg_ms": 0.06
       },
       "links_status": "ok",
       "sse_status": "n/a",
-      "peak_rss_mb": 41.7
+      "peak_rss_mb": 42.2
     },
     {
       "name": "OpenBoard",
       "impl": "Rust + SQLite (MCP)",
       "status": "ok",
       "tasks": 5000,
-      "cold_start_ms": 2.8,
-      "create_per_sec": 195.6,
+      "cold_start_ms": 3,
+      "create_per_sec": 195.3,
       "list": {
-        "p50_ms": 26.99,
-        "p95_ms": 28.96,
-        "avg_ms": 26.74
+        "p50_ms": 26.91,
+        "p95_ms": 28.34,
+        "avg_ms": 26.71
       },
       "search": {
-        "p50_ms": 0.76,
-        "p95_ms": 6.84,
-        "avg_ms": 1.32
+        "p50_ms": 0.68,
+        "p95_ms": 6.91,
+        "avg_ms": 1.29
       },
       "detail": {
-        "p50_ms": 0.72,
-        "p95_ms": 1.11,
-        "avg_ms": 0.76
+        "p50_ms": 0.71,
+        "p95_ms": 1.2,
+        "avg_ms": 0.77
       },
       "update": {
         "p50_ms": 0.56,
-        "p95_ms": 0.69,
-        "avg_ms": 0.57
+        "p95_ms": 0.68,
+        "avg_ms": 0.56
       },
       "claim_release": {
-        "p50_ms": 0.8,
-        "p95_ms": 0.89,
+        "p50_ms": 0.81,
+        "p95_ms": 0.86,
         "avg_ms": 0.81
       },
       "archive_restore": {
-        "p50_ms": 0.93,
-        "p95_ms": 1.51,
-        "avg_ms": 0.98
+        "p50_ms": 0.9,
+        "p95_ms": 0.97,
+        "avg_ms": 0.91
+      },
+      "links": {
+        "p50_ms": 0.8,
+        "p95_ms": 0.91,
+        "avg_ms": 0.81
       },
       "links_status": "ok",
       "sse_status": "n/a",
-      "peak_rss_mb": 21.2
+      "peak_rss_mb": 21
     }
   ],
   "history": [
+    {
+      "timestamp": "2026-12-31T00:22:14.458Z",
+      "app_version": "0.1.0",
+      "blood_version": "0.0.25",
+      "git_commit": "ba6435b",
+      "count": 5000,
+      "samples": 10,
+      "system": {
+        "cpu": "12th Gen Intel(R) Core(TM) i9-12900",
+        "cores": 24,
+        "ram_gb": 30.8,
+        "platform": "linux 7.3.11-2-omarchy",
+        "timestamp": "2026-12-31T00:22:14.458Z"
+      },
+      "results": [
+        {
+          "name": "Bloody Board",
+          "impl": "Blood + bsqlite (HTTP)",
+          "status": "ok",
+          "tasks": 5000,
+          "cold_start_ms": 23.3,
+          "create_per_sec": 6053.4,
+          "list": {
+            "p50_ms": 5.64,
+            "p95_ms": 7.88,
+            "avg_ms": 5.95
+          },
+          "search": {
+            "p50_ms": 4.07,
+            "p95_ms": 4.59,
+            "avg_ms": 4.11
+          },
+          "detail": {
+            "p50_ms": 0.23,
+            "p95_ms": 0.4,
+            "avg_ms": 0.24
+          },
+          "update": {
+            "p50_ms": 0.48,
+            "p95_ms": 0.58,
+            "avg_ms": 0.44
+          },
+          "claim_release": {
+            "p50_ms": 0.59,
+            "p95_ms": 0.89,
+            "avg_ms": 0.64
+          },
+          "archive_restore": {
+            "p50_ms": 0.29,
+            "p95_ms": 0.42,
+            "avg_ms": 0.3
+          },
+          "links": {
+            "p50_ms": 0.38,
+            "p95_ms": 0.68,
+            "avg_ms": 0.41
+          },
+          "links_status": "ok",
+          "sse_status": "unimplemented",
+          "peak_rss_mb": 36.1
+        },
+        {
+          "name": "Rattleboard",
+          "impl": "Rattle + JSONL (MCP)",
+          "status": "ok",
+          "tasks": 5000,
+          "cold_start_ms": 3,
+          "create_per_sec": 1602.5,
+          "list": {
+            "p50_ms": 20.75,
+            "p95_ms": 33.12,
+            "avg_ms": 22.22
+          },
+          "search": {
+            "p50_ms": 2.64,
+            "p95_ms": 3.82,
+            "avg_ms": 2.76
+          },
+          "detail": {
+            "p50_ms": 0.22,
+            "p95_ms": 0.34,
+            "avg_ms": 0.21
+          },
+          "update": {
+            "p50_ms": 0.09,
+            "p95_ms": 0.1,
+            "avg_ms": 0.09
+          },
+          "claim_release": {
+            "p50_ms": 0.09,
+            "p95_ms": 0.14,
+            "avg_ms": 0.09
+          },
+          "archive_restore": {
+            "p50_ms": 0.08,
+            "p95_ms": 0.12,
+            "avg_ms": 0.08
+          },
+          "links": {
+            "p50_ms": 0.06,
+            "p95_ms": 0.07,
+            "avg_ms": 0.06
+          },
+          "links_status": "ok",
+          "sse_status": "n/a",
+          "peak_rss_mb": 42.2
+        },
+        {
+          "name": "OpenBoard",
+          "impl": "Rust + SQLite (MCP)",
+          "status": "ok",
+          "tasks": 5000,
+          "cold_start_ms": 3,
+          "create_per_sec": 195.3,
+          "list": {
+            "p50_ms": 26.91,
+            "p95_ms": 28.34,
+            "avg_ms": 26.71
+          },
+          "search": {
+            "p50_ms": 0.68,
+            "p95_ms": 6.91,
+            "avg_ms": 1.29
+          },
+          "detail": {
+            "p50_ms": 0.71,
+            "p95_ms": 1.2,
+            "avg_ms": 0.77
+          },
+          "update": {
+            "p50_ms": 0.56,
+            "p95_ms": 0.68,
+            "avg_ms": 0.56
+          },
+          "claim_release": {
+            "p50_ms": 0.81,
+            "p95_ms": 0.86,
+            "avg_ms": 0.81
+          },
+          "archive_restore": {
+            "p50_ms": 0.9,
+            "p95_ms": 0.97,
+            "avg_ms": 0.91
+          },
+          "links": {
+            "p50_ms": 0.8,
+            "p95_ms": 0.91,
+            "avg_ms": 0.81
+          },
+          "links_status": "ok",
+          "sse_status": "n/a",
+          "peak_rss_mb": 21
+        }
+      ]
+    },
     {
       "timestamp": "2026-12-31T00:10:11.112Z",
       "app_version": "0.1.0",

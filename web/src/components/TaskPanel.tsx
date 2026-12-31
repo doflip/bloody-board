@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { X, Archive, Bot } from 'lucide-react'
+import { X, Archive, Bot, Plus, Trash2 } from 'lucide-react'
 import type { Lane, TaskDetail } from '../types'
 
 interface TaskPanelProps {
@@ -12,13 +12,27 @@ interface TaskPanelProps {
   ) => void
   onArchive: (id: string) => void
   onClaim: (id: string) => void
+  onAddLink: (id: string, kind: string, target: string) => Promise<void>
+  onRemoveLink: (linkId: number) => Promise<void>
 }
 
-export function TaskPanel({ detail, lanes, onClose, onUpdate, onArchive, onClaim }: TaskPanelProps) {
+export function TaskPanel({
+  detail,
+  lanes,
+  onClose,
+  onUpdate,
+  onArchive,
+  onClaim,
+  onAddLink,
+  onRemoveLink,
+}: TaskPanelProps) {
   const { task, history, links } = detail
   const [tab, setTab] = useState<'details' | 'history' | 'links'>('details')
   const [title, setTitle] = useState(task.title)
   const [notes, setNotes] = useState(task.notes)
+  const [linkKind, setLinkKind] = useState<'blocks' | 'relates' | 'evidence'>('blocks')
+  const [linkTarget, setLinkTarget] = useState('')
+  const [linkErr, setLinkErr] = useState<string | null>(null)
 
   return (
     <aside className="w-[360px] shrink-0 bg-[#0A0A0A] border-l border-[#282828] flex flex-col h-full">
@@ -176,16 +190,72 @@ export function TaskPanel({ detail, lanes, onClose, onUpdate, onArchive, onClaim
         )}
 
         {tab === 'links' && (
-          <div className="space-y-2">
-            {links.length === 0 ? (
-              <p className="text-[12px] text-[#A4A4A4]">No links attached.</p>
-            ) : (
-              links.map((l) => (
-                <div key={l.id} className="p-2.5 rounded-[2px] bg-[#151515] border border-[#282828] text-[12px]">
-                  <span className="font-mono text-[#A4A4A4]">{l.kind}:</span> {l.target}
-                </div>
-              ))
-            )}
+          <div className="space-y-3">
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault()
+                if (!linkTarget.trim()) return
+                setLinkErr(null)
+                try {
+                  await onAddLink(task.id, linkKind, linkTarget.trim())
+                  setLinkTarget('')
+                } catch (err) {
+                  setLinkErr(err instanceof Error ? err.message : String(err))
+                }
+              }}
+              className="space-y-2"
+            >
+              <div className="flex gap-1.5">
+                <select
+                  value={linkKind}
+                  onChange={(e) => setLinkKind(e.target.value as 'blocks' | 'relates' | 'evidence')}
+                  className="h-8 px-2 rounded-[2px] bg-[#151515] border border-[#282828] text-[12px] text-[#F2F2F2]"
+                >
+                  <option value="blocks">blocks</option>
+                  <option value="relates">relates</option>
+                  <option value="evidence">evidence</option>
+                </select>
+                <input
+                  value={linkTarget}
+                  onChange={(e) => setLinkTarget(e.target.value)}
+                  placeholder={linkKind === 'evidence' ? 'https://... or path' : 'Task ID (e.g. BB-2)'}
+                  className="flex-1 min-w-0 h-8 px-2.5 rounded-[2px] bg-[#151515] border border-[#282828] text-[12px] text-[#F2F2F2] focus:outline-none focus:border-[#FF2438]"
+                />
+                <button
+                  type="submit"
+                  className="h-8 px-2.5 rounded-[2px] bg-[#FF2438] hover:bg-[#FF5060] text-[#090909] text-[12px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              {linkErr && <p className="text-[11px] text-[#FF909E]">{linkErr}</p>}
+            </form>
+
+            <div className="space-y-1.5">
+              {links.length === 0 ? (
+                <p className="text-[12px] text-[#A4A4A4]">No links attached.</p>
+              ) : (
+                links.map((l) => (
+                  <div
+                    key={l.id}
+                    className="p-2.5 rounded-[2px] bg-[#151515] border border-[#282828] text-[12px] flex items-center justify-between gap-2"
+                  >
+                    <div className="truncate">
+                      <span className="font-mono text-[#FF909E] mr-1.5">{l.kind}</span>
+                      <span className="font-mono text-[#F2F2F2]">{l.target}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onRemoveLink(l.id)}
+                      aria-label={`Remove link ${l.id}`}
+                      className="p-1 rounded-[2px] text-[#A4A4A4] hover:text-[#FF909E] hover:bg-white/8 cursor-pointer shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
           </div>
         )}
       </div>

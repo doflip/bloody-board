@@ -122,6 +122,17 @@ export function App() {
     setSelectedDetail(await api.getTaskDetail(id))
   }
 
+  const handleAddLink = async (id: string, kind: string, target: string) => {
+    await api.addLink(id, kind, target)
+    setSelectedDetail(await api.getTaskDetail(id))
+  }
+
+  const handleRemoveLink = async (linkId: number) => {
+    if (!selectedDetail) return
+    await api.removeLink(linkId)
+    setSelectedDetail(await api.getTaskDetail(selectedDetail.task.id))
+  }
+
   const handleCreateProject = async (name: string, key: string) => {
     const created = await api.createProject({ name, key })
     setProjects((prev) => [...prev, created])
@@ -264,6 +275,8 @@ export function App() {
           onUpdate={handleUpdateTask}
           onArchive={handleArchiveTask}
           onClaim={handleClaimTask}
+          onAddLink={handleAddLink}
+          onRemoveLink={handleRemoveLink}
         />
       )}
 

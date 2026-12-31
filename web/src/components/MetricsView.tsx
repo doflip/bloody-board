@@ -68,9 +68,10 @@ const SLICES: SliceRow[] = [
   },
   {
     id: 'S9',
-    name: 'Links / Blocks Graph',
-    direction: 'info',
-    render: (r) => r.links_status ?? 'unimplemented',
+    name: 'Links / Blocks Graph (p50 / p95)',
+    direction: 'lower',
+    score: (r) => r.links?.p50_ms ?? null,
+    render: (r) => (r.links ? `${r.links.p50_ms} / ${r.links.p95_ms} ms` : r.links_status ?? 'unimplemented'),
   },
   {
     id: 'S10',

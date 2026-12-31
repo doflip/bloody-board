@@ -204,6 +204,28 @@ priv fn resolve_lane_status(mut db: bsqlite.Database, project_key: str, lane_nam
     cell_str(rows, 0, 0)?
 }
 
+priv fn would_create_blocks_cycle(mut db: bsqlite.Database, source_id: str, target_id: str) -> bool needs { std.sys.Fs } fails { BoardError } {
+    let visited: Vec<str> = []
+    let queue: Vec<str> = [target_id.clone()]
+    let idx: u64 = 0
+    while idx < queue.len() {
+        let cur = queue[idx].clone()
+        idx += 1
+        if cur == source_id { return true }
+        if visited.contains(cur) { continue }
+        visited.push(cur.clone())
+        let p: Vec<bsqlite.OwnedVal> = []
+        p.push(bsqlite.OwnedVal.text(cur))
+        let rows = try {
+            db.query_params("SELECT target FROM links WHERE source_id = ?1 AND kind = 'blocks'", p.view_of())?
+        } catch { e => fail sql_err(e) }
+        for r in 0..rows.len() {
+            queue.push(cell_str(rows, r, 0)?)
+        }
+    }
+    false
+}
+
 pub fn open_sqlite_db(path: str) -> std.sync.Shared<std.sync.Mutex<bsqlite.Database>> needs { std.sys.Fs } fails { BoardError } {
     let db = try { bsqlite.Database.open_rw(path)? } catch { e => fail sql_err(e) }
     errdefer bsqlite.Database.close(move db)
@@ -691,6 +713,80 @@ pub layer SqliteStorage(shared: std.sync.Shared<std.sync.Mutex<bsqlite.Database>
                 out.push(read_task_row(rows, i)?)
             }
             out
+        }
+    }
+
+    fn add_link(source_id: str, req: AddLinkReq, now: i64) -> TaskLink fails { BoardError } {
+        shared.with_mutex { mut db =>
+            let _ = fetch_task_by_id(mut db, source_id)?
+            if req.kind == "blocks" || req.kind == "relates" {
+                if source_id == req.target {
+                    fail validation_failed("Task ${source_id} cannot link to itself.")
+                }
+                let _ = fetch_task_by_id(mut db, req.target)?
+            }
+            if req.kind == "blocks" {
+                if would_create_blocks_cycle(mut db, source_id, req.target)? {
+                    fail conflict("Adding blocks link ${source_id} -> ${req.target} would create a cycle.")
+                }
+            }
+
+            let dup_p: Vec<bsqlite.OwnedVal> = []
+            dup_p.push(bsqlite.OwnedVal.text(source_id))
+            dup_p.push(bsqlite.OwnedVal.text(req.kind))
+            dup_p.push(bsqlite.OwnedVal.text(req.target))
+            let existing = try {
+                db.query_params("SELECT id FROM links WHERE source_id = ?1 AND kind = ?2 AND target = ?3", dup_p.view_of())?
+            } catch { e => fail sql_err(e) }
+            if !existing.is_empty() {
+                return TaskLink {
+                    id: cell_i64(existing, 0, 0)?,
+                    source_id: source_id.clone(),
+                    kind: req.kind.clone(),
+                    target: req.target.clone(),
+                    created_at: now,
+                }
+            }
+
+            let ip: Vec<bsqlite.OwnedVal> = []
+            ip.push(bsqlite.OwnedVal.text(source_id))
+            ip.push(bsqlite.OwnedVal.text(req.kind))
+            ip.push(bsqlite.OwnedVal.text(req.target))
+            ip.push(bsqlite.OwnedVal.Int(now))
+            let _ = try {
+                db.exec_params("INSERT INTO links (source_id, kind, target, created_at) VALUES (?1, ?2, ?3, ?4)", ip.view_of())?
+            } catch { e => fail sql_err(e) }
+            let link_id = db.last_insert_rowid()
+            let actor = (req.actor ?? "user").clone()
+            record_history(mut db, HistoryChange { task_id: source_id.clone(), actor, field: "link", old_v: "", new_v: "${req.kind}:${req.target}", now })?
+            TaskLink {
+                id: link_id,
+                source_id: source_id.clone(),
+                kind: req.kind.clone(),
+                target: req.target.clone(),
+                created_at: now,
+            }
+        }
+    }
+
+    fn remove_link(link_id: i64, actor: str, now: i64) fails { BoardError } {
+        shared.with_mutex { mut db =>
+            let qp: Vec<bsqlite.OwnedVal> = []
+            qp.push(bsqlite.OwnedVal.Int(link_id))
+            let rows = try {
+                db.query_params("SELECT source_id, kind, target FROM links WHERE id = ?1", qp.view_of())?
+            } catch { e => fail sql_err(e) }
+            if rows.is_empty() { fail not_found("Link ${link_id} does not exist.") }
+            let source_id = cell_str(rows, 0, 0)?
+            let kind = cell_str(rows, 0, 1)?
+            let target = cell_str(rows, 0, 2)?
+
+            let dp: Vec<bsqlite.OwnedVal> = []
+            dp.push(bsqlite.OwnedVal.Int(link_id))
+            let _ = try {
+                db.exec_params("DELETE FROM links WHERE id = ?1", dp.view_of())?
+            } catch { e => fail sql_err(e) }
+            record_history(mut db, HistoryChange { task_id: source_id, actor: actor.clone(), field: "link", old_v: "${kind}:${target}", new_v: "", now })?
         }
     }
 }

@@ -25,6 +25,11 @@ priv struct SearchResp {
     results: Vec<bloody_board_core.Task>
 }
 
+@derive(std.Json)
+priv struct LinkResp {
+    link: bloody_board_core.TaskLink
+}
+
 priv fn error_status(kind: bloody_board_core.ErrorKind) -> u16 {
     match kind {
         .BadRequest => 400u16,
@@ -226,6 +231,27 @@ priv fn dispatch(web_dir: str, req: http.Request) -> http.Response
             }
             http.Response.text(200u16, move raw).with_header("Content-Type", "application/json; charset=utf-8")
         },
+        16u32 => {
+            let id = req.param(0) ?? ""
+            let body_req = match try decode_body<bloody_board_core.AddLinkReq>(req.body_bytes()) {
+                .Ok(v) => v,
+                .Err(r) => return r,
+            }
+            match try bloody_board_core.add_link(id, body_req) {
+                .Ok(link) => http.Response.json(201, LinkResp { link }),
+                .Err(e) => board_error_resp(e),
+            }
+        },
+        17u32 => {
+            let raw_id = req.param(0) ?? ""
+            let link_id = try { std.num.parse_i64(raw_id)? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => return http.Response.error_json(400, "bad_request", "Invalid link id.")
+            }
+            match try bloody_board_core.remove_link(link_id, "user") {
+                .Ok(_) => http.Response.no_content(),
+                .Err(e) => board_error_resp(e),
+            }
+        },
         _ => http.Response.error_json(404, "not_found", "Route not found."),
     }
 }
@@ -248,6 +274,8 @@ pub layer BoardApp(web_dir: str): http.App needs { bloody_board_core.Storage, st
         b.add(.Get, "/", 13u32)?
         b.add(.Get, "/assets/{file}", 14u32)?
         b.add(.Get, "/api/metrics", 15u32)?
+        b.add(.Post, "/api/tasks/{id}/links", 16u32)?
+        b.add(.Delete, "/api/links/{link_id}", 17u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
