@@ -1,0 +1,10 @@
+Package {
+    name: "bloody_board_server"
+    src: "."
+    entry: "bloody_board_server.main"
+    deps: [
+        Dep { name: "bloody_board_core", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+    ]
+}

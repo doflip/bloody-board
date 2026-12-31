@@ -11,9 +11,16 @@
 .idea/
 
 # The maintainer's own files, kept out of the repository (they stay on disk)
-/docs/
+/docs/*
+!/docs/contracts/
 /RELEASING.md
 /CLAUDE.local.md
 /.claude/
 /site/clips/
 /mac/tools/rename.sh
+/data/
+/web/node_modules/
+/web/dist/
+/web/storybook-static/
+/blood/target/
+/blood/design/tmp/

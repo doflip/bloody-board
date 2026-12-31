@@ -1,0 +1,40 @@
+@import "tailwindcss";
+
+:root {
+  --color-window-b: #0A0A0A;
+  --color-page-b: #0A0A0A;
+  --color-lane-bg: #121212;
+  --color-card-solid: #1E1E1E;
+  --color-card-solid-hover: #282828;
+  --color-border: #282828;
+  --color-text-page: #F2F2F2;
+  --color-text-page-dim: #A4A4A4;
+  --color-text-page-done: #989898;
+  --color-accent: #FF2438;
+  --color-accent-hover: #FF5060;
+  --color-accent-pressed: #EC2036;
+  --color-accent-tint: #2A0C11;
+  --color-text-on-accent: #090909;
+  --color-fill-hover: rgba(242, 242, 242, 0.08);
+  --color-fill-selected: rgba(242, 242, 242, 0.13);
+  --color-fill-count: rgba(242, 242, 242, 0.11);
+  --color-fill-field: #151515;
+  --color-chip-bg: #2A2A2A;
+  --color-chip-border: #454545;
+  --color-chip-text: #DADADA;
+  --color-status-doing: #F0A33A;
+  --color-status-done: #5FBF77;
+  --color-priority-urgent: #FF8F9C;
+  --color-priority-high: #FF9A4D;
+  --color-priority-medium: #E8C24A;
+  --color-priority-low: #9A9A9A;
+  --color-kind-task: #C6C6C6;
+  --color-kind-feature: #64C4D8;
+  --color-kind-improvement: #7AD092;
+  --color-kind-bug: #FF909E;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #282828 transparent;
+}

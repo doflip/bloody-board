@@ -1,0 +1,185 @@
+namespace bloody_board_core
+
+@derive(std.Json, Eq, Show)
+pub struct Lane {
+    pub id: str
+    pub name: str
+    pub status: str
+    pub sort_order: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Project {
+    pub key: str
+    pub name: str
+    pub notes: str
+    pub repository: Option<str>
+    pub next_number: i64
+    pub created_at: i64
+    pub lanes: Vec<Lane>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Task {
+    pub id: str
+    pub project: str
+    pub number: i64
+    pub title: str
+    pub notes: str
+    pub lane: str
+    pub status: str
+    pub priority: str
+    pub task_type: str
+    pub labels: Vec<str>
+    pub due: Option<str>
+    pub commit_id: Option<str>
+    pub agent: Option<str>
+    pub agent_session: str
+    pub archived: bool
+    pub created_at: i64
+    pub updated_at: i64
+    pub completed_at: Option<i64>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HistoryEntry {
+    pub id: i64
+    pub task_id: str
+    pub actor: str
+    pub field: str
+    pub old_value: str
+    pub new_value: str
+    pub created_at: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TaskLink {
+    pub id: i64
+    pub source_id: str
+    pub kind: str
+    pub target: str
+    pub created_at: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TaskDetail {
+    pub task: Task
+    pub history: Vec<HistoryEntry>
+    pub links: Vec<TaskLink>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CreateProjectReq {
+    pub name: str
+    pub key: str
+    pub repository: Option<str> = .None
+    pub notes: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UpdateProjectReq {
+    pub name: Option<str> = .None
+    pub repository: Option<str> = .None
+    pub clear_repository: bool = false
+    pub notes: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CreateTaskReq {
+    pub project: str
+    pub title: str
+    pub notes: Option<str> = .None
+    pub lane: Option<str> = .None
+    pub priority: Option<str> = .None
+    pub task_type: Option<str> = .None
+    pub labels: Option<Vec<str>> = .None
+    pub due: Option<str> = .None
+    pub actor: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UpdateTaskReq {
+    pub title: Option<str> = .None
+    pub notes: Option<str> = .None
+    pub append_notes: Option<str> = .None
+    pub lane: Option<str> = .None
+    pub priority: Option<str> = .None
+    pub task_type: Option<str> = .None
+    pub labels: Option<Vec<str>> = .None
+    pub due: Option<str> = .None
+    pub clear_due: bool = false
+    pub commit_id: Option<str> = .None
+    pub clear_commit_id: bool = false
+    pub actor: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ClaimReq {
+    pub agent: str
+    pub claim: Option<str> = .None
+    pub force: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReleaseReq {
+    pub agent: str
+    pub claim: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AddLinkReq {
+    pub kind: str
+    pub target: str
+    pub actor: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ClaimResult {
+    pub task: Task
+    pub claim: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HealthInfo {
+    pub ok: bool
+    pub version: str
+    pub protocol: u64
+    pub storage: str
+    pub blood_version: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    BadRequest
+    NotFound
+    Conflict
+    ValidationFailed
+    Internal
+}
+
+@derive(Eq, Show)
+pub struct BoardError {
+    pub kind: ErrorKind
+    pub code: str
+    pub message: str
+}
+
+pub fn bad_request(message: str) -> BoardError {
+    BoardError { kind: .BadRequest, code: "bad_request", message: message.clone() }
+}
+
+pub fn not_found(message: str) -> BoardError {
+    BoardError { kind: .NotFound, code: "not_found", message: message.clone() }
+}
+
+pub fn conflict(message: str) -> BoardError {
+    BoardError { kind: .Conflict, code: "conflict", message: message.clone() }
+}
+
+pub fn validation_failed(message: str) -> BoardError {
+    BoardError { kind: .ValidationFailed, code: "validation_failed", message: message.clone() }
+}
+
+pub fn internal_error(message: str) -> BoardError {
+    BoardError { kind: .Internal, code: "internal_error", message: message.clone() }
+}

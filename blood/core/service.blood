@@ -1,0 +1,186 @@
+namespace bloody_board_core
+
+@derive(std.Json)
+priv struct BoardChangedEvent {
+    project: str
+}
+
+@derive(std.Json)
+priv struct TaskUpdatedEvent {
+    project: str
+    id: str
+    kind: str
+}
+
+@derive(std.Json)
+priv struct ClaimChangedEvent {
+    project: str
+    id: str
+    agent: Option<str>
+    session: str
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() / 1_000_000).to_i64()
+}
+
+priv fn validate_project_key(key: str) -> str fails { BoardError } {
+    let trimmed = key.trim()
+    if trimmed.is_empty() || trimmed.len() > 12 {
+        fail validation_failed("Project key must be 1 to 12 characters.")
+    }
+    trimmed
+}
+
+priv fn validate_non_empty(value: str, field: str) -> str fails { BoardError } {
+    let trimmed = value.trim()
+    if trimmed.is_empty() { fail validation_failed("${field} must not be empty.") }
+    trimmed
+}
+
+priv fn next_claim_token(now: i64, id: str, agent: str) -> str needs { std.sys.Random } {
+    let raw: Vec<u8> = try { std.sys.Random.bytes(8)? } catch { std.os.Errno { .. } => [0u8, 0u8, 0u8, 0u8] }
+    let a = raw[0].to_u64()
+    let b = raw[1].to_u64()
+    let c = raw[2].to_u64()
+    let d = raw[3].to_u64()
+    "${id}-${agent}-${now}-${a}-${b}-${c}-${d}"
+}
+
+pub fn health_info() -> HealthInfo {
+    HealthInfo {
+        ok: true,
+        version: "0.2.0-rc.1",
+        protocol: 1,
+        storage: "bsqlite",
+        blood_version: "0.0.25",
+    }
+}
+
+pub fn list_projects() -> Vec<Project> needs { Storage } fails { BoardError } {
+    Storage.list_projects()?
+}
+
+pub fn get_project(key: str) -> Project needs { Storage } fails { BoardError } {
+    Storage.get_project(validate_project_key(key)?)?
+}
+
+pub fn create_project(req: CreateProjectReq) -> Project needs { Storage, std.sys.Clock, Live } fails { BoardError } {
+    let clean_key = validate_project_key(req.key)?
+    let clean_name = validate_non_empty(req.name, "Project name")?
+    let clean_req = CreateProjectReq {
+        name: clean_name,
+        key: clean_key.clone(),
+        repository: req.repository.clone(),
+        notes: req.notes.clone(),
+    }
+    let project = Storage.create_project(clean_req, now_ms())?
+    Live.emit("board.changed", std.json.encode(BoardChangedEvent { project: clean_key }))
+    project
+}
+
+pub fn update_project(key: str, req: UpdateProjectReq) -> Project needs { Storage, Live } fails { BoardError } {
+    let clean_key = validate_project_key(key)?
+    let project = Storage.update_project(clean_key, req)?
+    Live.emit("board.changed", std.json.encode(BoardChangedEvent { project: clean_key }))
+    project
+}
+
+pub fn list_tasks(project: str, status_filter: Option<str>, include_archived: bool) -> Vec<Task> needs { Storage } fails { BoardError } {
+    Storage.list_tasks(validate_project_key(project)?, status_filter, include_archived)?
+}
+
+pub fn get_task_detail(id: str) -> TaskDetail needs { Storage } fails { BoardError } {
+    Storage.get_task_detail(validate_non_empty(id, "Task id")?)?
+}
+
+pub fn create_task(req: CreateTaskReq) -> Task needs { Storage, std.sys.Clock, Live } fails { BoardError } {
+    let clean_proj = validate_project_key(req.project)?
+    let clean_title = validate_non_empty(req.title, "Task title")?
+    let clean_req = CreateTaskReq {
+        project: clean_proj.clone(),
+        title: clean_title,
+        notes: req.notes.clone(),
+        lane: req.lane.clone(),
+        priority: req.priority.clone(),
+        task_type: req.task_type.clone(),
+        labels: req.labels.clone(),
+        due: req.due.clone(),
+        actor: req.actor.clone(),
+    }
+    let task = Storage.create_task(clean_req, now_ms())?
+    Live.emit("task.updated", std.json.encode(TaskUpdatedEvent { project: clean_proj, id: task.id.clone(), kind: "created" }))
+    task
+}
+
+pub fn update_task(id: str, req: UpdateTaskReq) -> Task needs { Storage, std.sys.Clock, Live } fails { BoardError } {
+    let clean_id = validate_non_empty(id, "Task id")?
+    let task = Storage.update_task(clean_id, req, now_ms())?
+    Live.emit("task.updated", std.json.encode(TaskUpdatedEvent { project: task.project.clone(), id: task.id.clone(), kind: "updated" }))
+    task
+}
+
+pub fn archive_task(id: str, actor: str) -> Task needs { Storage, std.sys.Clock, Live } fails { BoardError } {
+    let clean_id = validate_non_empty(id, "Task id")?
+    let task = Storage.set_task_archived(clean_id, true, actor, now_ms())?
+    Live.emit("task.updated", std.json.encode(TaskUpdatedEvent { project: task.project.clone(), id: task.id.clone(), kind: "archived" }))
+    task
+}
+
+pub fn restore_task(id: str, actor: str) -> Task needs { Storage, std.sys.Clock, Live } fails { BoardError } {
+    let clean_id = validate_non_empty(id, "Task id")?
+    let task = Storage.set_task_archived(clean_id, false, actor, now_ms())?
+    Live.emit("task.updated", std.json.encode(TaskUpdatedEvent { project: task.project.clone(), id: task.id.clone(), kind: "restored" }))
+    task
+}
+
+pub fn claim_task(id: str, req: ClaimReq) -> ClaimResult needs { Storage, std.sys.Clock, std.sys.Random, Live } fails { BoardError } {
+    let clean_id = validate_non_empty(id, "Task id")?
+    let clean_agent = validate_non_empty(req.agent, "Agent")?
+    let now = now_ms()
+    let token = next_claim_token(now, clean_id, clean_agent)
+    let clean_req = ClaimReq { agent: clean_agent, claim: req.claim.clone(), force: req.force }
+    let res = Storage.claim_task(clean_id, clean_req, token, now)?
+    Live.emit("claim.changed", std.json.encode(ClaimChangedEvent {
+        project: res.task.project.clone(),
+        id: res.task.id.clone(),
+        agent: res.task.agent.clone(),
+        session: res.task.agent_session.clone(),
+    }))
+    res
+}
+
+pub fn release_task(id: str, req: ReleaseReq) -> Task needs { Storage, std.sys.Clock, Live } fails { BoardError } {
+    let clean_id = validate_non_empty(id, "Task id")?
+    let task = Storage.release_task(clean_id, req, now_ms())?
+    Live.emit("claim.changed", std.json.encode(ClaimChangedEvent {
+        project: task.project.clone(),
+        id: task.id.clone(),
+        agent: task.agent.clone(),
+        session: task.agent_session.clone(),
+    }))
+    task
+}
+
+pub fn search_tasks(query: str, project: Option<str>, limit: u64) -> Vec<Task> needs { Storage } fails { BoardError } {
+    let bounded = if limit == 0 || limit > 100 { 20 } else { limit }
+    Storage.search_tasks(query.trim(), project, bounded)?
+}
+
+pub fn add_link(source_id: str, req: AddLinkReq) -> TaskLink needs { Storage, std.sys.Clock, Live } fails { BoardError } {
+    let clean_source = validate_non_empty(source_id, "Source task id")?
+    let clean_kind = req.kind.trim()
+    if clean_kind != "blocks" && clean_kind != "relates" && clean_kind != "evidence" {
+        fail validation_failed("Link kind must be blocks, relates, or evidence.")
+    }
+    let clean_target = validate_non_empty(req.target, "Link target")?
+    let clean_req = AddLinkReq { kind: clean_kind, target: clean_target, actor: req.actor.clone() }
+    let link = Storage.add_link(clean_source.clone(), clean_req, now_ms())?
+    Live.emit("task.updated", std.json.encode(TaskUpdatedEvent { project: "", id: clean_source, kind: "updated" }))
+    link
+}
+
+pub fn remove_link(link_id: i64, actor: str) needs { Storage, std.sys.Clock, Live } fails { BoardError } {
+    Storage.remove_link(link_id, actor, now_ms())?
+    Live.emit("board.changed", std.json.encode(BoardChangedEvent { project: "" }))
+}

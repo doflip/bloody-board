@@ -1,0 +1,32 @@
+namespace bloody_board_server
+
+test "HTTP API contract round-trip: health, project, task, claim" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bb-server-test-")?
+        defer { let _ = try dir.close() }
+        let db_path = std.path.join(dir.path(), "board.db")
+        let shared = bloody_board_core.open_sqlite_db(db_path)?
+        defer bloody_board_core.close_sqlite_db(move shared)
+
+        provide { bloody_board_core.SqliteStorage(shared), bloody_board_core.Live.Noop, BoardApp(dir.path()) } {
+            let h = http.call(.Get, "/api/health")
+            assert h.status == 200u16
+
+            let hdr = "Content-Type: application/json\r\n"
+            let p_res = http.call(.Post, "/api/projects", hdr, r#"{"name":"Bloody Board","key":"BB"}"#)
+            assert p_res.status == 201u16
+
+            let t_res = http.call(.Post, "/api/tasks", hdr, r#"{"project":"BB","title":"Wire HTTP contract","priority":"high"}"#)
+            assert t_res.status == 201u16
+
+            let c_res = http.call(.Post, "/api/tasks/BB-1/claim", hdr, r#"{"agent":"antigravity"}"#)
+            assert c_res.status == 200u16
+
+            let l_res = http.call(.Post, "/api/tasks/BB-1/links", hdr, r#"{"kind":"evidence","target":"https://example.com"}"#)
+            assert l_res.status == 201u16
+
+            let u_res = http.call(.Delete, "/api/links/1")
+            assert u_res.status == 204u16
+        }
+    }
+}
