@@ -121,6 +121,10 @@ case "${1:-open}" in
     shift
     exec node "$ROOT/bench/bench.mjs" "${1:-5000}" "${2:-10}"
     ;;
+  storybook)
+    [ -d "$ROOT/web/node_modules" ] || (cd "$ROOT/web" && npm ci --silent)
+    cd "$ROOT/web" && exec npm run storybook
+    ;;
   *)
     echo "Usage: ./bb [open|start|stop|dev|build|check|mcp|launcher]" >&2
     exit 2
