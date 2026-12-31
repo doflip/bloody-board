@@ -87,6 +87,13 @@ export const api = {
     return data.task
   },
 
+  restoreTask: async (id: string): Promise<Task> => {
+    const data = await req<{ task: Task }>(`/api/tasks/${encodeURIComponent(id)}/restore`, {
+      method: 'POST',
+    })
+    return data.task
+  },
+
   claimTask: async (id: string, agent: string): Promise<{ task: Task; claim: string }> => {
     return req<{ task: Task; claim: string }>(`/api/tasks/${encodeURIComponent(id)}/claim`, {
       method: 'POST',

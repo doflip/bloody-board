@@ -225,7 +225,7 @@ priv fn to_lower_ascii(s: str) -> str {
     try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
 }
 
-priv fn extract_tokens(id: str, title: str, notes: str) -> Vec<str> {
+priv fn extract_tokens(id: str, title: str, notes: str) -> Vec<str> fails { BoardError } {
     let combined = "${id} ${title} ${notes}"
     let lower = to_lower_ascii(combined)
     let tokens: Vec<str> = []
@@ -236,14 +236,14 @@ priv fn extract_tokens(id: str, title: str, notes: str) -> Vec<str> {
             cur.push_byte(b)
         } else if cur.len() > 0 {
             if cur.len() >= 2 {
-                let tok = try { cur.to_str()? } catch { std.Malformed { .. } => "" }
+                let tok = try { cur.to_str()? } catch { std.Malformed { .. } => fail internal_error("invalid utf8 token") }
                 if !tok.is_empty() && !tokens.contains(tok) { tokens.push(tok) }
             }
             cur.clear()
         }
     }
     if cur.len() >= 2 {
-        let tok = try { cur.to_str()? } catch { std.Malformed { .. } => "" }
+        let tok = try { cur.to_str()? } catch { std.Malformed { .. } => fail internal_error("invalid utf8 token") }
         if !tok.is_empty() && !tokens.contains(tok) { tokens.push(tok) }
     }
     tokens
@@ -266,7 +266,7 @@ priv fn index_task_tokens(mut db: bsqlite.Database, task_id: str, title: str, no
         dp.push(bsqlite.OwnedVal.text(task_id))
         let _ = try { db.exec_params("DELETE FROM search_tokens WHERE task_id = ?1", dp.view_of())? } catch { e => fail sql_err(e) }
     }
-    let toks = extract_tokens(task_id, title, notes)
+    let toks = extract_tokens(task_id, title, notes)?
     for i in 0..toks.len() {
         let ip: Vec<bsqlite.OwnedVal> = []
         ip.push(bsqlite.OwnedVal.text(toks[i]))
@@ -764,7 +764,7 @@ pub layer SqliteStorage(shared: std.sync.Shared<std.sync.Mutex<bsqlite.Database>
         shared.with_mutex { mut db =>
             let lim: i64 = limit.to_i64()
             let lower_q = to_lower_ascii(query)
-            let toks = extract_tokens("", lower_q, "")
+            let toks = extract_tokens("", lower_q, "")?
             if toks.is_empty() {
                 let needle = "%${query}%"
                 let rows = match project {

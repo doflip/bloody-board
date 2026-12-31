@@ -1,16 +1,17 @@
-import { Plus, Search, SquareKanban, FolderPlus, BarChart3 } from 'lucide-react'
+import { Plus, Search, SquareKanban, FolderPlus, BarChart3, Archive } from 'lucide-react'
 import type { HealthInfo, Project } from '../types'
 
 interface SidebarProps {
   projects: Project[]
   activeKey: string
-  page: 'board' | 'metrics'
+  page: 'board' | 'metrics' | 'archive'
   health: HealthInfo | null
   onSelectProject: (key: string) => void
   onSelectMetrics: () => void
+  onSelectArchive: () => void
   onNewTask: () => void
   onOpenSearch: () => void
-  onCreateProject: (name: string, key: string) => void
+  onOpenNewProject: () => void
 }
 
 export function Sidebar({
@@ -20,22 +21,11 @@ export function Sidebar({
   health,
   onSelectProject,
   onSelectMetrics,
+  onSelectArchive,
   onNewTask,
   onOpenSearch,
-  onCreateProject,
+  onOpenNewProject,
 }: SidebarProps) {
-  const handleAddProject = () => {
-    const name = window.prompt('Project name:')?.trim()
-    if (!name) return
-    const suggested = name
-      .split(/\s+/)
-      .map((w) => w[0]?.toUpperCase() ?? '')
-      .join('')
-      .slice(0, 4) || 'BB'
-    const key = (window.prompt('Project key (e.g. BB):', suggested) ?? suggested).trim().toUpperCase()
-    if (!key) return
-    onCreateProject(name, key)
-  }
 
   return (
     <aside className="w-[240px] shrink-0 bg-[#0A0A0A] border-r border-[#282828] flex flex-col h-full select-none">
@@ -87,6 +77,21 @@ export function Sidebar({
             Metrics
           </span>
         </button>
+
+        <button
+          type="button"
+          onClick={onSelectArchive}
+          className={`w-full h-7 px-2.5 rounded-[2px] flex items-center justify-between text-[13px] transition-colors cursor-pointer ${
+            page === 'archive'
+              ? 'bg-white/13 text-[#F3F3F3] font-medium'
+              : 'text-[#A4A4A4] hover:bg-white/8 hover:text-[#F3F3F3]'
+          }`}
+        >
+          <span className="flex items-center gap-2">
+            <Archive className="w-3.5 h-3.5 text-[#A4A4A4]" />
+            Archive
+          </span>
+        </button>
       </div>
 
       <div className="px-3 pt-3 pb-1.5 flex items-center justify-between">
@@ -95,7 +100,7 @@ export function Sidebar({
         </span>
         <button
           type="button"
-          onClick={handleAddProject}
+          onClick={onOpenNewProject}
           title="New project"
           className="p-1 rounded-[2px] text-[#A4A4A4] hover:text-[#F3F3F3] hover:bg-white/8 cursor-pointer"
         >

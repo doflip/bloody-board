@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Kanban, List, Plus, Search } from 'lucide-react'
+import { Kanban, List, Plus, Search, RotateCcw } from 'lucide-react'
 import { api } from './api'
 import type { HealthInfo, MetricsReport, Project, Task, TaskDetail } from './types'
 import { Sidebar } from './components/Sidebar'
 import { Board } from './components/Board'
 import { TaskPanel } from './components/TaskPanel'
 import { MetricsView } from './components/MetricsView'
+import { NewProjectModal, NewTaskModal } from './components/Modals'
 import { PriorityBadge, TaskTypeIcon } from './components/Icons'
 
 export function App() {
@@ -15,8 +16,12 @@ export function App() {
   const [tasks, setTasks] = useState<Task[]>([])
   const [selectedDetail, setSelectedDetail] = useState<TaskDetail | null>(null)
   const [view, setView] = useState<'kanban' | 'list'>('kanban')
-  const [page, setPage] = useState<'board' | 'metrics'>('board')
+  const [page, setPage] = useState<'board' | 'metrics' | 'archive'>('board')
   const [metrics, setMetrics] = useState<MetricsReport | null>(null)
+  const [archivedTasks, setArchivedTasks] = useState<Task[]>([])
+  const [priorityFilter, setPriorityFilter] = useState<string>('all')
+  const [newTaskLane, setNewTaskLane] = useState<string | null>(null)
+  const [newProjectOpen, setNewProjectOpen] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
@@ -97,19 +102,30 @@ export function App() {
     return () => window.removeEventListener('keydown', onKey)
   }, [])
 
+  const visibleTasks = priorityFilter === 'all' ? tasks : tasks.filter((t) => t.priority === priorityFilter)
+
   const handleSelectTask = async (id: string) => {
     const detail = await api.getTaskDetail(id)
     setSelectedDetail(detail)
   }
 
-  const handleNewTask = async (laneName?: string) => {
+  const handleCreateTask = async (data: {
+    title: string
+    lane: string
+    task_type: string
+    priority: string
+    labels: string[]
+    notes: string
+  }) => {
     if (!activeProject) return
-    const title = window.prompt(`New work item in ${laneName ?? 'To Do'}:`)?.trim()
-    if (!title) return
     const created = await api.createTask({
       project: activeProject.key,
-      title,
-      lane: laneName ?? 'To Do',
+      title: data.title,
+      lane: data.lane,
+      task_type: data.task_type,
+      priority: data.priority,
+      labels: data.labels,
+      notes: data.notes,
     })
     await refreshBoard(activeProject.key)
     setSelectedDetail(await api.getTaskDetail(created.id))
@@ -147,11 +163,17 @@ export function App() {
     setSelectedDetail(await api.getTaskDetail(selectedDetail.task.id))
   }
 
-  const handleCreateProject = async (name: string, key: string) => {
-    const created = await api.createProject({ name, key })
+  const handleCreateProject = async (name: string, key: string, repository?: string) => {
+    const created = await api.createProject({ name, key, repository })
     setProjects((prev) => [...prev, created])
     setActiveKey(created.key)
+    setPage('board')
     setSelectedDetail(null)
+  }
+
+  const loadArchive = async (key: string) => {
+    const all = await api.listTasks(key, true)
+    setArchivedTasks(all.filter((t) => t.archived))
   }
 
   const runSearch = async (q: string) => {
@@ -180,9 +202,14 @@ export function App() {
           setSelectedDetail(null)
           api.getMetrics().then(setMetrics).catch(() => {})
         }}
-        onNewTask={() => handleNewTask()}
+        onSelectArchive={() => {
+          setPage('archive')
+          setSelectedDetail(null)
+          if (activeKey) loadArchive(activeKey).catch(() => {})
+        }}
+        onNewTask={() => setNewTaskLane('To Do')}
         onOpenSearch={() => setSearchOpen(true)}
-        onCreateProject={handleCreateProject}
+        onOpenNewProject={() => setNewProjectOpen(true)}
       />
 
       <main className="flex-1 flex flex-col min-w-0 h-full">
@@ -192,7 +219,9 @@ export function App() {
               {page === 'metrics' ? 'Performance' : activeProject?.name ?? 'Loading...'}
             </span>
             <span className="text-[#A4A4A4]">&rsaquo;</span>
-            <span className="text-[#A4A4A4]">{page === 'metrics' ? 'Metrics Table' : 'Work items'}</span>
+            <span className="text-[#A4A4A4]">
+              {page === 'metrics' ? 'Metrics Table' : page === 'archive' ? 'Archive' : 'Work items'}
+            </span>
           </div>
           {error && (
             <span className="text-[12px] text-[#FF909E] bg-[#2B1216] border border-[#C8485A] px-2 py-0.5 rounded-[2px]">
@@ -212,6 +241,20 @@ export function App() {
           </div>
 
           <div className="flex items-center gap-2">
+            {page === 'board' && (
+              <select
+                value={priorityFilter}
+                onChange={(e) => setPriorityFilter(e.target.value)}
+                aria-label="Filter by priority"
+                className="h-8 px-2 rounded-[2px] bg-[#121212] border border-[#282828] text-[11px] text-[#A4A4A4]"
+              >
+                <option value="all">All priorities</option>
+                <option value="urgent">Urgent</option>
+                <option value="high">High</option>
+                <option value="medium">Medium</option>
+                <option value="low">Low</option>
+              </select>
+            )}
             <div className="inline-flex rounded-[2px] border border-[#282828] bg-[#121212] p-0.5">
               <button
                 type="button"
@@ -235,7 +278,7 @@ export function App() {
 
             <button
               type="button"
-              onClick={() => handleNewTask()}
+              onClick={() => setNewTaskLane('To Do')}
               className="h-8 px-3 rounded-[2px] bg-[#FF2438] hover:bg-[#FF5060] active:bg-[#EC2036] text-[#090909] text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" /> Add work item
@@ -245,20 +288,54 @@ export function App() {
 
         {page === 'metrics' && <MetricsView report={metrics} />}
 
+        {page === 'archive' && (
+          <div className="flex-1 overflow-y-auto p-4 space-y-1.5">
+            {archivedTasks.length === 0 ? (
+              <p className="text-[13px] text-[#A4A4A4] p-2">No archived work items in {activeKey}.</p>
+            ) : (
+              archivedTasks.map((t) => (
+                <div
+                  key={t.id}
+                  className="px-3 h-10 rounded-[2px] bg-[#121212] border border-[#282828] flex items-center justify-between"
+                >
+                  <span className="flex items-center gap-3 min-w-0">
+                    <TaskTypeIcon kind={t.task_type} />
+                    <span className="text-[11px] font-mono text-[#A4A4A4] w-16 shrink-0">{t.id}</span>
+                    <span className="text-[13px] text-[#F2F2F2] truncate">{t.title}</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await api.restoreTask(t.id)
+                      if (activeKey) {
+                        await loadArchive(activeKey)
+                        await refreshBoard(activeKey)
+                      }
+                    }}
+                    className="h-7 px-2.5 rounded-[2px] bg-[#2A2A2A] hover:bg-[#363636] text-[11px] text-[#F2F2F2] inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3" /> Restore
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+
         {page === 'board' && activeProject && view === 'kanban' && (
           <Board
             lanes={activeProject.lanes}
-            tasks={tasks}
+            tasks={visibleTasks}
             selectedId={selectedDetail?.task.id ?? null}
             onSelectTask={handleSelectTask}
-            onNewInLane={(lane) => handleNewTask(lane)}
+            onNewInLane={(lane) => setNewTaskLane(lane)}
             onMoveTask={(id, lane) => handleUpdateTask(id, { lane })}
           />
         )}
 
         {page === 'board' && activeProject && view === 'list' && (
           <div className="flex-1 overflow-y-auto p-4 space-y-1">
-            {tasks.map((t) => (
+            {visibleTasks.map((t) => (
               <button
                 key={t.id}
                 type="button"
@@ -334,6 +411,18 @@ export function App() {
             </div>
           </div>
         </div>
+      )}
+      {newTaskLane && activeProject && (
+        <NewTaskModal
+          lanes={activeProject.lanes}
+          initialLane={newTaskLane}
+          onClose={() => setNewTaskLane(null)}
+          onCreate={handleCreateTask}
+        />
+      )}
+
+      {newProjectOpen && (
+        <NewProjectModal onClose={() => setNewProjectOpen(false)} onCreate={handleCreateProject} />
       )}
     </div>
   )
