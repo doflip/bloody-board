@@ -38,27 +38,38 @@ pub fn main() -> u8 {
         }
         defer bloody_board_core.close_sqlite_db(move shared)
 
-        provide { bloody_board_core.SqliteStorage(shared), bloody_board_core.Live.Noop } {
-            if cmd == "mcp" {
+        if cmd == "mcp" {
+            provide { bloody_board_core.SqliteStorage(shared), bloody_board_core.Live.Noop } {
                 return run_mcp()
             }
-            let port = resolve_port()
-            let web_dir = resolve_web_dir()
-            provide { BoardApp(web_dir) } {
+        }
+
+        let port = resolve_port()
+        let web_dir = resolve_web_dir()
+        try {
+            provide {
+                http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 64u64 }),
+                http.WorkerLane.None,
+                http.PipeLane.None,
+                http.Ticker.None,
+                bloody_board_core.SqliteStorage(shared),
+                LiveSse,
+                BoardExchange(web_dir),
+            } {
                 std.sys.Stdio.eprintln("bloody-board listening on http://127.0.0.1:${port}")
-                try {
-                    http.serve(port)?
-                    0u8
-                } catch {
-                    std.sys.IoError { .. } => {
-                        std.sys.Stdio.eprintln("bloody-board server error: failed to bind or serve HTTP")
-                        1u8
-                    }
-                    _ => {
-                        std.sys.Stdio.eprintln("bloody-board server error: route conflict")
-                        1u8
-                    }
-                }
+                let (srv, handle) = http.BoundServer.bind(http.ServerConfig { port })?
+                defer handle.release()
+                srv.run()?
+                0u8
+            }
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("bloody-board server error: failed to bind or serve HTTP")
+                1u8
+            }
+            _ => {
+                std.sys.Stdio.eprintln("bloody-board server error: route conflict or server fault")
+                1u8
             }
         }
     }

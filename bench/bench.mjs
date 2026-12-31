@@ -219,9 +219,44 @@ async function benchBloodyBoard(n) {
       linkSamples.push(performance.now() - s)
     }
 
-    // S10: check if /api/events SSE exists
-    const sseRes = await fetch(`${base}/api/events`)
-    const sseStatus = sseRes.ok ? 'ok' : 'unimplemented'
+    // S10: Live Event Push (SSE /api/events)
+    const sseSamples = []
+    let sseStatus = 'unimplemented'
+    try {
+      const ac = new AbortController()
+      const sseRes = await fetch(`${base}/api/events`, { signal: ac.signal })
+      if (sseRes.ok && sseRes.body) {
+        sseStatus = 'ok'
+        const reader = sseRes.body.getReader()
+        const dec = new TextDecoder()
+        let buf = ''
+        const waitEvent = (matchText) =>
+          new Promise(async (resolve) => {
+            while (true) {
+              if (buf.includes(matchText)) {
+                buf = ''
+                return resolve()
+              }
+              const { value, done } = await reader.read()
+              if (done) return resolve()
+              buf += dec.decode(value, { stream: true })
+            }
+          })
+        await waitEvent('event: ready')
+        for (let i = 0; i < Math.min(SAMPLES, 10); i++) {
+          const s = performance.now()
+          const p = waitEvent('event: task.updated')
+          await fetch(`${base}/api/tasks`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ project: 'BN', title: `SSE probe ${i}` }),
+          })
+          await p
+          sseSamples.push(performance.now() - s)
+        }
+        ac.abort()
+      }
+    } catch {}
 
     const rssMb = readVmHwmMb(proc.pid)
     return {
@@ -241,6 +276,7 @@ async function benchBloodyBoard(n) {
         archive_restore: stats(archiveSamples),
         links: stats(linkSamples),
         links_status: 'ok',
+        sse: sseSamples.length > 0 ? stats(sseSamples) : null,
         sse_status: sseStatus,
         peak_rss_mb: rssMb,
       },

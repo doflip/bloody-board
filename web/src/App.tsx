@@ -71,6 +71,20 @@ export function App() {
   }, [activeKey])
 
   useEffect(() => {
+    if (!activeKey) return
+    const es = new EventSource('/api/events')
+    const onEvent = () => {
+      refreshBoard(activeKey).catch(() => {})
+    }
+    es.addEventListener('board.changed', onEvent)
+    es.addEventListener('task.updated', onEvent)
+    es.addEventListener('claim.changed', onEvent)
+    return () => {
+      es.close()
+    }
+  }, [activeKey, refreshBoard])
+
+  useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.ctrlKey && e.key.toLowerCase() === 'k') {
         e.preventDefault()

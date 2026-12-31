@@ -89,6 +89,7 @@ export interface BenchResult {
   archive_restore?: LatencyStats | null
   links?: LatencyStats | null
   links_status?: string
+  sse?: LatencyStats | null
   sse_status?: string
   peak_rss_mb?: number | null
 }

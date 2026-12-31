@@ -285,3 +285,46 @@ pub layer BoardApp(web_dir: str): http.App needs { bloody_board_core.Storage, st
         dispatch(web_dir, req)
     }
 }
+
+pub layer LiveSse: bloody_board_core.Live needs { http.SseHub } {
+    fn emit(event_name: str, payload_json: str) {
+        let _ = http.SseHub.publish("board", http.SseFrame { event: event_name.clone(), data: payload_json.clone() })
+    }
+}
+
+pub layer BoardExchange(web_dir: str): http.Exchange
+    needs { bloody_board_core.Storage, std.sys.Clock, std.sys.Random, bloody_board_core.Live, std.sys.Fs, http.SseHub } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/api/health", 0u32)?
+        b.add(.Get, "/api/projects", 1u32)?
+        b.add(.Post, "/api/projects", 2u32)?
+        b.add(.Patch, "/api/projects/{key}", 3u32)?
+        b.add(.Get, "/api/projects/{key}/tasks", 4u32)?
+        b.add(.Get, "/api/tasks/{id}", 5u32)?
+        b.add(.Post, "/api/tasks", 6u32)?
+        b.add(.Patch, "/api/tasks/{id}", 7u32)?
+        b.add(.Post, "/api/tasks/{id}/archive", 8u32)?
+        b.add(.Post, "/api/tasks/{id}/restore", 9u32)?
+        b.add(.Post, "/api/tasks/{id}/claim", 10u32)?
+        b.add(.Post, "/api/tasks/{id}/release", 11u32)?
+        b.add(.Get, "/api/search", 12u32)?
+        b.add(.Get, "/", 13u32)?
+        b.add(.Get, "/assets/{file}", 14u32)?
+        b.add(.Get, "/api/metrics", 15u32)?
+        b.add(.Post, "/api/tasks/{id}/links", 16u32)?
+        b.add(.Delete, "/api/links/{link_id}", 17u32)?
+        b.add(.Get, "/api/events", 18u32)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(res) {
+            return http.Outcome.Reply(move res)
+        }
+        if req.route_id == 18u32 {
+            let _ = http.SseHub.subscribe(meta.conn_id, "board")
+            let _ = http.SseHub.push_to(meta.conn_id, http.SseFrame { event: "ready", data: r#"{"protocol":1}"# })
+            return http.Outcome.Sse { head: http.ResponseHead.sse() }
+        }
+        http.Outcome.Reply(dispatch(web_dir, req))
+    }
+}

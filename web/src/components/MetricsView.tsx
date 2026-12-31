@@ -75,9 +75,10 @@ const SLICES: SliceRow[] = [
   },
   {
     id: 'S10',
-    name: 'Live Event Push (SSE)',
-    direction: 'info',
-    render: (r) => r.sse_status ?? 'unimplemented',
+    name: 'Live Event Push (SSE, p50 / p95)',
+    direction: 'lower',
+    score: (r) => r.sse?.p50_ms ?? null,
+    render: (r) => (r.sse ? `${r.sse.p50_ms} / ${r.sse.p95_ms} ms` : r.sse_status ?? 'unimplemented'),
   },
   {
     id: 'MEM',
